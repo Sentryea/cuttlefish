@@ -377,8 +377,11 @@ fn engine_loop(
         // Devices are opened on threads of their own: opening one can take a
         // moment, and the sound that is already running must not wait for it.
         streams.retain(|worker: &thread::JoinHandle<()>| !worker.is_finished());
-        reopen(&mut sources, Side::Source, &opener, shared, tickets, &mut streams);
-        reopen(&mut monitors, Side::Monitor, &opener, shared, tickets, &mut streams);
+        // HAL can block opening an output as well as an input while the system
+        // is asking about this capture route. Output-only plans never ask.
+        let with_input = cfg!(target_os = "macos") && sources.iter().any(|s| matches!(s.target, Some(Target::Device(_))));
+        reopen(&mut sources, Side::Source, with_input, &opener, shared, tickets, &mut streams);
+        reopen(&mut monitors, Side::Monitor, with_input, &opener, shared, tickets, &mut streams);
     }
     // Drop both live handles and any late open results before joining their
     // owners. No stream may outlive a completed engine shutdown.
@@ -499,6 +502,7 @@ fn watch(slots: &mut [Slot], infos: &mut [StreamInfo], dt: f32) {
 fn reopen(
     slots: &mut [Slot],
     side: Side,
+    with_input: bool,
     opener: &Sender<Cmd>,
     shared: &Arc<Mutex<Shared>>,
     tickets: &AtomicU64,
@@ -528,7 +532,7 @@ fn reopen(
         match thread::Builder::new()
             .name("audio-open".into())
             .spawn(move || {
-                let held = match open(side, &target, index, ticket, &shared) {
+                let held = match open(side, &target, index, ticket, &shared, with_input) {
                     Ok(Opened { stream, handle }) => {
                         let live = Arc::clone(&handle.live);
                         // The engine is told first. An answer that is not wanted
@@ -1251,9 +1255,11 @@ fn from_f32(format: SampleFormat, data: &mut cpal::Data, from: &[f32]) {
     }
 }
 
-fn open(side: Side, target: &Target, index: usize, ticket: u64, shared: &Arc<Mutex<Shared>>) -> Result<Opened, String> {
+fn open(side: Side, target: &Target, index: usize, ticket: u64, shared: &Arc<Mutex<Shared>>, _with_input: bool) -> Result<Opened, String> {
     match target {
         Target::Device(id) => {
+            #[cfg(target_os = "macos")]
+            if _with_input { crate::virtual_audio::input_permission(side == Side::Source)?; }
             let id = id.parse().map_err(|_| "Invalid audio device ID".to_owned())?;
             let device = cpal::default_host().device_by_id(&id)
                 .ok_or_else(|| "Reconnect this audio device or choose another one.".to_owned())?;
