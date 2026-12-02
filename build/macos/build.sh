@@ -1,0 +1,56 @@
+#!/bin/bash
+set -euo pipefail
+
+project=$(cd "$(dirname "$0")/../.." && pwd)
+version=$(cargo pkgid --locked --manifest-path "$project/Cargo.toml")
+version=${version##*#}; version=${version##*@}
+output=${1:-"$project/dist/$version/macos"}
+mkdir -p "$output"
+output=$(cd "$output" && pwd)
+cd "$project"
+
+npm ci --prefix web --no-audit --no-fund
+npm run build --prefix web
+cargo build --release --locked --features bundled-ui
+final_bundle="$output/cuttlefish.app"
+package="cuttlefish Virtual Audio.pkg"
+if [[ -e "$final_bundle" || -L "$final_bundle" ]]; then
+    if [[ -L "$final_bundle" || -L "$final_bundle/Contents" || -L "$final_bundle/Contents/Info.plist" ]] ||
+        [[ $(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$final_bundle/Contents/Info.plist" 2>/dev/null) != io.soundrouter.app ]]; then
+        printf 'Refusing to replace a different bundle: %s\n' "$final_bundle" >&2
+        exit 73
+    fi
+fi
+
+stage=$(mktemp -d "$output/.cuttlefish-package.XXXXXX")
+trap 'find "$stage" -depth -delete' EXIT
+bundle="$stage/cuttlefish.app"
+mkdir -p "$bundle/Contents/MacOS" "$bundle/Contents/Resources"
+install -m 755 "${CARGO_TARGET_DIR:-target}/release/cuttlefish" "$bundle/Contents/MacOS/cuttlefish"
+install -m 644 build/macos/Info.plist "$bundle/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c "Add :CFBundleShortVersionString string $version" "$bundle/Contents/Info.plist"
+install -m 644 icons/icon.icns "$bundle/Contents/Resources/cuttlefish.icns"
+codesign --sign "${CUTTLEFISH_APP_SIGNING_IDENTITY:-${SOUNDROUTER_APP_SIGNING_IDENTITY:--}}" "$bundle"
+codesign --verify --strict "$bundle"
+
+mkdir -p "$stage/HAL"
+bash "$project/driver/macos/build.sh" "$stage/HAL"
+signing=()
+identity=${CUTTLEFISH_INSTALLER_SIGNING_IDENTITY:-${SOUNDROUTER_INSTALLER_SIGNING_IDENTITY:-}}
+if [[ -n $identity ]]; then
+    signing=(--sign "$identity")
+fi
+pkgbuild --root "$stage/HAL" \
+    --component-plist "$project/build/macos/driver-components.plist" \
+    --install-location /Library/Audio/Plug-Ins/HAL \
+    --identifier io.soundrouter.virtualaudio \
+    --version "$version" ${signing[@]+"${signing[@]}"} "$stage/$package"
+if [[ -d "$final_bundle" ]]; then
+    mv "$final_bundle" "$stage/previous.app"
+fi
+if ! mv "$bundle" "$final_bundle"; then
+    if [[ -d "$stage/previous.app" ]]; then mv "$stage/previous.app" "$final_bundle"; fi
+    exit 1
+fi
+mv "$stage/$package" "$output/$package"
+printf '%s\n' "$final_bundle" "$output/$package"

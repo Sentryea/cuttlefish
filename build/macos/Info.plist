@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "https://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key><string>en</string>
+    <key>CFBundleDisplayName</key><string>cuttlefish</string>
+    <key>CFBundleExecutable</key><string>cuttlefish</string>
+    <key>CFBundleIdentifier</key><string>io.soundrouter.app</string>
+    <key>CFBundleName</key><string>cuttlefish</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleVersion</key><string>5</string>
+    <key>CFBundleIconFile</key><string>cuttlefish.icns</string>
+    <key>LSApplicationCategoryType</key><string>public.app-category.utilities</string>
+    <key>NSHighResolutionCapable</key><true/>
+    <key>NSMicrophoneUsageDescription</key><string>cuttlefish uses the input devices you add to an audio profile.</string>
+    <key>NSAudioCaptureUsageDescription</key><string>cuttlefish captures audio from the apps you select in a profile.</string>
+</dict>
+</plist>

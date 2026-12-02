@@ -1,0 +1,44 @@
+name: Checks
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  desktop:
+    name: Desktop (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, windows-2022, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Install Linux build libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev libudev-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf pkg-config
+      - name: Build macOS app and driver package
+        if: runner.os == 'macOS'
+        run: bash build/macos/build.sh
+      - name: Build Linux desktop and CLI
+        if: runner.os == 'Linux'
+        run: bash build/linux/build.sh
+      - name: Build Windows desktop and CLI
+        if: runner.os == 'Windows'
+        run: ./build/windows/build.ps1
+      - run: cargo test --locked
+      - name: Verify Core Audio and HAL
+        if: runner.os == 'macOS'
+        run: |
+          bash build/macos/verify.sh
+          bash native/macos/check.sh
+          bash driver/macos/test.sh
+          bash native/macos/tests/vst3/run.sh
