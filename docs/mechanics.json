@@ -1,0 +1,752 @@
+{
+  "version": 1,
+  "values": [
+    {
+      "name": "source_auto_map_rule",
+      "group": "mapping",
+      "value": "output channel i takes source channel i, one to one, stopped at the smaller of the two channel counts; no wrapping, extra source channels stay unconnected",
+      "unit": "rule",
+      "source": "function 0x100020480 -[LBDevice _autoMapChannelsForSource:]"
+    },
+    {
+      "name": "source_auto_map_mono_rule",
+      "group": "mapping",
+      "value": "a source with a single channel is wired to the first two output channels (left and right) of the bus",
+      "unit": "rule",
+      "source": "function 0x100020480 -[LBDevice _autoMapChannelsForSource:] (branch at 0x10002055c)"
+    },
+    {
+      "name": "source_auto_map_caller",
+      "group": "mapping",
+      "value": "the source auto map runs when a capture device is added to the device",
+      "unit": "rule",
+      "source": "function 0x1000200c4 -[LBDevice addNewSource:]"
+    },
+    {
+      "name": "output_group_auto_map_rule",
+      "group": "mapping",
+      "value": "the built-in sourcePassThru channels of the device feed the output group channels one to one, stopped at the pass-thru channel count",
+      "unit": "rule",
+      "source": "function 0x100020264 -[LBDevice _autoMapChannelsForOutputGroup:]"
+    },
+    {
+      "name": "output_group_auto_map_caller",
+      "group": "mapping",
+      "value": "the pass-thru auto map runs when a new output group is made",
+      "unit": "rule",
+      "source": "function 0x100020964 -[LBDevice makeNewOutputGroup:]"
+    },
+    {
+      "name": "monitor_auto_map_rule",
+      "group": "mapping",
+      "value": "monitor channel i takes output channel i, one to one, stopped at min(output channel count, monitor channel count); no special case for a mono monitor",
+      "unit": "rule",
+      "source": "function 0x10002010c -[LBDevice _autoMapChannelsForMonitor:]"
+    },
+    {
+      "name": "monitor_auto_map_caller",
+      "group": "mapping",
+      "value": "the monitor auto map runs when a new monitor is made",
+      "unit": "rule",
+      "source": "function 0x100020b08 -[LBDevice makeNewMonitor:]"
+    },
+    {
+      "name": "audio_device_channel_count",
+      "group": "mapping",
+      "value": "channel count of a real Core Audio device",
+      "unit": "count",
+      "source": "function 0x100003050 -[LBAudioDevice channelCount]"
+    },
+    {
+      "name": "tile_channel_count",
+      "group": "mapping",
+      "value": "channel count a tile shows on the board",
+      "unit": "count",
+      "source": "function 0x10001aa14 -[LBTile channelCount]"
+    },
+    {
+      "name": "wire_uniqueness",
+      "group": "wires",
+      "value": "one wire per (source, target) pair; a second one is never created",
+      "unit": "rule",
+      "source": "function 0x1000263ac -[LBWireView _wireExistsThatIsnt:withSourceUID:andTargetUID:]"
+    },
+    {
+      "name": "wire_sorting",
+      "group": "wires",
+      "value": "wires are grouped per column and sorted inside the group by their source",
+      "unit": "rule",
+      "source": "function 0x100024498 -[LBDevice sortWires:column:bias:]"
+    },
+    {
+      "name": "wire_sorting_by_sources",
+      "group": "wires",
+      "value": "second stage of the wire sort, by source device",
+      "unit": "rule",
+      "source": "function 0x100024080 -[LBDevice _sortWiresBySources:]"
+    },
+    {
+      "name": "wire_sorting_helper",
+      "group": "wires",
+      "value": "sorts the wires of one source against another",
+      "unit": "rule",
+      "source": "function 0x100023edc -[LBDevice _sortWires:by:source:]"
+    },
+    {
+      "name": "wire_live_colour",
+      "group": "wires",
+      "value": "rgb(53, 182, 182)",
+      "unit": "rgb",
+      "source": "measured off docs/reference/loopback.png: the wires of an enabled source"
+    },
+    {
+      "name": "wire_dim_colour",
+      "group": "wires",
+      "value": "rgb(122, 136, 141)",
+      "unit": "rgb",
+      "source": "measured off docs/reference/loopback.png: the wires of a disabled source"
+    },
+    {
+      "name": "kLBMaximumRecentApplications",
+      "group": "constants",
+      "value": 10,
+      "unit": "count",
+      "source": "constant 0x1000434a8"
+    },
+    {
+      "name": "LBDeviceVersion",
+      "group": "constants",
+      "value": 3,
+      "unit": "version",
+      "source": "constant 0x100043490"
+    },
+    {
+      "name": "LBModelListVersion",
+      "group": "constants",
+      "value": 3,
+      "unit": "version",
+      "source": "constant 0x100043478"
+    },
+    {
+      "name": "default_sample_rate",
+      "group": "audio",
+      "value": 44100,
+      "unit": "Hz",
+      "source": "no literal in the original binary; the person named 44.1 kHz as the likely default",
+      "estimated": true
+    },
+    {
+      "name": "engine_sample_rate",
+      "group": "audio",
+      "value": 44100,
+      "unit": "Hz",
+      "source": "src/audio.rs ENGINE_RATE, follows default_sample_rate",
+      "estimated": true
+    },
+    {
+      "name": "buffer_size",
+      "group": "audio",
+      "value": 0,
+      "unit": "frames",
+      "source": "not present in the original binary; the system default of CoreAudio is used"
+    },
+    {
+      "name": "volume_range",
+      "group": "levels",
+      "value": "0 to 1",
+      "unit": "ratio",
+      "source": "shown as 0 to 100 per cent in the window"
+    },
+    {
+      "name": "monitor_start_volume",
+      "group": "levels",
+      "value": 0.8,
+      "unit": "ratio",
+      "source": "measured off docs/reference/loopback.png: the monitor slider reads 80 %. This is the playback device that is on the board when the program starts, not a default of the original"
+    },
+    {
+      "name": "channel_row_pitch",
+      "group": "layout",
+      "value": 20,
+      "unit": "px",
+      "source": "measured off docs/reference/loopback.png"
+    },
+    {
+      "name": "tile_width",
+      "group": "layout",
+      "value": 202,
+      "unit": "px",
+      "source": "measured off docs/reference/loopback.png"
+    },
+    {
+      "name": "sources_column_x",
+      "group": "layout",
+      "value": 286,
+      "unit": "px",
+      "source": "measured off docs/reference/loopback.png"
+    },
+    {
+      "name": "output_column_x",
+      "group": "layout",
+      "value": 635,
+      "unit": "px",
+      "source": "measured off docs/reference/loopback.png"
+    },
+    {
+      "name": "monitors_column_x",
+      "group": "layout",
+      "value": 985,
+      "unit": "px",
+      "source": "measured off docs/reference/loopback.png"
+    },
+    {
+      "name": "sidebar_width",
+      "group": "layout",
+      "value": 268,
+      "unit": "px",
+      "source": "measured off docs/reference/loopback.png"
+    },
+    {
+      "name": "window_size",
+      "group": "layout",
+      "value": "1206 x 618",
+      "unit": "px",
+      "source": "measured off docs/reference/loopback.png"
+    },
+    {
+      "name": "tile_header_height",
+      "group": "layout",
+      "value": 29,
+      "unit": "px",
+      "source": "measured off docs/reference/loopback.png"
+    },
+    {
+      "name": "options_row_height",
+      "group": "layout",
+      "value": 25,
+      "unit": "px",
+      "source": "measured off docs/reference/loopback.png"
+    },
+    {
+      "name": "source_body_height",
+      "group": "layout",
+      "value": "max(20 * channels + 18, 70)",
+      "unit": "px",
+      "source": "measured off docs/reference/loopback.png"
+    },
+    {
+      "name": "output_body_height",
+      "group": "layout",
+      "value": "20 * channels + 21",
+      "unit": "px",
+      "source": "measured off docs/reference/loopback.png"
+    },
+    {
+      "name": "monitor_body_height",
+      "group": "layout",
+      "value": "20 * channels + 18",
+      "unit": "px",
+      "source": "measured off docs/reference/loopback.png"
+    },
+    {
+      "name": "device_icon_radius_tile",
+      "group": "layout",
+      "value": 21,
+      "unit": "px",
+      "source": "measured off docs/reference/loopback.png"
+    },
+    {
+      "name": "device_icon_radius_sidebar",
+      "group": "layout",
+      "value": 14,
+      "unit": "px",
+      "source": "measured off docs/reference/loopback.png"
+    },
+    {
+      "name": "socket_offset_from_tile_left",
+      "group": "layout",
+      "value": 185,
+      "unit": "px",
+      "source": "measured off docs/reference/loopback.png: the socket disc is centred 185 px right of the tile edge"
+    },
+    {
+      "name": "socket_offset_output_input",
+      "group": "layout",
+      "value": 17,
+      "unit": "px",
+      "source": "measured off docs/reference/loopback.png: the input socket of an output tile"
+    },
+    {
+      "name": "socket_radius",
+      "group": "layout",
+      "value": 4,
+      "unit": "px",
+      "source": "measured off docs/reference/loopback.png: the filled disc is 8 px across"
+    },
+    {
+      "name": "meter_width_source",
+      "group": "layout",
+      "value": 71,
+      "unit": "px",
+      "source": "measured off docs/reference/loopback.png: the level meter of a source channel row"
+    },
+    {
+      "name": "meter_width_output",
+      "group": "layout",
+      "value": 64,
+      "unit": "px",
+      "source": "measured off docs/reference/loopback.png: the level meter of an output channel row"
+    },
+    {
+      "name": "meter_width_monitor",
+      "group": "layout",
+      "value": 79,
+      "unit": "px",
+      "source": "measured off docs/reference/loopback.png: the level meter of a monitor channel row"
+    },
+    {
+      "name": "board_bottom",
+      "group": "layout",
+      "value": 572,
+      "unit": "px",
+      "source": "measured off docs/reference/loopback.png: the line under the board"
+    },
+    {
+      "name": "sidebar_bottom",
+      "group": "layout",
+      "value": 572,
+      "unit": "px",
+      "source": "measured off docs/reference/loopback.png: the line under the device list sits on the same row as the board line"
+    },
+    {
+      "name": "board_edge_column",
+      "group": "layout",
+      "value": "x 268, y 2..613",
+      "unit": "px",
+      "source": "measured off docs/reference/loopback.png: the one pixel edge between the device list and the board"
+    },
+    {
+      "name": "scrollbar_box",
+      "group": "layout",
+      "value": "x 1194..1198, y 119..461",
+      "unit": "px",
+      "source": "measured off docs/reference/loopback.png"
+    },
+    {
+      "name": "passthru_icon_red_ring",
+      "group": "layout",
+      "value": "outer radius 19, inner radius 13, arc 167..460 degrees, open at the lower left",
+      "unit": "px",
+      "source": "measured off docs/reference/loopback.png: the symbol of the place that carries the system audio, centre (320.5, 535.5)"
+    },
+    {
+      "name": "passthru_icon_teal_ring",
+      "group": "layout",
+      "value": "outer radius 11, inner radius 5, arc 163..460 degrees",
+      "unit": "px",
+      "source": "measured off docs/reference/loopback.png: the inner ring of the same symbol"
+    },
+    {
+      "name": "passthru_icon_bar",
+      "group": "layout",
+      "value": "y +5..+11, reaching x -17, round cap of radius 3",
+      "unit": "px",
+      "source": "measured off docs/reference/loopback.png: the bar that leaves the centre to the left"
+    },
+    {
+      "name": "passthru_icon_hook",
+      "group": "layout",
+      "value": "quarter circle of radius 8.25, line width 6.5, 0..90 degrees",
+      "unit": "px",
+      "source": "measured off docs/reference/loopback.png: the turn of the bar into the down stroke"
+    },
+    {
+      "name": "trial_badge_plate",
+      "group": "layout",
+      "value": "x 1087..1173, y 1..19, corner radius 6",
+      "unit": "px",
+      "source": "measured off docs/reference/loopback.png: the badge in the top right corner"
+    },
+    {
+      "name": "trial_badge_triangle",
+      "group": "layout",
+      "value": "apex (1098.6, 3.3), base y 13.7, x 1092.6..1104.7",
+      "unit": "px",
+      "source": "measured off docs/reference/loopback.png: the warning triangle inside the badge"
+    },
+    {
+      "name": "trial_badge_text",
+      "group": "layout",
+      "value": "Trial Mode at x 1112, y 8.5, size 11.4 bold",
+      "unit": "px",
+      "source": "measured off docs/reference/loopback.png: the words in the badge"
+    },
+    {
+      "name": "board_background_colour",
+      "group": "colours",
+      "value": "rgb(21, 26, 26)",
+      "unit": "rgb",
+      "source": "measured off docs/reference/loopback.png"
+    },
+    {
+      "name": "tile_background_colour",
+      "group": "colours",
+      "value": "rgb(30, 35, 37)",
+      "unit": "rgb",
+      "source": "measured off docs/reference/loopback.png"
+    },
+    {
+      "name": "tile_header_colour",
+      "group": "colours",
+      "value": "rgb(73, 83, 85)",
+      "unit": "rgb",
+      "source": "measured off docs/reference/loopback.png"
+    },
+    {
+      "name": "tile_separator_colour",
+      "group": "colours",
+      "value": "rgb(44, 51, 53)",
+      "unit": "rgb",
+      "source": "measured off docs/reference/loopback.png"
+    },
+    {
+      "name": "selected_card_colour",
+      "group": "colours",
+      "value": "rgb(26, 72, 72)",
+      "unit": "rgb",
+      "source": "measured off docs/reference/loopback.png"
+    },
+    {
+      "name": "device_icon_colour",
+      "group": "colours",
+      "value": "rgb(133, 133, 133)",
+      "unit": "rgb",
+      "source": "measured off docs/reference/loopback.png"
+    },
+    {
+      "name": "meter_fill_colour",
+      "group": "colours",
+      "value": "rgb(73, 83, 85)",
+      "unit": "rgb",
+      "source": "measured off docs/reference/loopback.png: the body of an idle level meter"
+    },
+    {
+      "name": "meter_edge_colour",
+      "group": "colours",
+      "value": "rgb(67, 75, 78)",
+      "unit": "rgb",
+      "source": "measured off docs/reference/loopback.png: the soft one pixel edge around a level meter"
+    },
+    {
+      "name": "socket_centre_colour",
+      "group": "colours",
+      "value": "rgb(76, 82, 83)",
+      "unit": "rgb",
+      "source": "measured off docs/reference/loopback.png: the middle of a socket disc"
+    },
+    {
+      "name": "socket_edge_colour",
+      "group": "colours",
+      "value": "rgb(89, 99, 101)",
+      "unit": "rgb",
+      "source": "measured off docs/reference/loopback.png: the rim of a socket disc"
+    },
+    {
+      "name": "board_edge_colour",
+      "group": "colours",
+      "value": "rgb(23, 27, 28)",
+      "unit": "rgb",
+      "source": "measured off docs/reference/loopback.png: the one pixel edge between the device list and the board"
+    },
+    {
+      "name": "sidebar_line_colour",
+      "group": "colours",
+      "value": "rgb(20, 20, 20)",
+      "unit": "rgb",
+      "source": "measured off docs/reference/loopback.png: the line under the device list"
+    },
+    {
+      "name": "board_line_colour",
+      "group": "colours",
+      "value": "rgb(47, 51, 52)",
+      "unit": "rgb",
+      "source": "measured off docs/reference/loopback.png: the line under the board"
+    },
+    {
+      "name": "tile_default_enabled",
+      "group": "tiles",
+      "value": "on",
+      "unit": "state",
+      "source": "function 0x10001a8bc -[LBTile init]: enabled is 1; function 0x10001ac8c -[LBTile raUpdateFromPlist:] gives the same default to a tile restored from a saved board"
+    },
+    {
+      "name": "tile_default_volume",
+      "group": "tiles",
+      "value": 1,
+      "unit": "ratio",
+      "source": "function 0x10001a8bc -[LBTile init]: volumeLevel starts at 100 per cent; function 0x10001ac8c -[LBTile raUpdateFromPlist:] gives the same default to a tile restored from a saved board"
+    },
+    {
+      "name": "tile_default_muted",
+      "group": "tiles",
+      "value": "off",
+      "unit": "state",
+      "source": "function 0x10001a8bc -[LBTile init]: muted is 0"
+    },
+    {
+      "name": "monitor_volume_multiplier",
+      "group": "tiles",
+      "value": "volume / 100",
+      "unit": "ratio",
+      "source": "function 0x10000b31c -[LBMonitor effectiveVolumeMultiplierWithDevice:]: a straight line, no curve"
+    },
+    {
+      "name": "output_channel_plus",
+      "group": "board",
+      "value": "one more channel on the bus",
+      "unit": "rule",
+      "source": "inferred: function 0x100004e7c -[LBDeviceEditorController addOutputButton] only builds the button, and the action it is bound to was not found in the binary",
+      "estimated": true
+    },
+    {
+      "name": "mixer_tick",
+      "group": "audio",
+      "value": 0.005,
+      "unit": "s",
+      "source": "the design of the rebuild in src/audio.rs; how the original times its mixer was not read",
+      "estimated": true
+    },
+    {
+      "name": "buffer_headroom",
+      "group": "audio",
+      "value": 0.008,
+      "unit": "s",
+      "source": "src/audio.rs: each elastic buffer targets the largest observed device I/O block plus resampler lookahead and this scheduling headroom",
+      "estimated": true
+    },
+    {
+      "name": "resampler_taps",
+      "group": "audio",
+      "value": 256,
+      "unit": "count",
+      "source": "the design of the rebuild in src/audio.rs: a windowed sinc kernel with this many taps",
+      "estimated": true
+    },
+    {
+      "name": "resampler_phases",
+      "group": "audio",
+      "value": 256,
+      "unit": "count",
+      "source": "the design of the rebuild in src/audio.rs: how finely the kernel is resolved between two frames",
+      "estimated": true
+    },
+    {
+      "name": "resampler_window",
+      "group": "audio",
+      "value": 6.76,
+      "unit": "Kaiser beta",
+      "source": "the design of the rebuild in src/audio.rs: the shape of the Kaiser window of the kernel",
+      "estimated": true
+    },
+    {
+      "name": "resampler_stopband",
+      "group": "audio",
+      "value": "about 70 dB",
+      "unit": "dB",
+      "source": "measured on the kernel of the rebuild with a script: going from 48 kHz to 44.1 kHz the response is flat to 21.5 kHz and below 0.001 from 22.5 kHz",
+      "estimated": true
+    },
+    {
+      "name": "resampler_edge",
+      "group": "audio",
+      "value": "half of the lower of the two rates",
+      "unit": "rule",
+      "source": "the design of the rebuild in src/audio.rs; a test sends 19 kHz and 23.9 kHz from 48 kHz into 44.1 kHz: the first comes through, the second stays below 0.01",
+      "estimated": true
+    },
+    {
+      "name": "meter_enabled_rule",
+      "group": "meters",
+      "value": "a meter measures only while its tile is on, the device of the tile is on and selected, and the tile is on screen",
+      "unit": "rule",
+      "source": "function 0x10001b140 -[LBTile enabledForMeter]; which of its calls lead to the channel meters was not traced, and the shorter function 0x10001b364 -[LBTile enabledForLevelMeter] was not read"
+    },
+    {
+      "name": "meter_active_threshold",
+      "group": "meters",
+      "value": 0.1,
+      "unit": "RMS",
+      "source": "function 0x10000efb0 -[LBMeterSource activeValueForUID:], constant 0x100043438: a source counts as having signal above this. It does not set the bar"
+    },
+    {
+      "name": "meter_scale",
+      "group": "meters",
+      "value": "linear",
+      "unit": "scale",
+      "source": "GX.framework function 0x1079c -[GXMeterLayer setMeterValue:]: the bar is placed at width x value, with no decibel curve"
+    },
+    {
+      "name": "meter_frame_divider",
+      "group": "meters",
+      "value": 2,
+      "unit": "count",
+      "source": "GX.framework function 0x70a8 -[GXLevelMeter raSetInfo:]: the frame rate divider starts at 2"
+    },
+    {
+      "name": "meter_fall_per_update",
+      "group": "meters",
+      "value": 0.03,
+      "unit": "full scale per update",
+      "source": "GX.framework function 0x7a84 -[GXLevelMeter updateMeter], literal at 0x5fe78: the bar falls this much times the frame divider on every update"
+    },
+    {
+      "name": "meter_hold_frames",
+      "group": "meters",
+      "value": 31,
+      "unit": "frames",
+      "source": "GX.framework function 0x7a84 -[GXLevelMeter updateMeter]: the marker jumps to a higher peak, or holds its peak this many frames before it lets go"
+    },
+    {
+      "name": "meter_hold_fall_per_update",
+      "group": "meters",
+      "value": 0.01,
+      "unit": "full scale per update",
+      "source": "GX.framework function 0x7a84 -[GXLevelMeter updateMeter], literal at 0x5fe60: after those 31 frames the marker goes down this much times the frame divider on every update, and not below 0"
+    },
+    {
+      "name": "meter_hold_fade_per_update",
+      "group": "meters",
+      "value": 0.01,
+      "unit": "alpha per update",
+      "source": "GX.framework function 0x777c -[GXLevelMeter _setPeakHoldValue:], literal at 0x5fe60: the opacity of the marker goes down this much times the frame divider on every update"
+    },
+    {
+      "name": "meter_hold_hidden_below",
+      "group": "meters",
+      "value": 0.05,
+      "unit": "full scale",
+      "source": "GX.framework function 0x777c -[GXLevelMeter _setPeakHoldValue:], literal at 0x5fe68: at or below this the opacity of the marker only fades, so the marker disappears"
+    },
+    {
+      "name": "meter_hold_opacity",
+      "group": "meters",
+      "value": 0.7,
+      "unit": "alpha",
+      "source": "GX.framework function 0x777c -[GXLevelMeter _setPeakHoldValue:], literals at 0x5fe70 and 0x5fe88: the least opacity of the marker while it stays in place above 0.05. It is passed to setOpacity: on the layer of the marker"
+    },
+    {
+      "name": "meter_hold_new_peak_opacity",
+      "group": "meters",
+      "value": 1,
+      "unit": "alpha",
+      "source": "GX.framework function 0x777c -[GXLevelMeter _setPeakHoldValue:]: when the marker lands higher than where it was, its opacity is set to 1; it then fades by 0.01 x frame divider an update, to 0.7 while it holds and to 0 once it lets go"
+    },
+    {
+      "name": "meter_clip_hold_threshold",
+      "group": "meters",
+      "value": 0.96,
+      "unit": "full scale",
+      "source": "GX.framework function 0x7a84 -[GXLevelMeter updateMeter], literal at 0x5fe80: when a new peak arrives and the clip reading is above this, the marker is set full. updateMeter ends by passing that reading on as the clip (setValuePeak:peakHold:rms:clip:)"
+    },
+    {
+      "name": "meter_clip_light_opacity_gain",
+      "group": "meters",
+      "value": 2,
+      "unit": "times",
+      "source": "GX.framework function 0x7954 -[GXLevelMeter _setClipValue:]: the clip value is taken this many times and limited to 0..1"
+    },
+    {
+      "name": "meter_clip_light_opacity",
+      "group": "meters",
+      "value": "2 x clip, at most 1",
+      "unit": "alpha",
+      "source": "GX.framework function 0x7954 -[GXLevelMeter _setClipValue:]: the clip value is doubled and limited to 0..1"
+    },
+    {
+      "name": "meter_clip_light_time",
+      "group": "meters",
+      "value": 2,
+      "unit": "s",
+      "source": "function 0x100010998 -[LBGXLevelMeter setValuePeak:peakHold:rms:clip:]: the light goes to 1 at once and fades in a straight line (1 - 0.5 x seconds) until it is 0"
+    },
+    {
+      "name": "meter_clip_fade_per_second",
+      "group": "meters",
+      "value": 0.5,
+      "unit": "full scale per s",
+      "source": "function 0x100010998 -[LBGXLevelMeter setValuePeak:peakHold:rms:clip:]: 1 - 0.5 x seconds"
+    },
+    {
+      "name": "meter_update_rate",
+      "group": "meters",
+      "value": 30,
+      "unit": "Hz",
+      "source": "estimate: the original counts in display frames, 30 a second is assumed here to turn its per-update numbers into per-second ones",
+      "estimated": true
+    },
+    {
+      "name": "meter_fall_per_second",
+      "group": "meters",
+      "value": 1.8,
+      "unit": "full scale per s",
+      "source": "derived from the original: 0.03 x frame divider 2 x 30 updates a second",
+      "estimated": true
+    },
+    {
+      "name": "meter_hold_time",
+      "group": "meters",
+      "value": 1.033,
+      "unit": "s",
+      "source": "derived from the original: 31 frames of a 30 Hz display, 31 / 30",
+      "estimated": true
+    },
+    {
+      "name": "meter_hold_fall_per_second",
+      "group": "meters",
+      "value": 0.3,
+      "unit": "full scale per s",
+      "source": "derived from the original: 0.01 x 30 updates a second",
+      "estimated": true
+    },
+    {
+      "name": "meter_hold_fade_per_second",
+      "group": "meters",
+      "value": 0.3,
+      "unit": "alpha per s",
+      "source": "derived from the original: 0.01 x 30 updates a second",
+      "estimated": true
+    },
+    {
+      "name": "meter_peak_colour",
+      "group": "meters",
+      "value": "rgb(60, 190, 190)",
+      "unit": "rgb",
+      "source": "estimate: every meter in docs/reference/loopback.png is at rest, so a lit bar is given the selection colour that was measured off the same picture",
+      "estimated": true
+    },
+    {
+      "name": "meter_hold_colour",
+      "group": "meters",
+      "value": "rgb(144, 144, 144)",
+      "unit": "rgb",
+      "source": "estimate: no marker shows in docs/reference/loopback.png, so the marker is drawn in this grey",
+      "estimated": true
+    },
+    {
+      "name": "meter_clip_colour",
+      "group": "meters",
+      "value": "rgb(255, 59, 48)",
+      "unit": "rgb",
+      "source": "estimate: no clip light shows in docs/reference/loopback.png",
+      "estimated": true
+    },
+    {
+      "name": "meter_clip_light_width",
+      "group": "meters",
+      "value": 4,
+      "unit": "px",
+      "source": "estimate: the clip light is drawn as a strip at the end of the meter",
+      "estimated": true
+    }
+  ]
+}

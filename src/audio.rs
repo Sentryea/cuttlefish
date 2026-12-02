@@ -1,0 +1,1838 @@
+//! The audio engine.
+//!
+//! Capture streams read the real input devices and playback streams write the
+//! real output devices. Between them sits a mixer on a thread of its own that
+//! runs at a fixed rate: every few milliseconds it takes what the capture
+//! streams have put into their buffers, adds the channels that are wired
+//! together and hands the result to the playback streams.
+//!
+//! Each elastic buffer sizes itself from the device's I/O blocks, with room
+//! for mixer scheduling and resampler lookahead. Drift control keeps devices
+//! with independent clocks in sync; a windowed sinc kernel converts rates.
+
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use cpal::{Device, SampleFormat, StreamConfig};
+use crate::profile::{Effect, Wire};
+use crate::virtual_audio::Format;
+
+mod flow;
+mod telemetry;
+pub use telemetry::{BINS as WAVE_BINS, BIN_FRAMES as WAVE_BIN_FRAMES};
+
+/// The rate the mixer runs at.
+pub const ENGINE_RATE: f32 = 44_100.0;
+
+/// How often the mixer runs.
+const TICK: Duration = Duration::from_millis(5);
+/// The most frames one pass of the mixer produces, so it catches up in a few
+/// steps after its thread was held up instead of all at once.
+const MAX_TICK_FRAMES: usize = ENGINE_RATE as usize / 4;
+/// How long to wait before a stream that failed is opened again.
+const RETRY_AFTER: Duration = Duration::from_secs(1);
+/// A running stream that moves nothing for this long is treated as gone.
+const SILENT_LIMIT: f32 = 2.0;
+
+/// Taps of the resampling kernel and how finely its phase is resolved.
+const TAPS: usize = 256;
+const PHASES: usize = 256;
+/// How many frames the kernel reaches ahead of, and behind, the point it reads.
+const AHEAD: usize = TAPS / 2;
+const BEHIND: usize = TAPS / 2 - 1;
+/// Shape of the Kaiser window: about 70 dB of stopband.
+const KAISER_BETA: f32 = 6.76;
+
+/// Size of the ring of an elastic buffer, in frames.
+const CAP: usize = 8192;
+/// Scheduling headroom in seconds, in addition to the device block and lookahead.
+const BUFFER_HEADROOM: f64 = 0.008;
+const DRIFT_GAIN: f32 = 0.01;
+/// The most the reader of a buffer may run faster or slower than its writer.
+const DRIFT_LIMIT: f32 = 0.02;
+const DRIFT_SMOOTH: f32 = 0.5;
+/// How much of the level fades in or out with every frame while a buffer
+/// starts or stops delivering.
+const FADE_STEP: f32 = 1.0 / 88.0;
+
+/// How fast the bar of a meter falls, in full scale per second.
+const METER_FALL: f32 = 1.8;
+/// How long the marker of a meter holds the peak it saw.
+const HOLD_TIME: f32 = 31.0 / 30.0;
+/// How fast the marker lets go after that, in full scale per second.
+const HOLD_FALL: f32 = 0.3;
+/// How fast the marker dims, in opacity per second.
+const HOLD_FADE: f32 = 0.3;
+/// The least opaque the marker gets while it stays where it is. Once it lets
+/// go it keeps dimming until it is gone.
+const HOLD_FLOOR: f32 = 0.7;
+/// How fast the clip light fades, so it is gone after two seconds.
+const CLIP_FADE: f32 = 0.5;
+/// While the clip light is still brighter than this, a new peak puts the
+/// marker all the way at the top.
+const CLIP_HOLD_FULL: f32 = 0.96;
+
+// --- what the window sees ----------------------------------------------------
+
+/// The numbers the mixer really runs with, as one line of text.
+///
+/// These are the same numbers the mechanics sheet lists, so the sheet can be
+/// read next to what the program does instead of next to what its source
+/// says.
+pub fn settings() -> String {
+    format!(
+        "engine {} Hz, mixer tick {} ms, buffer I/O block + lookahead + {:.0} ms, \
+         resampler {TAPS} taps x {PHASES} phases (window {KAISER_BETA}), \
+         meter falls {METER_FALL}/s, holds {HOLD_TIME:.3} s and lets go \
+         {HOLD_FALL}/s at {HOLD_FLOOR}, clip light from {CLIP_HOLD_FULL} \
+         fading {CLIP_FADE}/s",
+        ENGINE_RATE as u32,
+        TICK.as_millis(),
+        BUFFER_HEADROOM * 1000.0,
+    )
+}
+
+/// What has become of the stream of one device.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum StreamState {
+    #[default]
+    Idle,
+    Running,
+    Failed,
+}
+
+/// A capture or playback device the user can pick from.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct DeviceInfo {
+    pub id: String,
+    pub name: String,
+    pub channels: usize,
+    pub is_default: bool,
+    pub sample_rate: u32,
+}
+
+/// What one meter shows: `peak` is the bar, `hold` the marker that stays
+/// behind after a peak, `mark` how opaque that marker is, and `clip` a value
+/// from 0 to 1 that the clip light fades along.
+#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize)]
+pub struct Level {
+    pub peak: f32,
+    pub hold: f32,
+    /// How opaque the marker is, from 0 to 1.
+    pub mark: f32,
+    pub clip: f32,
+}
+
+/// What the engine tells the window about one stream.
+#[derive(Clone, Debug, Default)]
+pub struct StreamInfo {
+    pub state: StreamState,
+    /// Why the stream is not running, when it is not.
+    pub error: String,
+    /// How many frames the stream has moved since it was opened.
+    pub frames: u64,
+    /// How many times the buffer of the stream ran dry.
+    pub dropouts: u64,
+    /// One meter per channel.
+    pub levels: Vec<Level>,
+    /// The rate negotiated with the endpoint, when a stream is open.
+    pub sample_rate: Option<u32>,
+    /// Actual endpoint width and last observed I/O callback (frames, not samples).
+    pub channels: Option<usize>,
+    pub buffer_frames: Option<usize>,
+    pub target: Option<Target>,
+    ticket: u64,
+    /// The loudest sample of every channel since the meters were last read.
+    pending: Vec<f32>,
+}
+
+/// Everything the engine tells the window, read in one go.
+#[derive(Clone, Debug, Default)]
+pub struct Shared {
+    pub scope: u64,
+    pub sources: Vec<StreamInfo>,
+    pub monitors: Vec<StreamInfo>,
+    /// The meter of every output channel of the board.
+    pub bus: Vec<Level>,
+    pub telemetry: telemetry::Report,
+    pub effect_errors: Vec<flow::EffectReport>,
+}
+
+// --- what the window asks for ------------------------------------------------
+
+/// How the board is wired.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Graph {
+    pub scope: u64,
+    pub wires: Vec<Wire>,
+    pub effects: Vec<Effect>,
+    pub source_gain: Vec<f32>,
+    pub monitor_gain: Vec<f32>,
+    pub master: f32,
+    pub out_channels: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Target {
+    Device(String),
+    Application(String),
+    Virtual { id: u64, channels: usize, format: Format },
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Plan {
+    pub graph: Graph,
+    pub sources: Vec<Option<Target>>,
+    pub outputs: Vec<Option<Target>>,
+}
+
+/// The engine: a thread of its own that is talked to through a queue.
+pub struct Engine {
+    cmd: Sender<Cmd>,
+    shared: Arc<Mutex<Shared>>,
+    stopped: Arc<AtomicBool>,
+    worker: Option<thread::JoinHandle<()>>,
+}
+
+impl Engine {
+    pub fn new() -> Self {
+        let (cmd, inbox) = channel::<Cmd>();
+        let shared = Arc::new(Mutex::new(Shared::default()));
+        let stopped = Arc::new(AtomicBool::new(false));
+        let tickets = Arc::new(AtomicU64::new(0));
+        let worker = thread::Builder::new()
+            .name("audio-engine".into())
+            .spawn({
+                let (shared, stopped, tickets, opener) = (
+                    Arc::clone(&shared),
+                    Arc::clone(&stopped),
+                    Arc::clone(&tickets),
+                    cmd.clone(),
+                );
+                move || engine_loop(inbox, opener, &shared, &stopped, &tickets)
+            })
+            .expect("the audio engine could not be started");
+        Self { cmd, shared, stopped, worker: Some(worker) }
+    }
+
+    /// Update the routes and their stream assignments together.
+    pub fn configure(&self, plan: Plan) {
+        let _ = self.cmd.send(Cmd::Configure(plan));
+    }
+
+    /// Read everything the engine knows right now.
+    pub fn snapshot(&self) -> Shared {
+        self.shared.lock().map(|s| s.clone()).unwrap_or_default()
+    }
+
+    /// Stop the mixer. The streams close with it.
+    pub fn shutdown(&self) {
+        self.stopped.store(true, Ordering::Relaxed);
+        let _ = self.cmd.send(Cmd::Stop);
+    }
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        self.shutdown();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Side {
+    Source,
+    Monitor,
+}
+
+enum Cmd {
+    Stop,
+    Configure(Plan),
+    /// The answer of a thread that was sent to open a device.
+    Opened {
+        side: Side,
+        index: usize,
+        ticket: u64,
+        result: Result<Handle, String>,
+    },
+}
+
+/// What the engine works with of an open stream: the buffer it feeds or reads
+/// from. When the last of it is dropped the stream closes.
+struct Handle {
+    buf: Arc<Mutex<Elastic>>,
+    channels: usize,
+    sample_rate: u32,
+    /// Cleared when the handle goes, so the thread that holds the stream
+    /// closes it, and its callbacks keep their hands off the place on the
+    /// board it belonged to.
+    live: Arc<AtomicBool>,
+}
+
+impl Drop for Handle {
+    fn drop(&mut self) {
+        self.live.store(false, Ordering::Relaxed);
+    }
+}
+
+/// A stream that is open. It stays on the thread that opened it: Core Audio
+/// does not let a stream be handed over to another thread. That thread waits
+/// until the engine lets go of the handle, and then the stream closes.
+struct Opened {
+    stream: DeviceStream,
+    handle: Handle,
+}
+
+enum DeviceStream {
+    Physical { _stream: cpal::Stream },
+    #[cfg(target_os = "macos")]
+    Native { _stream: crate::virtual_audio::Stream },
+}
+
+/// What the engine knows about one place of the board.
+#[derive(Default)]
+struct Slot {
+    target: Option<Target>,
+    rt: Option<Handle>,
+    /// Which open this place is waiting for; every open gets its own number.
+    ticket: u64,
+    opening: bool,
+    retry: Option<Instant>,
+    /// The frames the stream had moved at the last look.
+    seen: u64,
+    silent: f32,
+}
+
+fn engine_loop(
+    inbox: Receiver<Cmd>,
+    opener: Sender<Cmd>,
+    shared: &Arc<Mutex<Shared>>,
+    stopped: &AtomicBool,
+    tickets: &AtomicU64,
+) {
+    let mut graph = Graph::default();
+    let mut sources: Vec<Slot> = Vec::new();
+    let mut monitors: Vec<Slot> = Vec::new();
+    let mut mixer = Mixer::default();
+    let mut meters = Meters::default();
+    let mut last = Instant::now();
+    let mut report_at = last;
+    let mut carry = 0.0f64;
+    let mut streams = Vec::new();
+
+    loop {
+        // One wait for a command or the next tick, then everything that piled up.
+        match inbox.recv_timeout(TICK) {
+            Ok(cmd) => handle(cmd, &mut graph, &mut sources, &mut monitors, shared),
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+        while let Ok(cmd) = inbox.try_recv() {
+            handle(cmd, &mut graph, &mut sources, &mut monitors, shared);
+        }
+        if stopped.load(Ordering::Relaxed) {
+            break;
+        }
+
+        let dt = last.elapsed().as_secs_f32().min(0.25);
+        last = Instant::now();
+        carry += f64::from(dt) * f64::from(ENGINE_RATE);
+        let frames = (carry as usize).min(MAX_TICK_FRAMES);
+        carry -= frames as f64;
+
+        mix(&sources, &monitors, &graph, &mut mixer, frames, dt);
+
+        {
+            let mut s = shared.lock().unwrap();
+            if last >= report_at {
+                s.telemetry = mixer.telemetry.report();
+                s.effect_errors = mixer.flow.errors();
+                report_at = last + Duration::from_millis(32);
+            }
+            for (info, drops) in s.sources.iter_mut().zip(&mixer.source_drop) {
+                info.dropouts = *drops;
+            }
+            for (info, peaks) in s.monitors.iter_mut().zip(&mixer.mon_peak) {
+                for (pending, peak) in info.pending.iter_mut().zip(peaks) {
+                    *pending = pending.max(*peak);
+                }
+            }
+            for (info, drops) in s.monitors.iter_mut().zip(&mixer.mon_drop) {
+                info.dropouts = *drops;
+            }
+            let outs = graph.out_channels.max(1);
+            meters.step(&mut s, &mixer.bus_peak, &sources, &monitors, outs, dt);
+            watch(&mut sources, &mut s.sources, dt);
+            watch(&mut monitors, &mut s.monitors, dt);
+        }
+        // Devices are opened on threads of their own: opening one can take a
+        // moment, and the sound that is already running must not wait for it.
+        streams.retain(|worker: &thread::JoinHandle<()>| !worker.is_finished());
+        reopen(&mut sources, Side::Source, &opener, shared, tickets, &mut streams);
+        reopen(&mut monitors, Side::Monitor, &opener, shared, tickets, &mut streams);
+    }
+    // Drop both live handles and any late open results before joining their
+    // owners. No stream may outlive a completed engine shutdown.
+    drop(sources);
+    drop(monitors);
+    drop(inbox);
+    for worker in streams {
+        let _ = worker.join();
+    }
+}
+
+fn handle(
+    cmd: Cmd,
+    graph: &mut Graph,
+    sources: &mut Vec<Slot>,
+    monitors: &mut Vec<Slot>,
+    shared: &Mutex<Shared>,
+) {
+    match cmd {
+        Cmd::Stop => {}
+        Cmd::Configure(plan) => {
+            *graph = plan.graph;
+            let mut s = shared.lock().unwrap();
+            if s.scope != graph.scope {
+                s.scope = graph.scope;
+                s.telemetry = Default::default();
+                s.effect_errors.clear();
+                s.bus.clear();
+            }
+            assign(sources, &mut s.sources, plan.sources);
+            assign(monitors, &mut s.monitors, plan.outputs);
+        }
+        Cmd::Opened { side, index, ticket, result } => {
+            let slots = match side {
+                Side::Source => &mut *sources,
+                Side::Monitor => &mut *monitors,
+            };
+            let Some(slot) = slots.get_mut(index) else {
+                return;
+            };
+            // An answer that belongs to an earlier open is dropped together
+            // with the stream in it.
+            if slot.ticket != ticket || slot.target.is_none() {
+                return;
+            }
+            slot.opening = false;
+            let mut s = shared.lock().unwrap();
+            let infos = match side {
+                Side::Source => &mut s.sources,
+                Side::Monitor => &mut s.monitors,
+            };
+            let Some(info) = infos.get_mut(index) else {
+                return;
+            };
+            match result {
+                Ok(rt) => {
+                    info.pending.resize(rt.channels, 0.0);
+                    info.state = StreamState::Running;
+                    info.error.clear();
+                    info.frames = 0;
+                    info.dropouts = 0;
+                    info.sample_rate = Some(rt.sample_rate);
+                    info.channels = Some(rt.channels);
+                    info.buffer_frames = None;
+                    slot.seen = 0;
+                    slot.silent = 0.0;
+                    slot.retry = None;
+                    slot.rt = Some(rt);
+                }
+                Err(err) => {
+                    info.state = StreamState::Failed;
+                    info.error = err;
+                    slot.retry = Some(Instant::now() + RETRY_AFTER);
+                }
+            }
+        }
+    }
+}
+
+fn assign(slots: &mut Vec<Slot>, infos: &mut Vec<StreamInfo>, targets: Vec<Option<Target>>) {
+    slots.resize_with(targets.len(), Slot::default);
+    infos.resize_with(targets.len(), StreamInfo::default);
+    for ((slot, info), target) in slots.iter_mut().zip(infos).zip(targets) {
+        if slot.target != target {
+            *slot = Slot { target: target.clone(), ..Default::default() };
+            *info = StreamInfo { target, ..Default::default() };
+        }
+    }
+}
+
+/// Look for streams that failed or stopped delivering, and close them so they
+/// are opened again.
+fn watch(slots: &mut [Slot], infos: &mut [StreamInfo], dt: f32) {
+    for (slot, info) in slots.iter_mut().zip(infos) {
+        if slot.rt.is_none() {
+            continue;
+        }
+        let moved = info.frames.saturating_sub(slot.seen);
+        slot.seen = info.frames;
+        slot.silent = if moved > 0 { 0.0 } else { slot.silent + dt };
+        let gone = if info.state == StreamState::Failed {
+            true
+        } else if slot.silent >= SILENT_LIMIT {
+            info.state = StreamState::Failed;
+            info.error = "the device stopped delivering audio".to_owned();
+            true
+        } else {
+            false
+        };
+        if gone {
+            slot.rt = None;
+            slot.retry = Some(Instant::now() + RETRY_AFTER);
+            info.ticket = 0;
+        }
+    }
+}
+
+/// Open the devices that should be running and are not.
+fn reopen(
+    slots: &mut [Slot],
+    side: Side,
+    opener: &Sender<Cmd>,
+    shared: &Arc<Mutex<Shared>>,
+    tickets: &AtomicU64,
+    streams: &mut Vec<thread::JoinHandle<()>>,
+) {
+    for (index, slot) in slots.iter_mut().enumerate() {
+        let Some(target) = &slot.target else { continue };
+        if slot.rt.is_some() || slot.opening {
+            continue;
+        }
+        if slot.retry.map_or(false, |at| Instant::now() < at) {
+            continue;
+        }
+        slot.opening = true;
+        slot.ticket = tickets.fetch_add(1, Ordering::Relaxed) + 1;
+        let ticket = slot.ticket;
+        let target = target.clone();
+        {
+            let mut state = shared.lock().unwrap();
+            let infos = match side { Side::Source => &mut state.sources, Side::Monitor => &mut state.monitors };
+            infos[index].ticket = ticket;
+        }
+        let shared = Arc::clone(shared);
+        let opener = opener.clone();
+        // If the thread cannot be started the place is simply looked at again
+        // on the next tick.
+        match thread::Builder::new()
+            .name("audio-open".into())
+            .spawn(move || {
+                let held = match open(side, &target, index, ticket, &shared) {
+                    Ok(Opened { stream, handle }) => {
+                        let live = Arc::clone(&handle.live);
+                        // The engine is told first. An answer that is not wanted
+                        // any more is dropped there, and that lets go of the stream.
+                        let _ = opener.send(Cmd::Opened { side, index, ticket, result: Ok(handle) });
+                        Some((stream, live))
+                    }
+                    Err(err) => {
+                        let _ = opener.send(Cmd::Opened { side, index, ticket, result: Err(err) });
+                        None
+                    }
+                };
+                // The stream stays open on this thread until the engine lets go
+                // of what it was given; then it is closed here.
+                if let Some((stream, live)) = held {
+                    while live.load(Ordering::Relaxed) {
+                        thread::sleep(TICK);
+                    }
+                    drop(stream);
+                }
+            })
+        {
+            Ok(worker) => streams.push(worker),
+            Err(_) => slot.opening = false,
+        }
+    }
+}
+
+// --- mixing ------------------------------------------------------------------
+
+#[derive(Default)]
+struct Mixer {
+    inputs: Vec<f32>,
+    offsets: Vec<usize>,
+    widths: Vec<usize>,
+    flow: flow::Flow,
+    telemetry: telemetry::Telemetry,
+    bus_peak: Vec<f32>,
+    playback: Vec<f32>,
+    source_drop: Vec<u64>,
+    mon_peak: Vec<Vec<f32>>,
+    mon_drop: Vec<u64>,
+}
+
+fn mix(sources: &[Slot], monitors: &[Slot], graph: &Graph, mixer: &mut Mixer, frames: usize, dt: f32) {
+    let mut stride = 0;
+    mixer.offsets.clear();
+    mixer.widths.clear();
+    for slot in sources {
+        let channels = slot.rt.as_ref().map_or(0, |rt| rt.channels);
+        mixer.offsets.push(stride);
+        mixer.widths.push(channels);
+        stride += channels;
+    }
+    mixer.inputs.clear();
+    mixer.inputs.resize(frames * stride, 0.0);
+    mixer.source_drop.clear();
+    mixer.source_drop.resize(sources.len(), 0);
+    for (index, slot) in sources.iter().enumerate() {
+        let Some(rt) = &slot.rt else { continue; };
+        let from = mixer.offsets[index];
+        let mut buffer = rt.buf.lock().unwrap();
+        buffer.steer(dt);
+        if frames > 0 { buffer.read(&mut mixer.inputs[from..], frames, stride); }
+        mixer.source_drop[index] = buffer.dropouts;
+    }
+
+    // Resolve graph changes off the Core Audio/CPAL callbacks. In particular,
+    // an effect processes its block with no stream buffer locked.
+    let input = flow::Input { samples: &mixer.inputs, stride, offsets: &mixer.offsets, widths: &mixer.widths };
+    mixer.flow.prepare(graph, monitors.len());
+    mixer.flow.render(graph, &input, frames);
+    let width = graph.out_channels.max(1);
+    let bus = mixer.flow.bus();
+    mixer.bus_peak.clear();
+    mixer.bus_peak.resize(width, 0.0);
+    for frame in bus.chunks_exact(width) {
+        for (peak, sample) in mixer.bus_peak.iter_mut().zip(frame) {
+            *peak = peak.max((sample * graph.master).abs());
+        }
+    }
+    mixer.telemetry.record(graph.scope, bus, width, graph.master);
+
+    mixer.mon_peak.resize_with(monitors.len(), Vec::new);
+    mixer.mon_drop.resize(monitors.len(), 0);
+    for (index, slot) in monitors.iter().enumerate() {
+        let peaks = &mut mixer.mon_peak[index];
+        peaks.clear();
+        mixer.mon_drop[index] = 0;
+        let Some(rt) = &slot.rt else { continue; };
+        mixer.playback.clear();
+        mixer.playback.resize(frames * rt.channels, 0.0);
+        mixer.flow.monitor(graph, &input, index, rt.channels, &mut mixer.playback);
+        peaks.resize(rt.channels, 0.0);
+        for frame in mixer.playback.chunks_exact_mut(rt.channels) {
+            for (peak, sample) in peaks.iter_mut().zip(frame) {
+                if !sample.is_finite() { *sample = 0.0; }
+                *peak = peak.max(sample.abs());
+            }
+        }
+        let mut buffer = rt.buf.lock().unwrap();
+        for frame in mixer.playback.chunks_exact(rt.channels) {
+            if buffer.full() { buffer.jump = true; } else { buffer.push(frame); }
+        }
+        mixer.mon_drop[index] = buffer.dropouts;
+        buffer.steer(dt);
+    }
+}
+
+// --- meters ------------------------------------------------------------------
+
+/// One meter and how long its marker has held.
+#[derive(Clone, Default)]
+struct Meter {
+    level: Level,
+    age: f32,
+}
+
+#[derive(Default)]
+struct Meters {
+    sources: Vec<Vec<Meter>>,
+    bus: Vec<Meter>,
+    monitors: Vec<Vec<Meter>>,
+}
+
+impl Meters {
+    fn step(
+        &mut self,
+        s: &mut Shared,
+        bus_peak: &[f32],
+        sources: &[Slot],
+        monitors: &[Slot],
+        outs: usize,
+        dt: f32,
+    ) {
+        self.sources.resize(s.sources.len(), Vec::new());
+        self.monitors.resize(s.monitors.len(), Vec::new());
+        self.bus.resize(outs, Meter::default());
+        s.bus.resize(outs, Level::default());
+        for ((meter, level), peak) in self.bus.iter_mut().zip(&mut s.bus).zip(bus_peak) {
+            step_meter(meter, *peak, dt);
+            *level = meter.level;
+        }
+        step_side(
+            &mut self.sources,
+            &mut s.sources,
+            sources.iter().map(|slot| slot.rt.is_some()),
+            dt,
+        );
+        step_side(
+            &mut self.monitors,
+            &mut s.monitors,
+            monitors.iter().map(|slot| slot.rt.is_some()),
+            dt,
+        );
+    }
+}
+
+fn step_side(
+    meters: &mut [Vec<Meter>],
+    infos: &mut [StreamInfo],
+    live: impl Iterator<Item = bool>,
+    dt: f32,
+) {
+    for ((meter, info), live) in meters.iter_mut().zip(infos).zip(live) {
+        meter.resize(info.pending.len(), Meter::default());
+        info.levels.resize(info.pending.len(), Level::default());
+        for ((meter, level), peak) in meter.iter_mut().zip(&mut info.levels).zip(&mut info.pending) {
+            if live {
+                step_meter(meter, *peak, dt);
+            } else {
+                *meter = Meter::default();
+            }
+            *level = meter.level;
+            *peak = 0.0;
+        }
+    }
+}
+
+/// Move one meter along by what it saw since the last time.
+fn step_meter(meter: &mut Meter, peak: f32, dt: f32) {
+    let peak = peak.abs().min(1.0);
+    let level = &mut meter.level;
+    // The bar falls at a steady pace and never below what it sees now.
+    level.peak = peak.max(level.peak - METER_FALL * dt).max(0.0);
+    // The clip light comes on fully at full scale and fades from there.
+    if peak >= 1.0 {
+        level.clip = 1.0;
+    } else {
+        level.clip = (level.clip - CLIP_FADE * dt).max(0.0);
+    }
+    // The marker is solid on a peak that just came, dims while it holds, and
+    // fades away entirely once it lets go.
+    let faded = (level.mark - HOLD_FADE * dt).max(0.0);
+    if peak > level.hold {
+        // a new peak: the marker jumps up and holds it, all the way to the
+        // top while the clip light is still bright
+        level.hold = if level.clip > CLIP_HOLD_FULL { 1.0 } else { peak };
+        level.mark = 1.0;
+        meter.age = 0.0;
+    } else {
+        meter.age += dt;
+        if meter.age >= HOLD_TIME {
+            level.hold = (level.hold - HOLD_FALL * dt).max(0.0);
+            level.mark = faded;
+        } else {
+            level.mark = faded.max(HOLD_FLOOR);
+        }
+    }
+}
+
+// --- the buffer between a stream and the mixer -------------------------------
+
+/// A windowed sinc resampling kernel, held as a table. Every row holds the
+/// taps for one of the phases between two samples; the two nearest rows are
+/// blended for the phase a reader needs.
+struct Kernel {
+    taps: Vec<f32>,
+}
+
+impl Kernel {
+    /// `cutoff` is the edge of what passes, as a share of the rate the signal
+    /// is read at (half of it is the most that makes sense).
+    fn new(cutoff: f64) -> Self {
+        // What passes reaches from `-cutoff` to `+cutoff`, so the low-pass is
+        // twice as wide as its edge. A narrower one would take the top of the
+        // audible range with it.
+        let band = (2.0 * cutoff.min(0.5)) as f32;
+        let mut taps = Vec::with_capacity((PHASES + 1) * TAPS);
+        for phase in 0..=PHASES {
+            let centre = phase as f32 / PHASES as f32;
+            let row: Vec<f32> = (0..TAPS)
+                .map(|k| {
+                    let t = k as f32 - BEHIND as f32 - centre;
+                    sinc(band * t) * band * kaiser(t)
+                })
+                .collect();
+            // Every row adds up to one, so a steady signal comes out unchanged.
+            let sum: f32 = row.iter().sum();
+            taps.extend(row.iter().map(|v| v / sum));
+        }
+        Self { taps }
+    }
+
+    /// The taps for a whole phase.
+    fn row(&self, phase: usize) -> &[f32] {
+        &self.taps[phase * TAPS..][..TAPS]
+    }
+}
+
+fn sinc(x: f32) -> f32 {
+    if x == 0.0 {
+        1.0
+    } else {
+        let angle = std::f32::consts::PI * x;
+        angle.sin() / angle
+    }
+}
+
+/// The Kaiser window `TAPS` samples wide.
+fn kaiser(t: f32) -> f32 {
+    let u = t / (TAPS as f32 / 2.0);
+    bessel(KAISER_BETA * (1.0 - u * u).max(0.0).sqrt()) / bessel(KAISER_BETA)
+}
+
+/// The modified Bessel function of the first kind, order zero.
+fn bessel(x: f32) -> f32 {
+    let (mut term, mut sum) = (1.0f32, 1.0f32);
+    for n in 1..50 {
+        term *= (x / (2.0 * n as f32)).powi(2);
+        sum += term;
+    }
+    sum
+}
+
+/// A buffer between a writer that runs at its own pace and the mixer.
+struct Elastic {
+    /// The samples of every channel, twice over: the second copy lets a run
+    /// of taps be read without wrapping.
+    chans: Vec<Vec<f32>>,
+    kernel: Kernel,
+    /// How many frames the writer has written.
+    written: u64,
+    /// Where the reader is, counted in frames of the writer.
+    pos: f64,
+    /// Frames the writer adds per frame of the mixer.
+    step: f64,
+    /// Scheduling headroom and kernel lookahead, in frames of the writer.
+    margin: f64,
+    /// The depth the buffer settles at, in frames.
+    target: f64,
+    /// How much faster or slower than its step the reader runs.
+    drift: f32,
+    /// Set while the buffer holds too little to be read from.
+    starved: bool,
+    /// How much of the level is let through while the sound fades in or out.
+    fade: f32,
+    /// The last frame that was read, kept to let the sound out softly.
+    last: Vec<f32>,
+    /// Set while the buffer holds too much: the reader fades out, then jumps.
+    jump: bool,
+    dropouts: u64,
+}
+
+impl Elastic {
+    /// `step` is the rate of the writer over the rate of the reader;
+    /// `writer_rate` is the rate of the writer.
+    fn new(channels: usize, step: f64, writer_rate: f64) -> Self {
+        let margin = (AHEAD + 1) as f64 + (BUFFER_HEADROOM * writer_rate).ceil();
+        Self {
+            chans: vec![vec![0.0; 2 * CAP]; channels],
+            kernel: Kernel::new(0.5 / step),
+            written: 0,
+            pos: BEHIND as f64,
+            step,
+            margin,
+            target: margin,
+            drift: 0.0,
+            starved: true,
+            fade: 0.0,
+            last: vec![0.0; channels],
+            jump: false,
+            dropouts: 0,
+        }
+    }
+
+    fn width(&self) -> usize {
+        self.chans.len()
+    }
+
+    fn observe_callback(&mut self, frames: usize, side: Side) {
+        let block = match side {
+            Side::Source => frames as f64,
+            Side::Monitor => (frames as f64 * self.step).ceil(),
+        };
+        // A stream can occasionally deliver larger blocks. Keep enough room
+        // for its largest block without retuning on every short callback.
+        self.target = self.target.max(self.margin + block).min((CAP - TAPS) as f64);
+    }
+
+    fn push(&mut self, frame: &[f32]) {
+        let at = (self.written as usize) & (CAP - 1);
+        for (ch, v) in self.chans.iter_mut().zip(frame) {
+            ch[at] = *v;
+            ch[at + CAP] = *v;
+        }
+        self.written += 1;
+    }
+
+    /// Whether the writer is so far ahead that the reader has to jump.
+    fn full(&self) -> bool {
+        self.written as f64 - self.pos >= (CAP - TAPS) as f64
+    }
+
+    /// Move the reading speed a little towards what keeps the buffer at the
+    /// depth it should have.
+    fn steer(&mut self, dt: f32) {
+        if self.starved || self.fade < 1.0 {
+            return;
+        }
+        let depth = self.written as f64 - self.pos;
+        // Above the wanted depth the reader speeds up, below it it slows down.
+        let error = ((self.target - depth) / self.target) as f32;
+        let wanted = (error * DRIFT_GAIN).clamp(-DRIFT_LIMIT, DRIFT_LIMIT);
+        self.drift += (wanted - self.drift) * (dt / DRIFT_SMOOTH).min(1.0);
+    }
+
+    /// Read `frames` frames into `out`, whose channels sit `stride` apart.
+    fn read(&mut self, out: &mut [f32], frames: usize, stride: usize) {
+        for n in 0..frames {
+            let depth = self.written as f64 - self.pos;
+            // A buffer that was empty waits until it holds what it should.
+            if self.starved && !self.jump && depth >= self.target {
+                self.starved = false;
+                self.pos = self.pos.max(self.written as f64 - self.target);
+            }
+            let quiet = self.jump || self.starved || depth < (AHEAD + 1) as f64;
+            if quiet && !self.starved {
+                self.starved = true;
+                self.dropouts += 1;
+            }
+            let base = n * stride;
+            if quiet {
+                for (ch, last) in self.last.iter().enumerate() {
+                    out[base + ch] = last * self.fade;
+                }
+                self.fade -= FADE_STEP;
+                if self.fade <= 0.0 {
+                    self.fade = 0.0;
+                    if self.jump {
+                        self.jump = false;
+                        self.pos = self.written as f64 - self.target;
+                    }
+                }
+                continue;
+            }
+            let i = self.pos.floor();
+            let at = (self.pos - i) * PHASES as f64;
+            let phase = at as usize;
+            let between = (at - phase as f64) as f32;
+            for ch in 0..self.chans.len() {
+                let v = self.sample(ch, i as usize, phase, between);
+                self.last[ch] = v;
+                out[base + ch] = v * self.fade;
+            }
+            self.pos += self.step * (1.0 - f64::from(self.drift));
+            if self.fade < 1.0 {
+                self.fade = (self.fade + FADE_STEP).min(1.0);
+            }
+        }
+    }
+
+    /// One channel at a whole frame `i`, `phase` of the way to the next one.
+    fn sample(&self, ch: usize, i: usize, phase: usize, between: f32) -> f32 {
+        let from = i.wrapping_sub(BEHIND) & (CAP - 1);
+        let x = &self.chans[ch][from..from + TAPS];
+        let (a, b) = (self.kernel.row(phase), self.kernel.row(phase + 1));
+        let (mut low, mut high) = (0.0f32, 0.0f32);
+        for ((v, a), b) in x.iter().zip(a).zip(b) {
+            low += v * a;
+            high += v * b;
+        }
+        low + (high - low) * between
+    }
+}
+
+// --- the streams -------------------------------------------------------------
+
+/// What a stream reports while it runs.
+struct Tap {
+    buf: Arc<Mutex<Elastic>>,
+    shared: Arc<Mutex<Shared>>,
+    side: Side,
+    index: usize,
+    ticket: u64,
+    live: Arc<AtomicBool>,
+    /// Frames moved since the last report.
+    frames: u64,
+    /// The loudest sample of every channel since the last report.
+    held: Vec<f32>,
+    scratch: Vec<f32>,
+}
+
+impl Tap {
+    fn new(buf: &Arc<Mutex<Elastic>>, shared: &Arc<Mutex<Shared>>, side: Side, index: usize,
+        ticket: u64, live: &Arc<AtomicBool>) -> Self {
+        Self {
+            buf: Arc::clone(buf), shared: Arc::clone(shared), side, index, ticket,
+            live: Arc::clone(live), frames: 0, held: Vec::new(), scratch: Vec::new(),
+        }
+    }
+
+    /// Capture: the device hands over some frames.
+    fn capture(&mut self, data: &cpal::Data, format: SampleFormat) {
+        let mut scratch = std::mem::take(&mut self.scratch);
+        to_f32(format, data, &mut scratch);
+        self.capture_samples(&scratch);
+        self.scratch = scratch;
+    }
+
+    fn capture_samples(&mut self, samples: &[f32]) {
+        let mut buf = self.buf.lock().unwrap();
+        let width = buf.width();
+        let frames = samples.len() / width.max(1);
+        if width > 0 {
+            buf.observe_callback(frames, Side::Source);
+            if self.held.len() != width {
+                self.held.resize(width, 0.0);
+            }
+            for samples in samples.chunks_exact(width) {
+                for (peak, v) in self.held.iter_mut().zip(samples) {
+                    *peak = peak.max(v.abs());
+                }
+                if buf.full() {
+                    // the mixer was held up: the old sound is skipped
+                    buf.jump = true;
+                } else {
+                    buf.push(samples);
+                }
+            }
+            self.frames += frames as u64;
+        }
+        drop(buf);
+        self.report(frames);
+    }
+
+    /// Playback: the device asks for some frames.
+    fn playback(&mut self, data: &mut cpal::Data, format: SampleFormat) {
+        let mut buf = self.buf.lock().unwrap();
+        let width = buf.width();
+        // The buffer of a callback is counted in samples, frames times channels.
+        let frames = data.len() / width.max(1);
+        buf.observe_callback(frames, Side::Monitor);
+        self.scratch.clear();
+        self.scratch.resize(frames * width, 0.0);
+        buf.read(&mut self.scratch, frames, width);
+        drop(buf);
+        from_f32(format, data, &self.scratch);
+        self.frames += frames as u64;
+        self.report(frames);
+    }
+
+    #[cfg(target_os = "macos")]
+    fn playback_samples(&mut self, output: &mut [f32]) {
+        let mut buf = self.buf.lock().unwrap();
+        let width = buf.width();
+        let frames = output.len() / width;
+        buf.observe_callback(frames, Side::Monitor);
+        buf.read(output, frames, width);
+        drop(buf);
+        output.iter_mut().for_each(|sample| *sample = sample.clamp(-1.0, 1.0));
+        self.frames += frames as u64;
+        self.report(frames);
+    }
+
+    /// Hand the counters to the engine. If the engine is reading them right
+    /// now they wait for the next call.
+    fn report(&mut self, callback_frames: usize) {
+        let Ok(mut s) = self.shared.try_lock() else {
+            return;
+        };
+        let info = match self.side {
+            Side::Source => s.sources.get_mut(self.index),
+            Side::Monitor => s.monitors.get_mut(self.index),
+        };
+        let Some(info) = info else {
+            return;
+        };
+        if info.ticket != self.ticket || info.state != StreamState::Running { return; }
+        if self.side == Side::Source && info.pending.len() == self.held.len() {
+            for (pending, peak) in info.pending.iter_mut().zip(&self.held) {
+                *pending = pending.max(*peak);
+            }
+            self.held.fill(0.0);
+        }
+        info.frames += self.frames;
+        info.buffer_frames = Some(callback_frames);
+        self.frames = 0;
+    }
+
+    fn fail(&self, error: &str) {
+        let Ok(mut s) = self.shared.try_lock() else {
+            return;
+        };
+        let info = match self.side {
+            Side::Source => s.sources.get_mut(self.index),
+            Side::Monitor => s.monitors.get_mut(self.index),
+        };
+        if let Some(info) = info {
+            if info.ticket == self.ticket && info.state == StreamState::Running {
+                info.state = StreamState::Failed;
+                info.error = error.to_owned();
+            }
+        }
+    }
+}
+
+/// Run something on a tap, unless the stream it belongs to is already gone.
+fn with(tap: &Mutex<Tap>, what: impl FnOnce(&mut Tap)) {
+    if let Ok(mut tap) = tap.lock() {
+        if tap.live.load(Ordering::Relaxed) {
+            what(&mut tap);
+        }
+    }
+}
+
+/// Read the samples of a callback as floating point numbers from -1 to 1.
+fn to_f32(format: SampleFormat, data: &cpal::Data, out: &mut Vec<f32>) {
+    out.clear();
+    match format {
+        SampleFormat::F32 => out.extend(data.as_slice::<f32>().unwrap_or(&[])),
+        SampleFormat::I16 => out.extend(
+            data.as_slice::<i16>()
+                .unwrap_or(&[])
+                .iter()
+                .map(|v| *v as f32 / 32768.0),
+        ),
+        SampleFormat::U16 => out.extend(
+            data.as_slice::<u16>()
+                .unwrap_or(&[])
+                .iter()
+                .map(|v| (*v as f32 - 32768.0) / 32768.0),
+        ),
+        _ => {}
+    }
+}
+
+/// Write floating point numbers back in the format of a callback.
+fn from_f32(format: SampleFormat, data: &mut cpal::Data, from: &[f32]) {
+    let whole = |v: f32| v.clamp(-1.0, 1.0) * 32767.0;
+    match format {
+        SampleFormat::F32 => {
+            if let Some(out) = data.as_slice_mut::<f32>() {
+                for (v, s) in out.iter_mut().zip(from) {
+                    *v = s.clamp(-1.0, 1.0);
+                }
+            }
+        }
+        SampleFormat::I16 => {
+            if let Some(out) = data.as_slice_mut::<i16>() {
+                for (v, s) in out.iter_mut().zip(from) {
+                    *v = whole(*s) as i16;
+                }
+            }
+        }
+        SampleFormat::U16 => {
+            if let Some(out) = data.as_slice_mut::<u16>() {
+                for (v, s) in out.iter_mut().zip(from) {
+                    *v = (whole(*s) + 32768.0) as u16;
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn open(side: Side, target: &Target, index: usize, ticket: u64, shared: &Arc<Mutex<Shared>>) -> Result<Opened, String> {
+    match target {
+        Target::Device(id) => {
+            let id = id.parse().map_err(|_| "Invalid audio device ID".to_owned())?;
+            let device = cpal::default_host().device_by_id(&id)
+                .ok_or_else(|| "Reconnect this audio device or choose another one.".to_owned())?;
+            match side {
+                Side::Source => open_input(&device, index, ticket, shared),
+                Side::Monitor => open_output(&device, index, ticket, shared),
+            }
+        }
+        #[cfg(target_os = "macos")]
+        Target::Application(_) | Target::Virtual { .. } => open_native(side, target, index, ticket, shared),
+        #[cfg(not(target_os = "macos"))]
+        _ => Err("Virtual and application audio require macOS.".to_owned()),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn open_native(side: Side, target: &Target, index: usize, ticket: u64, shared: &Arc<Mutex<Shared>>) -> Result<Opened, String> {
+    use crate::virtual_audio::Stream;
+    let channels = match target {
+        Target::Virtual { channels, .. } => *channels,
+        _ => 2,
+    };
+    let tap = Arc::new(Mutex::new(None::<Tap>));
+    let on_frames = {
+        let tap = Arc::clone(&tap);
+        move |input: Option<&[f32]>, output: Option<&mut [f32]>| {
+            let mut tap = tap.lock().unwrap();
+            if let Some(input) = input {
+                if let Some(tap) = tap.as_mut().filter(|tap| tap.live.load(Ordering::Relaxed)) {
+                    tap.capture_samples(input);
+                }
+            }
+            if let Some(output) = output {
+                match tap.as_mut().filter(|tap| tap.live.load(Ordering::Relaxed)) {
+                    Some(tap) => tap.playback_samples(output),
+                    None => output.fill(0.0),
+                }
+            }
+        }
+    };
+    let (stream, rate) = match target {
+        Target::Application(bundle_id) => Stream::application(bundle_id, on_frames)?,
+        Target::Virtual { id, format, .. } => (
+            Stream::bridge(*id, side == Side::Source, channels, *format, on_frames)?,
+            format.sample_rate,
+        ),
+        Target::Device(_) => unreachable!(),
+    };
+    let (from, to) = match side {
+        Side::Source => (f64::from(rate), f64::from(ENGINE_RATE)),
+        Side::Monitor => (f64::from(ENGINE_RATE), f64::from(rate)),
+    };
+    let buf = Arc::new(Mutex::new(Elastic::new(channels, from / to, from)));
+    let live = Arc::new(AtomicBool::new(true));
+    *tap.lock().unwrap() = Some(Tap::new(&buf, shared, side, index, ticket, &live));
+    Ok(Opened { stream: DeviceStream::Native { _stream: stream }, handle: Handle {
+        buf, channels, sample_rate: rate,
+        live,
+    } })
+}
+
+fn open_input(device: &Device, index: usize, ticket: u64, shared: &Arc<Mutex<Shared>>) -> Result<Opened, String> {
+    let supported = device.default_input_config().map_err(|err| err.to_string())?;
+    let rate = f64::from(supported.sample_rate());
+    let format = supported.sample_format();
+    let config: StreamConfig = supported.into();
+    let channels = usize::from(config.channels);
+
+    let buf = Arc::new(Mutex::new(Elastic::new(
+        channels,
+        rate / f64::from(ENGINE_RATE),
+        rate,
+    )));
+    let live = Arc::new(AtomicBool::new(true));
+    let tap = Arc::new(Mutex::new(Tap::new(&buf, shared, Side::Source, index, ticket, &live)));
+    let (on_data, on_error) = (Arc::clone(&tap), Arc::clone(&tap));
+    let stream = device
+        .build_input_stream_raw(
+            config,
+            format,
+            move |data, _| with(&on_data, |tap| tap.capture(data, format)),
+            move |err| with(&on_error, |tap| tap.fail(&err.to_string())),
+            None,
+        )
+        .map_err(|err| err.to_string())?;
+    stream.play().map_err(|err| err.to_string())?;
+    Ok(Opened {
+        stream: DeviceStream::Physical { _stream: stream },
+        handle: Handle {
+            buf,
+            channels,
+            sample_rate: rate as u32,
+            live,
+        },
+    })
+}
+
+fn open_output(device: &Device, index: usize, ticket: u64, shared: &Arc<Mutex<Shared>>) -> Result<Opened, String> {
+    let supported = device.default_output_config().map_err(|err| err.to_string())?;
+    let rate = f64::from(supported.sample_rate());
+    let format = supported.sample_format();
+    let config: StreamConfig = supported.into();
+    let channels = usize::from(config.channels);
+
+    let buf = Arc::new(Mutex::new(Elastic::new(
+        channels,
+        f64::from(ENGINE_RATE) / rate,
+        f64::from(ENGINE_RATE),
+    )));
+    let live = Arc::new(AtomicBool::new(true));
+    let tap = Arc::new(Mutex::new(Tap::new(&buf, shared, Side::Monitor, index, ticket, &live)));
+    let (on_data, on_error) = (Arc::clone(&tap), Arc::clone(&tap));
+    let stream = device
+        .build_output_stream_raw(
+            config,
+            format,
+            move |data: &mut cpal::Data, _| with(&on_data, |tap| tap.playback(data, format)),
+            move |err| with(&on_error, |tap| tap.fail(&err.to_string())),
+            None,
+        )
+        .map_err(|err| err.to_string())?;
+    stream.play().map_err(|err| err.to_string())?;
+    Ok(Opened {
+        stream: DeviceStream::Physical { _stream: stream },
+        handle: Handle {
+            buf,
+            channels,
+            sample_rate: rate as u32,
+            live,
+        },
+    })
+}
+
+// --- the devices of this machine ---------------------------------------------
+
+/// The default endpoint is first. SoundRouter's own endpoints use a separate
+/// bridge, so they cannot be accidentally wired back into themselves.
+pub fn input_devices() -> Vec<DeviceInfo> {
+    devices(true)
+}
+
+pub fn output_devices() -> Vec<DeviceInfo> {
+    devices(false)
+}
+
+fn devices(input: bool) -> Vec<DeviceInfo> {
+    let host = cpal::default_host();
+    let default = if input { host.default_input_device() } else { host.default_output_device() };
+    let default = default.and_then(|device| device.id().ok());
+    let Ok(devices) = host.devices() else { return Vec::new() };
+    let mut list: Vec<_> = devices.filter_map(|device| {
+        let id = device.id().ok()?;
+        if crate::virtual_audio::owns_uid(id.id()) { return None; }
+        let config = if input { device.default_input_config() } else { device.default_output_config() }.ok()?;
+        let name = device.description().ok()?.name().to_owned();
+        Some(DeviceInfo {
+            is_default: default.as_ref() == Some(&id),
+            name,
+            id: id.to_string(),
+            channels: usize::from(config.channels()),
+            sample_rate: config.sample_rate(),
+        })
+    }).collect();
+    list.sort_by(|a, b| b.is_default.cmp(&a.is_default).then(a.name.cmp(&b.name)));
+    list
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[path = "audio/monitor_latency_test.rs"]
+mod monitor_latency_test;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::profile::Endpoint::*;
+
+    fn tone(rate: f64, hz: f64, frame: f64) -> f32 {
+        ((2.0 * std::f64::consts::PI * hz * frame / rate).sin()) as f32
+    }
+
+    /// Read `frames` frames of a single channel of `buf`.
+    fn read_one(buf: &mut Elastic, frames: usize) -> Vec<f32> {
+        let mut out = vec![0.0; frames];
+        buf.read(&mut out, frames, 1);
+        out
+    }
+
+    #[test]
+    fn stream_details_use_negotiated_rate_and_last_callback_frames() {
+        let shared = Arc::new(Mutex::new(Shared::default()));
+        let mut graph = Graph::default();
+        let (mut inputs, mut outputs) = (Vec::new(), Vec::new());
+        let target = Target::Device("test-only".into());
+        handle(Cmd::Configure(Plan { sources: vec![Some(target)], ..Default::default() }),
+            &mut graph, &mut inputs, &mut outputs, &shared);
+        let buf = Arc::new(Mutex::new(Elastic::new(2, 48_000.0 / f64::from(ENGINE_RATE), 48_000.0)));
+        let live = Arc::new(AtomicBool::new(true));
+        let mut tap = Tap::new(&buf, &shared, Side::Source, 0, 0, &live);
+        handle(Cmd::Opened { side: Side::Source, index: 0, ticket: 0, result: Ok(Handle {
+            buf, live, channels: 2, sample_rate: 48_000,
+        }) }, &mut graph, &mut inputs, &mut outputs, &shared);
+        assert_eq!(shared.lock().unwrap().sources[0].buffer_frames, None);
+        // The first counter update misses the lock. The next one must carry
+        // both callbacks' frames but only the latest callback's buffer size.
+        let held = shared.lock().unwrap();
+        tap.capture_samples(&[0.0; 128 * 2]);
+        drop(held);
+        tap.capture_samples(&[0.0; 256 * 2]);
+        let state = shared.lock().unwrap();
+        let stream = &state.sources[0];
+        assert_eq!((stream.sample_rate, stream.channels, stream.buffer_frames, stream.frames),
+            (Some(48_000), Some(2), Some(256), 384));
+    }
+
+    /// Prints what this machine has: every capture device, the formats it
+    /// offers and whether a stream can be opened on it.
+    ///
+    /// It opens devices, so it is left out of the normal run:
+    /// `cargo test -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn what_this_machine_has() {
+        let host = cpal::default_host();
+        for device in host.input_devices().expect("the capture devices") {
+            let name = device.description().map(|d| d.name().to_owned()).unwrap_or_default();
+            let offered = device.supported_input_configs().map(|c| c.count()).unwrap_or(0);
+            let default = device.default_input_config();
+            let opened = default.as_ref().map(|c| {
+                let config: cpal::StreamConfig = c.clone().into();
+                let format = c.sample_format();
+                device
+                    .build_input_stream_raw(
+                        config,
+                        format,
+                        |_data, _| {},
+                        |_err| {},
+                        None,
+                    )
+                    .is_ok()
+            });
+            println!(
+                "{name} | formats={offered} | default={:?} | stream={opened:?}",
+                default.as_ref().map(|c| (c.channels(), c.sample_rate()))
+            );
+        }
+    }
+
+    #[test]
+    fn every_row_of_the_kernel_adds_up_to_one() {
+        let kernel = Kernel::new(0.5);
+        for phase in 0..=PHASES {
+            let sum: f32 = kernel.row(phase).iter().sum();
+            assert!((sum - 1.0).abs() < 1e-4, "phase {phase}: {sum}");
+        }
+        // Reading a whole frame straight on takes its neighbours in mirror image.
+        let row = kernel.row(0);
+        for k in 0..BEHIND {
+            assert!((row[k] - row[TAPS - 2 - k]).abs() < 1e-5);
+        }
+        assert!(row[BEHIND] > 0.4);
+        assert!((row[TAPS - 1]).abs() < 0.01);
+    }
+
+    #[test]
+    fn a_tone_comes_out_of_a_buffer_unchanged() {
+        let rate = f64::from(ENGINE_RATE);
+        let mut buf = Elastic::new(1, 1.0, rate);
+        buf.observe_callback(512, Side::Source);
+        for n in 0..3000 {
+            buf.push(&[tone(rate, 1000.0, n as f64)]);
+        }
+        let out = read_one(&mut buf, 512);
+        // Reading starts at the target depth before the last frame written.
+        let start = buf.written as f64 - buf.target;
+        for (n, v) in out.iter().enumerate().skip(200) {
+            let wanted = tone(rate, 1000.0, (start + n as f64).round());
+            assert!((v - wanted).abs() < 0.01, "frame {n}: {v} against {wanted}");
+        }
+    }
+
+    #[test]
+    fn a_tone_keeps_its_pitch_and_level_across_rates() {
+        // 48 kHz written into a mixer that runs at 44.1 kHz.
+        let (from, to) = (48_000.0f64, f64::from(ENGINE_RATE));
+        let step = from / to;
+        let mut buf = Elastic::new(1, step, from);
+        buf.observe_callback(512, Side::Source);
+        for n in 0..6000 {
+            buf.push(&[tone(from, 1000.0, n as f64)]);
+        }
+        let out = read_one(&mut buf, 512);
+        let start = buf.written as f64 - buf.target;
+        for (n, v) in out.iter().enumerate().skip(200) {
+            let wanted = tone(from, 1000.0, start + n as f64 * step);
+            assert!((v - wanted).abs() < 0.02, "frame {n}: {v} against {wanted}");
+        }
+    }
+
+    #[test]
+    fn a_wired_tone_reaches_the_playback_buffer_with_channel_and_gain_intact() {
+        let rate = f64::from(ENGINE_RATE);
+        let make_slot = || {
+            let mut buf = Elastic::new(2, 1.0, rate);
+            buf.observe_callback(512, Side::Source);
+            Slot {
+                rt: Some(Handle {
+                    buf: Arc::new(Mutex::new(buf)),
+                    channels: 2,
+                    sample_rate: rate as u32,
+                    live: Arc::new(AtomicBool::new(true)),
+                }),
+                ..Slot::default()
+            }
+        };
+        let sources = [make_slot()];
+        let monitors = [make_slot(), Slot::default(), make_slot()];
+        let source = sources[0].rt.as_ref().unwrap();
+        for frame in 0..3200 {
+            source.buf.lock().unwrap().push(&[tone(rate, 997.0, frame as f64), 0.0]);
+        }
+        let mut graph = Graph {
+            wires: vec![
+                Wire { from: Source { device: 0, channel: 0 }, to: OutputIn { channel: 0 } },
+                Wire { from: Output { channel: 0 }, to: Monitor { device: 0, channel: 1 } },
+                Wire { from: Output { channel: 0 }, to: Monitor { device: 2, channel: 0 } },
+            ],
+            source_gain: vec![0.5],
+            monitor_gain: vec![0.8, 1.0, 1.0],
+            master: 1.0,
+            out_channels: 2,
+            ..Default::default()
+        };
+        let frames = 640;
+        let mut mixer = Mixer::default();
+        mix(&sources, &monitors, &graph, &mut mixer, frames, 0.0);
+        assert!((mixer.bus_peak[0] - 0.5).abs() < 0.001);
+        let start = 3200.0 - source.buf.lock().unwrap().target;
+        for (monitor, channel, gain) in [(0, 1, 0.4), (2, 0, 0.5)] {
+            let buffer = monitors[monitor].rt.as_ref().unwrap().buf.lock().unwrap();
+            assert_eq!(buffer.written, frames as u64);
+            for n in 100..frames {
+                let expected = tone(rate, 997.0, start + n as f64) * gain;
+                assert!((buffer.chans[channel][n] - expected).abs() < 0.001);
+                assert_eq!(buffer.chans[1 - channel][n], 0.0);
+            }
+        }
+        graph.master = 0.0;
+        mix(&sources, &monitors, &graph, &mut mixer, 220, 0.0);
+        let buffer = monitors[0].rt.as_ref().unwrap().buf.lock().unwrap();
+        assert_eq!(buffer.written, (frames + 220) as u64);
+        assert!(buffer.chans[1][frames..frames + 220].iter().all(|v| *v == 0.0));
+    }
+
+    #[test]
+    fn what_sits_above_the_new_rate_is_stopped_on_the_way_down() {
+        let (from, to) = (48_000.0f64, f64::from(ENGINE_RATE));
+        let step = from / to;
+        // 19 kHz lies inside what the ear uses; 23.9 kHz would fold back on
+        // its way from 48 kHz to 44.1 kHz.
+        let mut heard = Elastic::new(1, step, from);
+        let mut stopped = Elastic::new(1, step, from);
+        for buf in [&mut heard, &mut stopped] {
+            buf.observe_callback(512, Side::Source);
+        }
+        for n in 0..6000 {
+            heard.push(&[tone(from, 19_000.0, n as f64)]);
+            stopped.push(&[tone(from, 23_900.0, n as f64)]);
+        }
+        let out = read_one(&mut heard, 512);
+        let start = heard.written as f64 - heard.target;
+        for (n, v) in out.iter().enumerate().skip(200) {
+            let wanted = tone(from, 19_000.0, start + n as f64 * step);
+            assert!((v - wanted).abs() < 0.02, "frame {n}: {v} against {wanted}");
+        }
+        let out = read_one(&mut stopped, 512);
+        let loudest = out.iter().skip(200).fold(0.0f32, |top, v| top.max(v.abs()));
+        assert!(loudest < 0.01, "came through at {loudest}");
+    }
+
+    #[test]
+    fn the_drift_control_keeps_a_buffer_at_its_depth() {
+        let rate = f64::from(ENGINE_RATE);
+        let mut buf = Elastic::new(1, 1.0, rate);
+        buf.observe_callback(221, Side::Source);
+        let target = buf.target;
+        // The writer runs a hundred parts per million fast, so without the
+        // control the buffer would grow by 4.4 frames every second.
+        let (mut credit, mut loose, mut worst) = (0.0f64, 0.0f64, 0.0f64);
+        let mut out = [0.0f32; 221];
+        for tick in 0..4000 {
+            credit += 0.005 * rate * 1.0001;
+            while credit >= 1.0 {
+                buf.push(&[0.0]);
+                credit -= 1.0;
+            }
+            // The depth is always looked at right after the writer, so the
+            // swings within a tick do not count.
+            let depth = buf.written as f64 - buf.pos;
+            if tick > 20 {
+                worst = worst.max((depth - target).abs());
+            }
+            buf.steer(0.005);
+            // the reader takes its 220.5 frames a tick
+            let frames = if tick % 2 == 0 { 221 } else { 220 };
+            buf.read(&mut out, frames, 1);
+            loose += 0.005 * rate * 0.0001;
+        }
+        assert!(worst < 40.0, "the depth moved {worst} frames away from {target}");
+        assert!(loose > 80.0);
+    }
+
+    #[test]
+    fn a_buffer_that_ran_dry_goes_quiet_and_comes_back() {
+        let mut buf = Elastic::new(2, 1.0, f64::from(ENGINE_RATE));
+        buf.observe_callback(220, Side::Monitor);
+        let mut out = vec![0.0; 220 * 2];
+        // far too little to read from: silence, and not counted as a dropout
+        for _ in 0..100 {
+            buf.push(&[0.5, -0.5]);
+        }
+        buf.read(&mut out, 220, 2);
+        assert!(out.iter().all(|v| *v == 0.0));
+        assert_eq!(buf.dropouts, 0);
+        // filled up again: the sound fades in
+        for _ in 0..2000 {
+            buf.push(&[0.5, -0.5]);
+        }
+        buf.read(&mut out, 220, 2);
+        assert!((out[438] - 0.5).abs() < 0.001 && (out[439] + 0.5).abs() < 0.001);
+        assert_eq!(buf.dropouts, 0);
+        // and read empty: silence again, and the dry spell is counted once
+        for _ in 0..12 {
+            buf.read(&mut out, 220, 2);
+        }
+        assert!(out.iter().all(|v| *v == 0.0));
+        assert_eq!(buf.dropouts, 1);
+    }
+
+    #[test]
+    fn a_meter_moves_like_the_ones_of_the_original() {
+        let frame = 0.05;
+        let mut meter = Meter::default();
+        step_meter(&mut meter, 1.0, frame);
+        assert_eq!(meter.level, Level { peak: 1.0, hold: 1.0, mark: 1.0, clip: 1.0 });
+        // Every step lets the bar fall 1.8 x 0.05, the marker holds and dims
+        // 0.3 x 0.05, the light fades 0.5 x 0.05.
+        step_meter(&mut meter, 0.0, frame);
+        assert!((meter.level.peak - 0.91).abs() < 1e-4);
+        assert_eq!(meter.level.hold, 1.0);
+        assert!((meter.level.mark - 0.985).abs() < 1e-4);
+        assert!((meter.level.clip - 0.975).abs() < 1e-4);
+        // a full second later the marker still holds (it lets go only after
+        // 31 frames of a 30 Hz display), dimmed to 0.7 and no further, and
+        // the light is half way
+        for _ in 0..19 {
+            step_meter(&mut meter, 0.0, frame);
+        }
+        assert_eq!(meter.level.hold, 1.0);
+        assert!((meter.level.mark - 0.7).abs() < 1e-4);
+        assert!((meter.level.clip - 0.5).abs() < 1e-4);
+        // then the marker lets go, 0.3 a second, and keeps dimming
+        step_meter(&mut meter, 0.0, frame);
+        assert!((meter.level.hold - 0.985).abs() < 1e-4);
+        assert!((meter.level.mark - 0.685).abs() < 1e-4);
+        // and the light is gone after two seconds
+        for _ in 0..19 {
+            step_meter(&mut meter, 0.0, frame);
+        }
+        assert!(meter.level.clip < 1e-4);
+        // a smaller peak moves the bar and the marker but never the light
+        let mut meter = Meter::default();
+        step_meter(&mut meter, -0.5, frame);
+        assert_eq!(meter.level, Level { peak: 0.5, hold: 0.5, mark: 1.0, clip: 0.0 });
+        // The marker only moves with a new peak: while no new one comes it
+        // lets go on its own, whatever the light does, and after it has fallen
+        // for long enough it has faded away entirely
+        let mut meter = Meter::default();
+        step_meter(&mut meter, 1.0, frame);
+        step_meter(&mut meter, 0.0, frame);
+        for _ in 0..66 {
+            step_meter(&mut meter, 0.0, frame);
+        }
+        let after = meter.level.hold;
+        assert!((after - 0.295).abs() < 1e-4 && meter.level.clip == 0.0);
+        assert_eq!(meter.level.mark, 0.0);
+        // a new peak that is lower than the marker leaves the marker alone,
+        // faded away or not
+        step_meter(&mut meter, 0.2, frame);
+        assert!((meter.level.hold - (after - HOLD_FALL * frame)).abs() < 1e-4);
+        assert_eq!(meter.level.mark, 0.0);
+    }
+
+    /// The audio numbers of the mechanics sheet are the numbers of the code:
+    /// the meter follows what was read off the original, the rest is the
+    /// design of this engine.
+    #[test]
+    fn the_audio_numbers_of_the_sheet_are_the_numbers_of_the_code() {
+        let sheet = crate::model::tests::sheet();
+        let number = |name: &str| -> f64 {
+            sheet
+                .iter()
+                .find(|(n, _)| n == name)
+                .unwrap_or_else(|| panic!("{name} is in the sheet"))
+                .1
+                .parse()
+                .unwrap_or_else(|_| panic!("{name} is a number in the sheet"))
+        };
+        for (name, code) in [
+            ("meter_fall_per_second", f64::from(METER_FALL)),
+            ("meter_hold_time", f64::from(HOLD_TIME)),
+            ("meter_hold_fall_per_second", f64::from(HOLD_FALL)),
+            ("meter_hold_fade_per_second", f64::from(HOLD_FADE)),
+            ("meter_hold_opacity", f64::from(HOLD_FLOOR)),
+            ("meter_hold_new_peak_opacity", 1.0),
+            ("meter_clip_fade_per_second", f64::from(CLIP_FADE)),
+            ("meter_clip_hold_threshold", f64::from(CLIP_HOLD_FULL)),
+            ("meter_clip_light_time", 1.0 / f64::from(CLIP_FADE)),
+            ("mixer_tick", f64::from(TICK.as_secs_f32())),
+            ("buffer_headroom", BUFFER_HEADROOM),
+            ("resampler_taps", TAPS as f64),
+            ("resampler_phases", PHASES as f64),
+            ("resampler_window", f64::from(KAISER_BETA)),
+        ] {
+            assert!(
+                (number(name) - code).abs() < 1e-3,
+                "{name}: the sheet says {}, the code {code}",
+                number(name)
+            );
+        }
+        // and the per-second numbers are the per-update numbers of the
+        // original, counted at the rate the sheet assumes
+        let rate = number("meter_update_rate");
+        assert!((number("meter_fall_per_update") * number("meter_frame_divider") * rate
+            - f64::from(METER_FALL))
+            .abs()
+            < 1e-3);
+        assert!((number("meter_hold_fall_per_update") * rate - f64::from(HOLD_FALL)).abs() < 1e-3);
+        assert!((number("meter_hold_fade_per_update") * rate - f64::from(HOLD_FADE)).abs() < 1e-3);
+        assert!((number("meter_hold_frames") / rate - f64::from(HOLD_TIME)).abs() < 1e-3);
+    }
+
+    #[test]
+    fn a_device_that_is_not_there_is_reported() {
+        let engine = Engine::new();
+        engine.configure(Plan { sources: vec![Some(Target::Device("invalid id".to_owned()))], outputs: vec![None], ..Plan::default() });
+        let mut state = StreamState::Idle;
+        for _ in 0..40 {
+            thread::sleep(Duration::from_millis(100));
+            state = engine.snapshot().sources[0].state;
+            if state == StreamState::Failed {
+                break;
+            }
+        }
+        assert_eq!(state, StreamState::Failed);
+        let snap = engine.snapshot();
+        assert!(!snap.sources[0].error.is_empty());
+        assert_eq!(snap.monitors[0].state, StreamState::Idle);
+        // Switched off, the report goes with it.
+        engine.configure(Plan { sources: vec![None], outputs: vec![None], ..Plan::default() });
+        thread::sleep(Duration::from_millis(300));
+        let snap = engine.snapshot();
+        assert_eq!(snap.sources[0].state, StreamState::Idle);
+        assert!(snap.sources[0].error.is_empty());
+        engine.shutdown();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "requires the installed HAL driver and both Pass-Thru QA boards in SoundRouter"]
+    fn two_virtual_boards_route_without_leaking() {
+        const RATE: u32 = 48_000;
+        const AMPLITUDE: f32 = 0.125;
+
+        #[derive(Default)]
+        struct Signal {
+            frames: usize,
+            power: [f64; 2],
+            previous: f32,
+            crossings: usize,
+        }
+
+        let host = cpal::default_host();
+        let mut streams = Vec::new();
+        for (name, hz, channel) in [("SoundRouter QA A", 997.0, 0), ("SoundRouter QA B", 613.0, 1)] {
+            let device = host.devices().unwrap().find(|device| {
+                device.id().is_ok_and(|id| id.id().starts_with("io.soundrouter.device."))
+                    && device.description().is_ok_and(|desc| desc.name() == name)
+            }).unwrap_or_else(|| panic!("Create and enable the stereo Pass-Thru board {name} first"));
+            let input: StreamConfig = device.default_input_config().unwrap().into();
+            let output: StreamConfig = device.default_output_config().unwrap().into();
+            assert_eq!((input.channels, input.sample_rate), (2, RATE));
+            assert_eq!((output.channels, output.sample_rate), (2, RATE));
+
+            let meter = Arc::new(Mutex::new(Signal::default()));
+            let capture = Arc::clone(&meter);
+            let input = device.build_input_stream(input, move |data: &[f32], _| {
+                let mut signal = capture.lock().unwrap();
+                for frame in data.chunks_exact(2) {
+                    signal.frames += 1;
+                    signal.power[0] += f64::from(frame[0]).powi(2);
+                    signal.power[1] += f64::from(frame[1]).powi(2);
+                    signal.crossings += usize::from(signal.previous <= 0.0 && frame[channel] > 0.0);
+                    signal.previous = frame[channel];
+                }
+            }, move |error| eprintln!("{name} input: {error}"), None).unwrap();
+            let mut n = 0;
+            let output = device.build_output_stream(output, move |data: &mut [f32], _| {
+                for frame in data.chunks_exact_mut(2) {
+                    frame[channel] = AMPLITUDE * tone(f64::from(RATE), hz, n as f64);
+                    n += 1;
+                }
+            }, move |error| eprintln!("{name} output: {error}"), None).unwrap();
+            input.play().unwrap();
+            output.play().unwrap();
+            streams.push((input, output, meter, name, hz, channel));
+        }
+
+        thread::sleep(Duration::from_secs(1));
+        for (_, _, meter, ..) in &streams { *meter.lock().unwrap() = Signal::default(); }
+        thread::sleep(Duration::from_secs(1));
+        for (_, _, meter, name, hz, channel) in &streams {
+            let signal = meter.lock().unwrap();
+            assert!(signal.frames > RATE as usize / 2, "{name} has no input stream");
+            let pitch = signal.crossings as f64 * f64::from(RATE) / signal.frames as f64;
+            let rms = signal.power.map(|power| (power / signal.frames as f64).sqrt());
+            println!("{name}: {pitch:.1} Hz, L/R RMS {rms:?}");
+            assert!((pitch - hz).abs() < 15.0 && (rms[*channel] - f64::from(AMPLITUDE) / 2.0_f64.sqrt()).abs() < 0.015,
+                "{name} did not return its Pass-Thru signal");
+            assert!(rms[1 - channel] < 0.002, "{name} received audio from another board or channel");
+        }
+    }
+
+    /// Runs on the real devices of this machine, so it is left out of the
+    /// normal run: `cargo test -- --ignored --nocapture`. Nothing is wired,
+    /// so nothing can feed back.
+    #[test]
+    #[ignore]
+    fn audio_flows_through_the_real_devices() {
+        let engine = Engine::new();
+        let output = output_devices()
+            .into_iter()
+            .find(|d| d.is_default)
+            .or_else(|| output_devices().first().cloned())
+            .expect("this machine has no playback device");
+        let mut plan = Plan { sources: vec![None], outputs: vec![Some(Target::Device(output.id.clone()))], ..Plan::default() };
+        engine.configure(plan.clone());
+
+        // three seconds of playback
+        thread::sleep(Duration::from_millis(3200));
+        let snap = engine.snapshot();
+        let monitor = &snap.monitors[0];
+        eprintln!(
+            "playback stream: {:?} {:?}, {} frames in 3.2 s (about {} expected), {} dropout(s)",
+            monitor.state,
+            monitor.error,
+            monitor.frames,
+            u64::from(output.sample_rate) * 16 / 5,
+            monitor.dropouts,
+        );
+        assert_eq!(monitor.state, StreamState::Running);
+        let expected = u64::from(output.sample_rate) * 16 / 5;
+        assert!(monitor.frames > expected / 2 && monitor.frames < expected * 2);
+        assert!(monitor.dropouts <= 2);
+
+        let input = input_devices()
+            .into_iter()
+            .find(|d| d.is_default)
+            .or_else(|| input_devices().first().cloned());
+        if let Some(input) = input {
+            plan.sources[0] = Some(Target::Device(input.id.clone()));
+            engine.configure(plan);
+            thread::sleep(Duration::from_millis(2000));
+            let snap = engine.snapshot();
+            let source = &snap.sources[0];
+            eprintln!(
+                "capture stream: {:?} {:?}, {} frames in 2 s (about {} expected), {} dropout(s)",
+                source.state,
+                source.error,
+                source.frames,
+                u64::from(input.sample_rate) * 2,
+                source.dropouts,
+            );
+            if source.state == StreamState::Running {
+                let expected = u64::from(input.sample_rate) * 2;
+                assert!(source.frames > expected / 2 && source.frames < expected * 2);
+            }
+        }
+        engine.shutdown();
+    }
+}

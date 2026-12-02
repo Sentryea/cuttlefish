@@ -1,0 +1,173 @@
+//! One executable: double-click to open the desktop or invoke a headless command.
+mod audio;
+mod config;
+mod control;
+#[cfg(feature = "desktop")]
+mod desktop;
+mod engine_client;
+mod ipc;
+mod model;
+#[cfg_attr(target_os = "macos", path = "../native/macos/paths.rs")]
+#[cfg_attr(target_os = "windows", path = "../native/windows/paths.rs")]
+#[cfg_attr(not(any(target_os = "macos", target_os = "windows")), path = "../native/linux/paths.rs")]
+mod platform;
+mod plugins;
+mod profile;
+mod runtime;
+mod selftest;
+mod virtual_audio;
+
+use serde_json::{json, Value};
+use std::{ffi::OsString, path::PathBuf};
+
+const HELP: &str = "cuttlefish
+
+  cuttlefish                       打开桌面，连接或启动本机引擎
+  cuttlefish engine serve          前台运行引擎
+  cuttlefish engine start          在后台启动或连接引擎
+  cuttlefish engine stop           保存停止状态、释放设备并退出引擎
+  cuttlefish status [--json]       查看正在运行的引擎和方案
+  cuttlefish watch                 持续输出状态和电平；Ctrl-C 断开订阅
+  cuttlefish profile start|stop ID 启动或停止指定方案
+  cuttlefish io list               列出可用音频输入、输出与应用
+  cuttlefish plugins list          查看插件库
+  cuttlefish request <JSON>        发送本地协议命令
+
+  --config <Boards.ron>             使用指定存档，可放在命令前后
+  --no-virtual-devices              不发布系统端点
+  --screenshot <file.png>           从存档生成只读画布截图
+  --selftest                        输出接线规则自检";
+
+fn run(args: impl IntoIterator<Item = OsString>) -> Result<(), String> {
+    let mut args = args.into_iter();
+    let (mut file, mut screenshot, mut probe) = (None, None, None);
+    let (mut publish, mut as_json, mut announce) = (true, false, false);
+    let mut words = Vec::new();
+    while let Some(arg) = args.next() {
+        let text = arg.to_str().ok_or("命令名称必须是 UTF-8。")?;
+        match text {
+            "--config" | "--screenshot" | "--probe-vst3" => {
+                let path = args.next().ok_or_else(|| format!("{text} 需要路径。"))?;
+                *match text {
+                    "--config" => &mut file,
+                    "--screenshot" => &mut screenshot,
+                    _ => &mut probe,
+                } = Some(PathBuf::from(path));
+            }
+            "--no-virtual-devices" => publish = false,
+            "--json" => as_json = true,
+            "--announce" => announce = true,
+            "--selftest" => {
+                println!("{}settings: {}", selftest::report(), audio::settings());
+                return Ok(());
+            }
+            "--help" | "-h" | "help" => {
+                println!("{HELP}");
+                return Ok(());
+            }
+            "--version" | "-V" => {
+                println!("cuttlefish {}", env!("CARGO_PKG_VERSION"));
+                return Ok(());
+            }
+            _ if text.starts_with('-') => {
+                return Err(format!("未知选项 {text}。使用 --help 查看用法。"))
+            }
+            _ => words.push(text.to_owned()),
+        }
+    }
+    if let Some(path) = probe {
+        let result = plugins::vst3::probe_classes(&path)?;
+        println!("cuttlefish-vst3:{}", json!(result));
+        return Ok(());
+    }
+    let store = match file {
+        Some(path) => path,
+        None => config::path()?,
+    };
+    if words.is_empty() {
+        #[cfg(feature = "desktop")]
+        {
+            return desktop::run(&store, publish, screenshot);
+        }
+        #[cfg(not(feature = "desktop"))]
+        {
+            let _ = screenshot;
+            return Err("此构建仅含 CLI。使用 --help 查看命令。".into());
+        }
+    }
+    if screenshot.is_some() {
+        return Err("--screenshot 只能用于桌面入口。".into());
+    }
+    let client = ipc::Client::new(&store, publish).map_err(|e| e.to_string())?;
+    let parts: Vec<&str> = words.iter().map(String::as_str).collect();
+    if parts == ["watch"] {
+        use std::io::Write;
+        let mut out = std::io::stdout().lock();
+        return client
+            .subscribe(|frame| writeln!(out, "{frame}").and_then(|_| out.flush()).is_ok());
+    }
+    let request = match parts.as_slice() {
+        ["engine", "serve"] => return engine_client::serve(&client, publish, announce),
+        ["engine", "start"] => {
+            let state = client.ensure_running(publish)?;
+            return print_state(state, as_json);
+        }
+        ["engine", "stop"] => json!({"op":"quit"}),
+        ["status"] => return print_state(client.request(json!({"op":"status"}))?, as_json),
+        ["profile", cmd @ ("start" | "stop"), id] => {
+            let id: u64 = id.parse().map_err(|_| "方案 ID 必须是正整数。")?;
+            if *cmd == "start" {
+                client.ensure_running(publish)?;
+            }
+            json!({"op":format!("profile.{cmd}"),"id":id})
+        }
+        ["io", "list"] => json!({"op":"io.list"}),
+        ["plugins", "list"] => json!({"op":"plugins.list"}),
+        ["request", data] => serde_json::from_str(data).map_err(|e| format!("无效的 JSON：{e}"))?,
+        _ => {
+            return Err(format!(
+                "未知命令或参数：{}。使用 --help 查看用法。",
+                parts.join(" ")
+            ))
+        }
+    };
+    let value = client.request(request)?;
+    if value.get("profiles").is_some() && parts.first() != Some(&"request") {
+        print_state(value, as_json)
+    } else {
+        println!("{value}");
+        Ok(())
+    }
+}
+
+fn print_state(state: Value, as_json: bool) -> Result<(), String> {
+    if as_json {
+        println!("{state}");
+        return Ok(());
+    }
+    println!(
+        "引擎 {} · {}",
+        state["pid"],
+        state["config_path"].as_str().unwrap_or("")
+    );
+    for p in state["profiles"].as_array().into_iter().flatten() {
+        println!(
+            "{}\t{}\t{}",
+            p["id"],
+            if p["enabled"] == true {
+                "运行中"
+            } else {
+                "已停止"
+            },
+            p["name"].as_str().unwrap_or("")
+        );
+    }
+    Ok(())
+}
+
+fn main() {
+    if let Err(e) = run(std::env::args_os().skip(1)) {
+        eprintln!("cuttlefish: {e}");
+        std::process::exit(1);
+    }
+}

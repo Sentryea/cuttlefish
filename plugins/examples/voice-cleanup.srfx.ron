@@ -1,0 +1,10 @@
+(
+    schema: 1,
+    id: "io.soundrouter.example.voice-cleanup",
+    name: "人声清理",
+    stages: [
+        HighPass(hz: 90.0),
+        PeakEq(hz: 260.0, db: -3.0, q: 1.0),
+        Gain(db: -2.0),
+    ],
+)

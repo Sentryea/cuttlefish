@@ -1,0 +1,33 @@
+{
+  // Steinberg's generator emits JSON5, including trailing commas.
+  "Name": "cuttlefish Fixture Gain",
+  "Version": "1.0.0",
+  "Factory Info": {
+    "Vendor": "cuttlefish Fixture",
+  },
+  "Classes": [
+    {
+      "CID": "F071CAFE17754033A2E797045B340001",
+      "Category": "Audio Module Class",
+      "Name": "Fixture Gain Double",
+      "Sub Categories": ["Fx", "Tools"],
+    },
+    {
+      "CID": "f071cafe17754033a2e797045b340002",
+      "Category": "Audio Module Class",
+      "Name": "Fixture Gain Half",
+      "Sub Categories": ["Fx", "Stereo"],
+    },
+    {
+      "CID": "F071CAFE17754033A2E797045B340003",
+      "Category": "Audio Module Class",
+      "Name": "Fixture Instrument",
+      "Sub Categories": ["Instrument", "Synth"],
+    },
+    {
+      "CID": "F071CAFE17754033A2E797045B340004",
+      "Category": "Component Controller Class",
+      "Name": "Fixture Controller",
+    },
+  ],
+}
