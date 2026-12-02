@@ -1,0 +1,249 @@
+use super::*;
+use crate::profile::Endpoint::*;
+
+fn input_slot(rate: f64, channels: usize) -> Slot {
+    Slot {
+        target: Some(Target::Device("fixture".into())),
+        ticket: 1,
+        rt: Some(Handle {
+            channels,
+            sample_rate: rate as u32,
+            buf: Arc::new(Mutex::new(Elastic::new(
+                channels,
+                rate / f64::from(ENGINE_RATE),
+                rate,
+            ))),
+            live: Arc::new(AtomicBool::new(true)),
+        }),
+        ..Slot::default()
+    }
+}
+
+#[test]
+fn capture_clock_preserves_sample_time_and_channels_across_callbacks_and_empty_ticks() {
+    let rate = 48_000.0;
+    let step = rate / f64::from(ENGINE_RATE);
+    // A disabled source before the real one must not change the clock choice.
+    let mut sources = vec![Slot::default(), input_slot(rate, 4)];
+    let monitor = input_slot(f64::from(ENGINE_RATE), 4);
+    let graph = Graph {
+        wires: vec![
+            Wire {
+                from: Source {
+                    device: 1,
+                    channel: 0,
+                },
+                to: OutputIn { channel: 2 },
+            },
+            Wire {
+                from: Source {
+                    device: 1,
+                    channel: 3,
+                },
+                to: OutputIn { channel: 0 },
+            },
+            Wire {
+                from: Output { channel: 0 },
+                to: Monitor {
+                    device: 0,
+                    channel: 3,
+                },
+            },
+        ],
+        source_gain: vec![0.0, 0.5],
+        monitor_gain: vec![1.0],
+        master: 1.0,
+        out_channels: 4,
+        ..Graph::default()
+    };
+    let sample = |i: f64, hz: f64| (i * hz * std::f64::consts::TAU / rate).sin() as f32;
+    let (mut clock, mut mixer) = (MixClock::default(), Mixer::default());
+    let mut now = Instant::now();
+    let (mut sent, mut rendered) = (0, 0);
+    for size in [128, 512, 256, 1024, 128].into_iter().cycle().take(70) {
+        let stream = sources[1].rt.as_ref().unwrap();
+        let mut input = stream.buf.lock().unwrap();
+        input.observe_callback(size, Side::Source);
+        for i in sent..sent + size {
+            input.push(&[
+                sample(i as f64, 997.0),
+                0.75,
+                -0.5,
+                sample(i as f64, 19_000.0),
+            ]);
+        }
+        drop(input);
+        sent += size;
+        now += Duration::from_secs_f64(size as f64 / rate);
+        let (n, pace) = clock.schedule(&sources, now, 220);
+        assert_eq!(pace.unwrap().source, 1);
+        mix(
+            &sources,
+            std::slice::from_ref(&monitor),
+            &graph,
+            &mut mixer,
+            n,
+            0.005,
+            pace,
+        );
+        for (offset, frame) in mixer.flow.bus().chunks_exact(4).enumerate() {
+            let output = rendered + offset;
+            if output > 100 {
+                let at = BEHIND as f64 + output as f64 * step;
+                assert!(
+                    (frame[0] - 0.5 * sample(at, 19_000.0)).abs() < 0.005,
+                    "frame {output}"
+                );
+                assert!((frame[2] - 0.5 * sample(at, 997.0)).abs() < 0.001);
+                assert_eq!((frame[1], frame[3]), (0.0, 0.0));
+            }
+        }
+        rendered += n;
+        // Back-to-back control messages are legitimate zero-frame ticks,
+        // even when both the bus and a live sink are wired above channel 0.
+        let (empty, pace) = clock.schedule(&sources, now, 0);
+        assert_eq!(empty, 0);
+        mix(
+            &sources,
+            std::slice::from_ref(&monitor),
+            &graph,
+            &mut mixer,
+            empty,
+            0.0,
+            pace,
+        );
+        assert!(mixer.flow.bus().is_empty());
+    }
+    let expected = (sent - (TAPS - 1)) as f64 / step;
+    assert!((rendered as f64 - expected).abs() <= 1.0);
+    assert_eq!(mixer.source_drop[1], 0);
+
+    // Adding an input must not interrupt an established capture clock;
+    // an initial multi-source plan retains the independent timer instead.
+    sources[0].target = Some(Target::Application("other".into()));
+    let (empty, pace) = clock.schedule(&sources, now, 220);
+    assert_eq!((empty, pace.unwrap().source), (0, 1));
+    let (timed, pace) = MixClock::default().schedule(&sources, now, 220);
+    assert_eq!(timed, 220);
+    assert!(pace.is_none());
+}
+
+#[test]
+fn capture_pause_fades_once_and_resumes_on_the_next_delivery() {
+    let rate = f64::from(ENGINE_RATE);
+    let sources = [input_slot(rate, 1)];
+    let buffer = &sources[0].rt.as_ref().unwrap().buf;
+    let (mut mixer, mut clock) = (Mixer::default(), MixClock::default());
+    let graph = Graph {
+        out_channels: 1,
+        ..Default::default()
+    };
+    let mut now = Instant::now();
+    let mut render = |now| {
+        let (n, pace) = clock.schedule(&sources, now, 220);
+        mix(&sources, &[], &graph, &mut mixer, n, 0.005, pace);
+        mixer.inputs.clone()
+    };
+    let supply = |v| {
+        let mut buf = buffer.lock().unwrap();
+        buf.observe_callback(512, Side::Source);
+        for _ in 0..512 {
+            buf.push(&[v]);
+        }
+    };
+    supply(0.5);
+    assert!((render(now).last().unwrap() - 0.5).abs() < 0.001);
+    now += Duration::from_millis(5);
+    assert!(render(now).is_empty());
+    now += Duration::from_millis(22);
+    let fade = render(now);
+    assert!((fade[0] - 0.5).abs() < 0.001 && fade[100..].iter().all(|x| *x == 0.0));
+    now += Duration::from_millis(5);
+    assert!(render(now).iter().all(|x| *x == 0.0));
+    supply(-0.25);
+    now += Duration::from_millis(5);
+    let recovered = render(now);
+    assert_eq!(recovered[0], 0.0);
+    assert!((recovered.last().unwrap() + 0.25).abs() < 0.001);
+    assert_eq!(buffer.lock().unwrap().dropouts, 1);
+}
+
+#[test]
+fn an_overrun_fades_to_the_live_tail_instead_of_replaying_the_old_ring() {
+    let mut buf = Elastic::new(2, 1.0, f64::from(ENGINE_RATE));
+    buf.observe_callback(512, Side::Source);
+    for _ in 0..2048 {
+        buf.push(&[0.25, -0.5]);
+    }
+    let mut out = vec![0.0; 512 * 2];
+    buf.read(&mut out, 512, 2);
+    for _ in 0..CAP {
+        buf.push(&[0.25, -0.5]);
+    }
+    for _ in 0..CAP {
+        buf.push(&[-0.5, 0.25]);
+    }
+    buf.read(&mut out, 512, 2);
+    assert!((out[0] - 0.25).abs() < 0.001 && (out[1] + 0.5).abs() < 0.001);
+    assert!(out.chunks_exact(2).any(|f| f[0] == 0.0 && f[1] == 0.0));
+    assert!(out
+        .chunks_exact(2)
+        .skip(200)
+        .all(|f| (f[0] + 0.5).abs() < 0.001 && (f[1] - 0.25).abs() < 0.001));
+    assert_eq!(buf.dropouts, 1);
+}
+
+#[test]
+fn independent_clocks_tolerate_phase_sweep_and_callback_jitter_on_both_sides() {
+    const BURST: usize = 1024;
+    const CALLBACK: usize = 256;
+    for (side, skew) in [
+        (Side::Source, -0.001),
+        (Side::Source, 0.001),
+        (Side::Monitor, -0.001),
+        (Side::Monitor, 0.001),
+    ] {
+        let (rate, reader) = match side {
+            Side::Source => (48_000.0, f64::from(ENGINE_RATE)),
+            Side::Monitor => (f64::from(ENGINE_RATE), 48_000.0),
+        };
+        let mut buf = Elastic::new(1, rate / reader, rate);
+        buf.peer = match side {
+            Side::Source => PeerBlock::Reads(CALLBACK as f64 * buf.step),
+            Side::Monitor => PeerBlock::Writes(BURST as f64),
+        };
+        let mut out = [0.0; CALLBACK];
+        let (mut sent, mut played) = (0, 0);
+        // In 40 seconds free-running clocks separate by 40 ms, more than a
+        // prefill. Every fifth batch arrives 2 ms late as their phases sweep.
+        while played < reader as usize * 40 {
+            let capture_at = sent as f64 / (rate * (1.0 + skew))
+                + if (sent / BURST) % 5 == 0 { 0.002 } else { 0.0 };
+            if capture_at < played as f64 / reader + 0.001 {
+                if side == Side::Source {
+                    buf.observe_callback(BURST, side);
+                }
+                for _ in 0..BURST {
+                    buf.push(&[0.25]);
+                }
+                sent += BURST;
+            } else {
+                match side {
+                    Side::Source => {
+                        buf.steer(CALLBACK as f32 / ENGINE_RATE);
+                        buf.read(&mut out, CALLBACK, 1);
+                    }
+                    Side::Monitor => buf.playback(&mut out, CALLBACK, 1),
+                }
+                if played > reader as usize / 2 {
+                    assert!(
+                        out.iter().all(|x| (*x - 0.25).abs() < 0.001),
+                        "skew {skew} at {played}"
+                    );
+                }
+                played += CALLBACK;
+            }
+        }
+        assert_eq!(buf.dropouts, 0, "skew {skew}");
+    }
+}

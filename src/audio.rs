@@ -2,16 +2,16 @@
 //!
 //! Capture streams read the real input devices and playback streams write the
 //! real output devices. Between them sits a mixer on a thread of its own that
-//! runs at a fixed rate: every few milliseconds it takes what the capture
-//! streams have put into their buffers, adds the channels that are wired
-//! together and hands the result to the playback streams.
+//! renders at 44.1 kHz. A single capture stream clocks the mixer from the
+//! frames it delivers; adding another source keeps that clock. Plans that
+//! start with multiple inputs use a timer. Playback tracks each device.
 //!
 //! Each elastic buffer sizes itself from the device's I/O blocks, with room
 //! for mixer scheduling and resampler lookahead. Drift control keeps devices
 //! with independent clocks in sync; a windowed sinc kernel converts rates.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
+use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -28,7 +28,7 @@ pub use telemetry::{BINS as WAVE_BINS, BIN_FRAMES as WAVE_BIN_FRAMES};
 /// The rate the mixer runs at.
 pub const ENGINE_RATE: f32 = 44_100.0;
 
-/// How often the mixer runs.
+/// Timer for multi-source mixing, stream health, and missed capture callbacks.
 const TICK: Duration = Duration::from_millis(5);
 /// The most frames one pass of the mixer produces, so it catches up in a few
 /// steps after its thread was held up instead of all at once.
@@ -85,7 +85,8 @@ const CLIP_HOLD_FULL: f32 = 0.96;
 /// says.
 pub fn settings() -> String {
     format!(
-        "engine {} Hz, mixer tick {} ms, buffer I/O block + lookahead + {:.0} ms, \
+        "engine {} Hz, capture-clocked on single-source start, otherwise {} ms mixer tick; \
+         independent clocks: I/O block + lookahead + {:.0} ms headroom, \
          resampler {TAPS} taps x {PHASES} phases (window {KAISER_BETA}), \
          meter falls {METER_FALL}/s, holds {HOLD_TIME:.3} s and lets go \
          {HOLD_FALL}/s at {HOLD_FLOOR}, clip light from {CLIP_HOLD_FULL} \
@@ -135,7 +136,8 @@ pub struct StreamInfo {
     pub error: String,
     /// How many frames the stream has moved since it was opened.
     pub frames: u64,
-    /// How many times the buffer of the stream ran dry.
+    /// Interruptions after priming: underruns or overwritten unread audio,
+    /// counted once per fade/recovery, not once per missing frame or callback.
     pub dropouts: u64,
     /// One meter per channel.
     pub levels: Vec<Level>,
@@ -222,6 +224,7 @@ impl Engine {
     /// Update the routes and their stream assignments together.
     pub fn configure(&self, plan: Plan) {
         let _ = self.cmd.send(Cmd::Configure(plan));
+        if let Some(worker) = &self.worker { worker.thread().unpark(); }
     }
 
     /// Read everything the engine knows right now.
@@ -232,7 +235,7 @@ impl Engine {
     /// Stop the mixer. The streams close with it.
     pub fn shutdown(&self) {
         self.stopped.store(true, Ordering::Relaxed);
-        let _ = self.cmd.send(Cmd::Stop);
+        if let Some(worker) = &self.worker { worker.thread().unpark(); }
     }
 }
 
@@ -252,7 +255,6 @@ enum Side {
 }
 
 enum Cmd {
-    Stop,
     Configure(Plan),
     /// The answer of a thread that was sent to open a device.
     Opened {
@@ -320,6 +322,7 @@ fn engine_loop(
     let mut sources: Vec<Slot> = Vec::new();
     let mut monitors: Vec<Slot> = Vec::new();
     let mut mixer = Mixer::default();
+    let mut clock = MixClock::default();
     let mut meters = Meters::default();
     let mut last = Instant::now();
     let mut report_at = last;
@@ -327,12 +330,9 @@ fn engine_loop(
     let mut streams = Vec::new();
 
     loop {
-        // One wait for a command or the next tick, then everything that piled up.
-        match inbox.recv_timeout(TICK) {
-            Ok(cmd) => handle(cmd, &mut graph, &mut sources, &mut monitors, shared),
-            Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => break,
-        }
+        // Unpark coalesces callbacks without queueing commands on the audio
+        // thread. The timeout still drives independent sources and retries.
+        thread::park_timeout(TICK);
         while let Ok(cmd) = inbox.try_recv() {
             handle(cmd, &mut graph, &mut sources, &mut monitors, shared);
         }
@@ -340,13 +340,16 @@ fn engine_loop(
             break;
         }
 
-        let dt = last.elapsed().as_secs_f32().min(0.25);
-        last = Instant::now();
-        carry += f64::from(dt) * f64::from(ENGINE_RATE);
-        let frames = (carry as usize).min(MAX_TICK_FRAMES);
-        carry -= frames as f64;
+        let now = Instant::now();
+        let elapsed = (now - last).as_secs_f64().min(0.25);
+        last = now;
+        let dt = elapsed as f32;
+        carry += elapsed * f64::from(ENGINE_RATE);
+        let timed_frames = (carry as usize).min(MAX_TICK_FRAMES);
+        carry -= timed_frames as f64;
 
-        mix(&sources, &monitors, &graph, &mut mixer, frames, dt);
+        let (frames, pace) = clock.schedule(&sources, last, timed_frames);
+        mix(&sources, &monitors, &graph, &mut mixer, frames, dt, pace);
 
         {
             let mut s = shared.lock().unwrap();
@@ -395,7 +398,6 @@ fn handle(
     shared: &Mutex<Shared>,
 ) {
     match cmd {
-        Cmd::Stop => {}
         Cmd::Configure(plan) => {
             *graph = plan.graph;
             let mut s = shared.lock().unwrap();
@@ -557,6 +559,55 @@ fn reopen(
 
 // --- mixing ------------------------------------------------------------------
 
+/// A single source needs only its sinc lookahead before the mixer. Keep an
+/// established capture clock when adding inputs, so opening another source
+/// cannot interrupt a live one. Multi-input starts retain the timer clock.
+#[derive(Default)]
+struct MixClock {
+    capture: Option<(u64, u64, Instant)>, // stream ticket, frames written, last delivery
+}
+
+#[derive(Clone, Copy)]
+struct CapturePace {
+    source: usize,
+    block: f64, // largest capture block in mixer frames
+    rate: u32,
+}
+
+impl MixClock {
+    fn schedule(&mut self, sources: &[Slot], now: Instant, timed: usize) -> (usize, Option<CapturePace>) {
+        let live_clock = self.capture.and_then(|(ticket, _, _)| sources.iter().enumerate()
+            .find(|(_, slot)| slot.ticket == ticket && slot.rt.is_some()));
+        let clock = live_clock.or_else(|| {
+            let mut assigned = sources.iter().enumerate().filter(|(_, s)| s.target.is_some());
+            let first = assigned.next()?;
+            assigned.next().is_none().then_some(first)
+        });
+        let Some((source, slot, rt)) = clock.and_then(|(i, s)| s.rt.as_ref().map(|rt| (i, s, rt))) else {
+            self.capture = None;
+            return (timed, None);
+        };
+        let mut buf = rt.buf.lock().unwrap();
+        buf.wake_mixer.get_or_insert_with(thread::current);
+        if buf.block == 0.0 { return (timed, None); }
+
+        let (ticket, written, last) = self.capture.get_or_insert((slot.ticket, buf.written, now));
+        if *ticket != slot.ticket || *written != buf.written {
+            (*ticket, *written, *last) = (slot.ticket, buf.written, now);
+        }
+        let block = buf.block / buf.step;
+        let deadline = block / f64::from(ENGINE_RATE) + BUFFER_HEADROOM;
+        let frames = if now.duration_since(*last).as_secs_f64() > deadline || buf.jump || (buf.starved && buf.fade > 0.0) {
+            // A missing callback must not freeze the graph or effect tails.
+            // Normal reads fade to silence and count the loss once.
+            timed
+        } else {
+            buf.ready_frames()
+        };
+        (frames, Some(CapturePace { source, block, rate: rt.sample_rate }))
+    }
+}
+
 #[derive(Default)]
 struct Mixer {
     inputs: Vec<f32>,
@@ -571,7 +622,7 @@ struct Mixer {
     mon_drop: Vec<u64>,
 }
 
-fn mix(sources: &[Slot], monitors: &[Slot], graph: &Graph, mixer: &mut Mixer, frames: usize, dt: f32) {
+fn mix(sources: &[Slot], monitors: &[Slot], graph: &Graph, mixer: &mut Mixer, frames: usize, dt: f32, pace: Option<CapturePace>) {
     let mut stride = 0;
     mixer.offsets.clear();
     mixer.widths.clear();
@@ -589,7 +640,14 @@ fn mix(sources: &[Slot], monitors: &[Slot], graph: &Graph, mixer: &mut Mixer, fr
         let Some(rt) = &slot.rt else { continue; };
         let from = mixer.offsets[index];
         let mut buffer = rt.buf.lock().unwrap();
-        buffer.steer(dt);
+        if pace.is_some_and(|clock| clock.source == index) {
+            buffer.drift = 0.0;
+            buffer.peer = PeerBlock::None;
+        } else {
+            buffer.wake_mixer = None;
+            buffer.peer = pace.map_or(PeerBlock::None, |clock| PeerBlock::Reads(clock.block * buffer.step));
+            buffer.steer(if pace.is_some() { frames as f32 / ENGINE_RATE } else { dt });
+        }
         if frames > 0 { buffer.read(&mut mixer.inputs[from..], frames, stride); }
         mixer.source_drop[index] = buffer.dropouts;
     }
@@ -628,11 +686,17 @@ fn mix(sources: &[Slot], monitors: &[Slot], graph: &Graph, mixer: &mut Mixer, fr
             }
         }
         let mut buffer = rt.buf.lock().unwrap();
+        // A device clock is identified by the endpoint, never merely by an
+        // equal nominal rate. App taps and other devices may drift apart.
+        buffer.peer = pace.map_or(PeerBlock::None, |clock| {
+            let same_device = matches!((&sources[clock.source].target, &slot.target),
+                (Some(Target::Device(a)), Some(Target::Device(b))) if a == b && clock.rate == rt.sample_rate);
+            if same_device { PeerBlock::None } else { PeerBlock::Writes(clock.block) }
+        });
         for frame in mixer.playback.chunks_exact(rt.channels) {
-            if buffer.full() { buffer.jump = true; } else { buffer.push(frame); }
+            buffer.push(frame);
         }
         mixer.mon_drop[index] = buffer.dropouts;
-        buffer.steer(dt);
     }
 }
 
@@ -802,6 +866,16 @@ fn bessel(x: f32) -> f32 {
     sum
 }
 
+/// Bursts at the mixer end of a buffer, in writer frames. A timer or a
+/// phase-locked peer needs no reserve for independent callback phases.
+#[derive(Clone, Copy, Default)]
+enum PeerBlock {
+    #[default]
+    None,
+    Reads(f64),
+    Writes(f64),
+}
+
 /// A buffer between a writer that runs at its own pace and the mixer.
 struct Elastic {
     /// The samples of every channel, twice over: the second copy lets a run
@@ -816,8 +890,12 @@ struct Elastic {
     step: f64,
     /// Scheduling headroom and kernel lookahead, in frames of the writer.
     margin: f64,
-    /// The depth the buffer settles at, in frames.
-    target: f64,
+    /// Largest device callback, in writer frames.
+    block: f64,
+    /// Set only on the capture buffer pacing this mixer. Set/read under the
+    /// same lock as the samples so a notification cannot outrun a write.
+    wake_mixer: Option<thread::Thread>,
+    peer: PeerBlock,
     /// How much faster or slower than its step the reader runs.
     drift: f32,
     /// Set while the buffer holds too little to be read from.
@@ -843,7 +921,9 @@ impl Elastic {
             pos: BEHIND as f64,
             step,
             margin,
-            target: margin,
+            block: 0.0,
+            wake_mixer: None,
+            peer: PeerBlock::None,
             drift: 0.0,
             starved: true,
             fade: 0.0,
@@ -864,21 +944,42 @@ impl Elastic {
         };
         // A stream can occasionally deliver larger blocks. Keep enough room
         // for its largest block without retuning on every short callback.
-        self.target = self.target.max(self.margin + block).min((CAP - TAPS) as f64);
+        self.block = self.block.max(block);
+    }
+
+    /// A read must finish its whole request. An independent producer also
+    /// sweeps through all callback phases: reserve its mean (half) block
+    /// for steering and a whole block when priming from an unknown phase.
+    fn depth(&self, producer_share: f64) -> f64 {
+        if self.wake_mixer.is_some() {
+            return (AHEAD + 1) as f64;
+        }
+        let (request, batch) = match self.peer {
+            PeerBlock::None => (self.block, 0.0),
+            PeerBlock::Writes(batch) => (self.block, batch),
+            PeerBlock::Reads(request) => (request.ceil(), self.block),
+        };
+        (self.margin + request + batch * producer_share).min((CAP - TAPS) as f64)
+    }
+
+    fn ready_frames(&self) -> usize {
+        // At a fractional position the kernel uses floor(pos) + AHEAD, so
+        // every position strictly below `written - AHEAD` is readable.
+        (((self.written as f64 - AHEAD as f64 - self.pos) / self.step).ceil() as usize).min(MAX_TICK_FRAMES)
     }
 
     fn push(&mut self, frame: &[f32]) {
+        if self.written as f64 - self.pos >= (CAP - TAPS) as f64 {
+            // Until it repositions, the reader fades from its cached frame;
+            // keep recording the live tail rather than replaying stale audio.
+            self.jump = true;
+        }
         let at = (self.written as usize) & (CAP - 1);
         for (ch, v) in self.chans.iter_mut().zip(frame) {
             ch[at] = *v;
             ch[at + CAP] = *v;
         }
         self.written += 1;
-    }
-
-    /// Whether the writer is so far ahead that the reader has to jump.
-    fn full(&self) -> bool {
-        self.written as f64 - self.pos >= (CAP - TAPS) as f64
     }
 
     /// Move the reading speed a little towards what keeps the buffer at the
@@ -889,21 +990,25 @@ impl Elastic {
         }
         let depth = self.written as f64 - self.pos;
         // Above the wanted depth the reader speeds up, below it it slows down.
-        let error = ((self.target - depth) / self.target) as f32;
+        let target = self.depth(0.5);
+        let error = ((target - depth) / target) as f32;
         let wanted = (error * DRIFT_GAIN).clamp(-DRIFT_LIMIT, DRIFT_LIMIT);
         self.drift += (wanted - self.drift) * (dt / DRIFT_SMOOTH).min(1.0);
     }
 
     /// Read `frames` frames into `out`, whose channels sit `stride` apart.
     fn read(&mut self, out: &mut [f32], frames: usize, stride: usize) {
+        let prefill = self.depth(1.0);
         for n in 0..frames {
             let depth = self.written as f64 - self.pos;
             // A buffer that was empty waits until it holds what it should.
-            if self.starved && !self.jump && depth >= self.target {
+            if self.starved && !self.jump && self.fade == 0.0 && depth >= prefill {
                 self.starved = false;
-                self.pos = self.pos.max(self.written as f64 - self.target);
+                if self.wake_mixer.is_none() {
+                    self.pos = self.written as f64 - prefill;
+                }
             }
-            let quiet = self.jump || self.starved || depth < (AHEAD + 1) as f64;
+            let quiet = self.jump || self.starved || self.pos.floor() + AHEAD as f64 >= self.written as f64;
             if quiet && !self.starved {
                 self.starved = true;
                 self.dropouts += 1;
@@ -918,7 +1023,10 @@ impl Elastic {
                     self.fade = 0.0;
                     if self.jump {
                         self.jump = false;
-                        self.pos = self.written as f64 - self.target;
+                        let live_depth = if self.wake_mixer.is_some() {
+                            ((AHEAD + 1) as f64 + self.block).min((CAP - TAPS) as f64)
+                        } else { prefill };
+                        self.pos = self.written as f64 - live_depth;
                     }
                 }
                 continue;
@@ -937,6 +1045,12 @@ impl Elastic {
                 self.fade = (self.fade + FADE_STEP).min(1.0);
             }
         }
+    }
+
+    fn playback(&mut self, samples: &mut [f32], frames: usize, width: usize) {
+        self.observe_callback(frames, Side::Monitor);
+        self.steer((frames as f64 * self.step / f64::from(ENGINE_RATE)) as f32);
+        self.read(samples, frames, width);
     }
 
     /// One channel at a whole frame `i`, `phase` of the way to the next one.
@@ -1000,14 +1114,10 @@ impl Tap {
                 for (peak, v) in self.held.iter_mut().zip(samples) {
                     *peak = peak.max(v.abs());
                 }
-                if buf.full() {
-                    // the mixer was held up: the old sound is skipped
-                    buf.jump = true;
-                } else {
-                    buf.push(samples);
-                }
+                buf.push(samples);
             }
             self.frames += frames as u64;
+            if let Some(mixer) = &buf.wake_mixer { mixer.unpark(); }
         }
         drop(buf);
         self.report(frames);
@@ -1019,10 +1129,9 @@ impl Tap {
         let width = buf.width();
         // The buffer of a callback is counted in samples, frames times channels.
         let frames = data.len() / width.max(1);
-        buf.observe_callback(frames, Side::Monitor);
         self.scratch.clear();
         self.scratch.resize(frames * width, 0.0);
-        buf.read(&mut self.scratch, frames, width);
+        buf.playback(&mut self.scratch, frames, width);
         drop(buf);
         from_f32(format, data, &self.scratch);
         self.frames += frames as u64;
@@ -1034,8 +1143,7 @@ impl Tap {
         let mut buf = self.buf.lock().unwrap();
         let width = buf.width();
         let frames = output.len() / width;
-        buf.observe_callback(frames, Side::Monitor);
-        buf.read(output, frames, width);
+        buf.playback(output, frames, width);
         drop(buf);
         output.iter_mut().for_each(|sample| *sample = sample.clamp(-1.0, 1.0));
         self.frames += frames as u64;
@@ -1318,6 +1426,10 @@ fn devices(input: bool) -> Vec<DeviceInfo> {
 mod monitor_latency_test;
 
 #[cfg(test)]
+#[path = "audio/clock_tests.rs"]
+mod clock_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::profile::Endpoint::*;
@@ -1418,8 +1530,7 @@ mod tests {
             buf.push(&[tone(rate, 1000.0, n as f64)]);
         }
         let out = read_one(&mut buf, 512);
-        // Reading starts at the target depth before the last frame written.
-        let start = buf.written as f64 - buf.target;
+        let start = buf.written as f64 - buf.depth(1.0);
         for (n, v) in out.iter().enumerate().skip(200) {
             let wanted = tone(rate, 1000.0, (start + n as f64).round());
             assert!((v - wanted).abs() < 0.01, "frame {n}: {v} against {wanted}");
@@ -1437,7 +1548,7 @@ mod tests {
             buf.push(&[tone(from, 1000.0, n as f64)]);
         }
         let out = read_one(&mut buf, 512);
-        let start = buf.written as f64 - buf.target;
+        let start = buf.written as f64 - buf.depth(1.0);
         for (n, v) in out.iter().enumerate().skip(200) {
             let wanted = tone(from, 1000.0, start + n as f64 * step);
             assert!((v - wanted).abs() < 0.02, "frame {n}: {v} against {wanted}");
@@ -1480,9 +1591,9 @@ mod tests {
         };
         let frames = 640;
         let mut mixer = Mixer::default();
-        mix(&sources, &monitors, &graph, &mut mixer, frames, 0.0);
+        mix(&sources, &monitors, &graph, &mut mixer, frames, 0.0, None);
         assert!((mixer.bus_peak[0] - 0.5).abs() < 0.001);
-        let start = 3200.0 - source.buf.lock().unwrap().target;
+        let start = 3200.0 - source.buf.lock().unwrap().depth(1.0);
         for (monitor, channel, gain) in [(0, 1, 0.4), (2, 0, 0.5)] {
             let buffer = monitors[monitor].rt.as_ref().unwrap().buf.lock().unwrap();
             assert_eq!(buffer.written, frames as u64);
@@ -1493,7 +1604,7 @@ mod tests {
             }
         }
         graph.master = 0.0;
-        mix(&sources, &monitors, &graph, &mut mixer, 220, 0.0);
+        mix(&sources, &monitors, &graph, &mut mixer, 220, 0.0, None);
         let buffer = monitors[0].rt.as_ref().unwrap().buf.lock().unwrap();
         assert_eq!(buffer.written, (frames + 220) as u64);
         assert!(buffer.chans[1][frames..frames + 220].iter().all(|v| *v == 0.0));
@@ -1515,7 +1626,7 @@ mod tests {
             stopped.push(&[tone(from, 23_900.0, n as f64)]);
         }
         let out = read_one(&mut heard, 512);
-        let start = heard.written as f64 - heard.target;
+        let start = heard.written as f64 - heard.depth(1.0);
         for (n, v) in out.iter().enumerate().skip(200) {
             let wanted = tone(from, 19_000.0, start + n as f64 * step);
             assert!((v - wanted).abs() < 0.02, "frame {n}: {v} against {wanted}");
@@ -1530,7 +1641,7 @@ mod tests {
         let rate = f64::from(ENGINE_RATE);
         let mut buf = Elastic::new(1, 1.0, rate);
         buf.observe_callback(221, Side::Source);
-        let target = buf.target;
+        let target = buf.depth(0.5);
         // The writer runs a hundred parts per million fast, so without the
         // control the buffer would grow by 4.4 frames every second.
         let (mut credit, mut loose, mut worst) = (0.0f64, 0.0f64, 0.0f64);
@@ -1554,6 +1665,7 @@ mod tests {
             loose += 0.005 * rate * 0.0001;
         }
         assert!(worst < 40.0, "the depth moved {worst} frames away from {target}");
+        assert_eq!(buf.dropouts, 0);
         assert!(loose > 80.0);
     }
 

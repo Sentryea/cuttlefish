@@ -185,6 +185,9 @@ impl Flow {
             let block = &mut upcoming[0];
             block.samples.clear();
             block.samples.resize(frames * block.width, 0.0);
+            if frames == 0 {
+                continue;
+            }
             for feed in block.feeds.iter().filter(|feed| feed.to < block.width) {
                 let Some((source, width, gain)) = signal(&feed.from, graph, input, ready) else {
                     continue;
@@ -197,9 +200,7 @@ impl Flow {
                     *to += from * gain;
                 }
             }
-            if frames > 0 {
-                block.processor.process(&mut block.samples, block.width);
-            }
+            block.processor.process(&mut block.samples, block.width);
         }
     }
 
@@ -214,7 +215,7 @@ impl Flow {
         samples: &mut [f32],
     ) {
         let master = graph.master * graph.monitor_gain.get(index).copied().unwrap_or(0.0);
-        if master == 0.0 {
+        if samples.is_empty() || master == 0.0 {
             return;
         }
         for feed in self.monitors[index].iter().filter(|feed| feed.to < width) {
