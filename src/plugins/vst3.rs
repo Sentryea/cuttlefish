@@ -1,12 +1,12 @@
 //! VST3 discovery reads bundle metadata. Opening a processor or probing a factory
 //! executes native code from a plug-in that the user trusts.
 //!
-//! The host runs the default DSP of macOS effects with one mono or stereo main
-//! input and output. Auxiliary and event buses stay inactive. The host supplies
-//! sample rate and a sample clock. Parameter changes, MIDI, musical transport,
-//! editors, presets, plug-in state and latency compensation are outside this host.
-//! Effects that require the macOS main thread or a controller are outside the
-//! mixer-thread contract.
+//! The host runs native effects on macOS, Linux and Windows with one mono or stereo main input and output.
+//! Auxiliary and event buses stay inactive. The host supplies sample rate and a
+//! sample clock. The probe reads controllers on its main thread; the mixer
+//! delivers saved normalized values to the processor at audio block boundaries.
+//! Processors must run on the mixer thread. MIDI, musical transport, native
+//! editors, binary presets and latency compensation are outside this host.
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -14,11 +14,27 @@ use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-#[cfg(target_os = "macos")]
-#[path = "../../native/macos/vst3.rs"]
-mod macos;
-#[cfg(target_os = "macos")]
-pub use macos::{probe_classes, Processor};
+/// Whether this build can open a native VST3 module.
+pub const HOST_AVAILABLE: bool = cfg!(any(
+    target_os = "macos",
+    target_os = "linux",
+    target_os = "windows"
+));
+
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+#[path = "vst3_host.rs"]
+mod host;
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+#[cfg_attr(target_os = "macos", path = "../../native/macos/vst3.rs")]
+#[cfg_attr(target_os = "linux", path = "../../native/linux/vst3.rs")]
+#[cfg_attr(target_os = "windows", path = "../../native/windows/vst3.rs")]
+mod loader;
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+pub use host::{probe_classes, probe_parameters, Processor};
+
+#[path = "vst3_parameters.rs"]
+mod parameters;
+pub use parameters::{Parameter, ParameterSnapshot, ParameterValue};
 
 /// A class in a particular bundle, with a cached label for saved profiles.
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -29,6 +45,15 @@ pub struct PluginKey {
 }
 
 impl PluginKey {
+    pub fn from_cid(bundle: PathBuf, cid: &str) -> Result<Self, String> {
+        let name = bundle_name(&bundle);
+        Ok(Self {
+            bundle,
+            name,
+            class_id: Some(parse_cid(cid).ok_or("VST3 类别 CID 无效。")?),
+        })
+    }
+
     /// Canonical location of the discovered bundle.
     pub fn bundle(&self) -> &Path {
         &self.bundle
@@ -208,7 +233,7 @@ fn discover(bundle: &Path, entries: &mut Vec<Entry>) {
     }
 
     #[cfg(target_os = "macos")]
-    let name = macos::bundle_display_name(bundle);
+    let name = loader::bundle_display_name(bundle);
     #[cfg(not(target_os = "macos"))]
     let name = None;
     entries.push(Entry::new(bundle, None, name, None, Discovery::BundleOnly));
@@ -262,26 +287,46 @@ fn read_metadata(path: &Path) -> Option<Vec<u8>> {
     (bytes.len() as u64 <= MAX_BYTES).then_some(bytes)
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
 pub fn probe_classes(_bundle: &Path) -> Result<Vec<Entry>, String> {
-    Err("VST3 hosting is available on macOS.".to_owned())
+    Err("Native VST3 hosting is unavailable on this platform.".to_owned())
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+pub fn probe_parameters(_key: &PluginKey) -> Result<Vec<Parameter>, String> {
+    Err("Native VST3 hosting is unavailable on this platform.".to_owned())
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
 pub struct Processor(std::convert::Infallible);
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
 impl Processor {
+    pub fn latency_frames(&self) -> u32 { match self.0 {} }
     pub fn open(
         _key: &PluginKey,
         _channels: usize,
         _rate: u32,
         _max_frames: usize,
     ) -> Result<Self, String> {
-        Err("VST3 hosting is available on macOS.".to_owned())
+        Err("Native VST3 hosting is unavailable on this platform.".to_owned())
+    }
+
+    pub fn open_with_state(
+        _key: &PluginKey,
+        _channels: usize,
+        _rate: u32,
+        _max_frames: usize,
+        _state: Option<&ParameterSnapshot>,
+    ) -> Result<Self, String> {
+        Err("Native VST3 hosting is unavailable on this platform.".to_owned())
     }
 
     pub fn process(&mut self, _interleaved: &mut [f32]) -> Result<(), String> {
+        match self.0 {}
+    }
+
+    pub fn set_parameter(&mut self, _id: u32, _normalized: f64) -> Result<(), String> {
         match self.0 {}
     }
 }

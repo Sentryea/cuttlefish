@@ -9,6 +9,9 @@ use std::ptr::null_mut;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use vst3::{uid, Class, ComRef, ComWrapper, Steinberg::Vst::*, Steinberg::*};
 
+mod controller;
+use controller::{GainController, GAIN, POLARITY};
+
 const INPUT: BusDirection = BusDirections_::kInput as i32;
 const OUTPUT: BusDirection = BusDirections_::kOutput as i32;
 const AUDIO: MediaType = MediaTypes_::kAudio as i32;
@@ -145,6 +148,14 @@ impl IPluginFactoryTrait for Factory {
         object: *mut *mut c_void,
     ) -> tresult {
         *object = null_mut();
+        if *cid.cast::<TUID>() == CLASSES[3].cid && *iid.cast::<TUID>() == IEditController_iid {
+            *object = ComWrapper::new(GainController::default())
+                .to_com_ptr::<IEditController>()
+                .unwrap()
+                .into_raw()
+                .cast();
+            return kResultOk;
+        }
         if *iid.cast::<TUID>() != IComponent_iid {
             return kNoInterface;
         }
@@ -185,12 +196,18 @@ struct Gain {
     active: Cell<bool>,
     processing: Cell<bool>,
     sample_clock: Cell<i64>,
+    gain: Cell<f64>,
+    invert: Cell<bool>,
+    connected: Cell<bool>,
 }
 
 impl Gain {
     fn new(class: &'static Info) -> Self {
         Self {
             class,
+            gain: Cell::new(f64::from(class.gain)),
+            invert: Cell::new(false),
+            connected: Cell::new(false),
             layout: Cell::new(SpeakerArr::kStereo),
             setup: Cell::new(None),
             initialized: Cell::new(false),
@@ -209,7 +226,7 @@ impl Drop for Gain {
 }
 
 impl Class for Gain {
-    type Interfaces = (IComponent, IAudioProcessor);
+    type Interfaces = (IComponent, IAudioProcessor, IConnectionPoint);
 }
 
 impl IPluginBaseTrait for Gain {
@@ -234,7 +251,7 @@ impl IPluginBaseTrait for Gain {
     }
 
     unsafe fn terminate(&self) -> tresult {
-        if self.active.get() || !self.initialized.replace(false) {
+        if self.active.get() || self.connected.get() || !self.initialized.replace(false) {
             return kResultFalse;
         }
         trace("terminate");
@@ -243,8 +260,12 @@ impl IPluginBaseTrait for Gain {
 }
 
 impl IComponentTrait for Gain {
-    unsafe fn getControllerClassId(&self, _: *mut TUID) -> tresult {
-        kNotImplemented
+    unsafe fn getControllerClassId(&self, cid: *mut TUID) -> tresult {
+        if !self.initialized.get() || self.class.stereo_only {
+            return kNotImplemented;
+        }
+        *cid = CLASSES[3].cid;
+        kResultOk
     }
     unsafe fn setIoMode(&self, _: IoMode) -> tresult {
         kNotImplemented
@@ -255,8 +276,15 @@ impl IComponentTrait for Gain {
     unsafe fn setState(&self, _: *mut IBStream) -> tresult {
         kNotImplemented
     }
-    unsafe fn getState(&self, _: *mut IBStream) -> tresult {
-        kNotImplemented
+    unsafe fn getState(&self, stream: *mut IBStream) -> tresult {
+        if !self.connected.get() || self.active.get() {
+            return kNotImplemented;
+        }
+        let Some(stream) = ComRef::from_raw(stream) else {
+            return kInvalidArgument;
+        };
+        let mut bytes = (self.gain.get() / 4.0).to_le_bytes();
+        stream.write(bytes.as_mut_ptr().cast(), 8, null_mut())
     }
 
     unsafe fn getBusCount(&self, media: MediaType, direction: BusDirection) -> i32 {
@@ -323,6 +351,26 @@ impl IComponentTrait for Gain {
             "deactivate"
         });
         kResultOk
+    }
+}
+
+impl IConnectionPointTrait for Gain {
+    unsafe fn connect(&self, other: *mut IConnectionPoint) -> tresult {
+        if other.is_null() || !self.initialized.get() || self.connected.replace(true) {
+            return kResultFalse;
+        }
+        trace("component connected");
+        kResultOk
+    }
+    unsafe fn disconnect(&self, _: *mut IConnectionPoint) -> tresult {
+        if !self.connected.replace(false) {
+            return kResultFalse;
+        }
+        trace("component disconnected");
+        kResultOk
+    }
+    unsafe fn notify(&self, _: *mut IMessage) -> tresult {
+        kNotImplemented
     }
 }
 
@@ -435,6 +483,32 @@ impl IAudioProcessorTrait for Gain {
             return kInvalidArgument;
         }
 
+        if let Some(changes) = ComRef::from_raw(data.inputParameterChanges) {
+            // Stereo-only Half has neither a controller nor any parameters.
+            if self.class.stereo_only {
+                return kInvalidArgument;
+            }
+            trace("parameter block");
+            for i in 0..changes.getParameterCount() {
+                let Some(queue) = ComRef::from_raw(changes.getParameterData(i)) else {
+                    return kInvalidArgument;
+                };
+                let (mut offset, mut value) = (-1, -1.0);
+                if queue.getPointCount() != 1
+                    || queue.getPoint(0, &mut offset, &mut value) != kResultOk
+                    || offset != 0
+                    || !(0.0..=1.0).contains(&value)
+                {
+                    return kInvalidArgument;
+                }
+                match queue.getParameterId() {
+                    GAIN => self.gain.set(value * 4.0),
+                    POLARITY => self.invert.set(value == 1.0),
+                    _ => return kInvalidArgument,
+                }
+            }
+        }
+        let multiplier = self.gain.get() as f32 * if self.invert.get() { -1.0 } else { 1.0 };
         let mut fail = false;
         output.silenceFlags = input.silenceFlags;
         for ch in 0..channels as usize {
@@ -446,7 +520,7 @@ impl IAudioProcessorTrait for Gain {
                 *output_ch.add(i) = if sample == 0.625 {
                     f32::NAN
                 } else {
-                    sample * self.class.gain
+                    sample * multiplier
                 };
                 if input.silenceFlags & (1 << ch) != 0 {
                     *output_ch.add(i) = 123.0; // Declared silent, even with an unwritten/dirty sample.

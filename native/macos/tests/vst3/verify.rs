@@ -1,4 +1,8 @@
-use plugins::vst3::{probe_classes, scan_paths, Discovery, Entry, PluginKey, Processor};
+use plugins::vst3::{
+    probe_classes, probe_parameters, scan_paths, Discovery, Entry, ParameterSnapshot, PluginKey,
+    Processor,
+};
+use serde::{Deserialize, Serialize};
 use std::fs;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
@@ -91,11 +95,66 @@ fn main() {
     assert!(Processor::open(&double.key, 2, 0, 8).is_err());
     assert!(Processor::open(&double.key, 2, 48_000, 0).is_err());
 
+    let parameters = probe_parameters(&double.key).unwrap();
+    let [gain, polarity, meter] = &parameters[..] else {
+        panic!("{parameters:?}");
+    };
+    assert_eq!(
+        (gain.id, gain.title.as_str(), gain.units.as_str()),
+        (0x4711, "Gain 增益", "×")
+    );
+    assert_eq!(
+        (
+            gain.default_normalized_value,
+            gain.normalized_value,
+            gain.plain_value
+        ),
+        (0.25, 0.5, 2.0)
+    );
+    assert_eq!(polarity.step_count, 1);
+    assert!(!meter.writable());
+    assert!(probe_parameters(&half.key).unwrap().is_empty());
+    assert!(probe_parameters(&stale).is_err());
+    assert!(probe_parameters(&bundle_entry.key).is_err());
+
+    let mut state = ParameterSnapshot::default();
+    assert_eq!(state.get(gain.id), None);
+    state.set(gain, 0.75).unwrap();
+    state.set(gain, 0.125).unwrap();
+    state.set(polarity, 0.7).unwrap();
+    assert_eq!(state.parameters.len(), 2);
+    assert_eq!(state.get(polarity.id), Some(1.0));
+    assert!(state.set(meter, 0.2).is_err());
+    assert!(state.set(gain, f64::NAN).is_err());
+    assert_eq!(state.get(gain.id), Some(0.125));
+
+    // Keep the class locator and edits together, like a Vst3 effect in a profile.
+    #[derive(Serialize, Deserialize)]
+    struct SavedEffect {
+        key: PluginKey,
+        #[serde(default)]
+        state: ParameterSnapshot,
+    }
+    let file = root.join("profile.ron");
+    fs::write(
+        &file,
+        ron::to_string(&SavedEffect {
+            key: double.key.clone(),
+            state: state.clone(),
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    let legacy: SavedEffect =
+        ron::from_str(&format!("(key:{})", ron::to_string(&half.key).unwrap())).unwrap();
+    assert_eq!(legacy.state, ParameterSnapshot::default());
+
     // Run the native DSP on a worker thread and keep both classes live at once.
     let double = double.key.clone();
-    let half = half.key.clone();
+    let (gain, polarity) = (gain.id, polarity.id);
     std::thread::spawn(move || {
-        let mut stereo = Processor::open(&half, 2, 48_000, 8).unwrap();
+        let mut stereo =
+            Processor::open_with_state(&legacy.key, 2, 48_000, 8, Some(&legacy.state)).unwrap();
         let mut mono = Processor::open(&double, 1, 44_100, 8).unwrap();
         let mut block = [0.5, -0.25, 0.25, -0.75];
         stereo.process(&mut block).unwrap();
@@ -127,6 +186,34 @@ fn main() {
         let mut full_block = [0.25; 8];
         mono.process(&mut full_block).unwrap();
         assert_eq!(full_block, [0.5; 8]);
+
+        let source = [0.25, -0.5];
+        let render = |processor: &mut Processor| {
+            let mut wet = source;
+            processor.process(&mut wet).unwrap();
+            wet
+        };
+        assert_eq!(render(&mut mono), [0.5, -1.0]);
+        mono.set_parameter(gain, 0.75).unwrap();
+        mono.set_parameter(gain, state.get(gain).unwrap()).unwrap(); // last edit wins
+        assert!(mono.set_parameter(gain, f64::INFINITY).is_err());
+        mono.process(&mut []).unwrap(); // no samples: retain the queued edit
+        assert_eq!(render(&mut mono), [0.125, -0.25]);
+        mono.set_parameter(polarity, state.get(polarity).unwrap())
+            .unwrap();
+        let wet = render(&mut mono);
+        assert_eq!(wet, [-0.125, 0.25]);
+        assert_eq!(render(&mut mono), wet); // retained by the plug-in, without another edit
+        drop(mono);
+
+        let saved: SavedEffect = ron::from_str(&fs::read_to_string(file).unwrap()).unwrap();
+        let mut restored =
+            Processor::open_with_state(&saved.key, 1, 44_100, 8, Some(&saved.state)).unwrap();
+        assert_eq!(render(&mut restored), wet); // both queues arrive in the first block
+        assert_eq!(render(&mut restored), wet);
+        let mut invalid = saved.state;
+        invalid.parameters.push(invalid.parameters[0]);
+        assert!(Processor::open_with_state(&saved.key, 1, 44_100, 8, Some(&invalid)).is_err());
     })
     .join()
     .unwrap();
@@ -143,8 +230,20 @@ fn main() {
         "{log}"
     );
     let teardown = "stop\ndeactivate\nterminate\ncomponent released\nfactory released\nexit\n";
-    assert_eq!(log.matches(teardown).count(), 2, "{log}");
-    println!("VST3 fixture: metadata, exact classes, 0.5× stereo, 2× mono, dry audio on failure, lifecycle passed");
+    assert_eq!(log.matches(teardown).count(), 3, "{log}");
+    let probe = "controller initialized\ncomponent connected\ncontroller connected\ncontroller synchronized\ncontroller disconnected\ncomponent disconnected\ncontroller terminated\ncontroller released\nterminate\ncomponent released\nfactory released\nexit\n";
+    assert_eq!(log.matches(probe).count(), 1, "{log}");
+    assert_eq!(
+        log.matches("controller initialized\n").count(),
+        1,
+        "controller must stay out of the mixer: {log}"
+    );
+    assert_eq!(
+        log.matches("parameter block\n").count(),
+        3,
+        "edits should be delivered once: {log}"
+    );
+    println!("VST3 fixture: [0.25, -0.5] -> [0.5, -1.0] default, [0.125, -0.25] gain, [-0.125, 0.25] inverted and restored from RON. Controllerless stereo, dry on failure and native lifecycle passed.");
 }
 
 fn assert_entry(entry: &Entry, name: &str, last_byte: u8, discovery: Discovery, bundle: &Path) {

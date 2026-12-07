@@ -11,11 +11,11 @@ esac
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/cuttlefish-vst3-fixture.XXXXXX")
 printf 'Fixture workspace: %s\n' "$scratch"
 bundle="$scratch/plugins nest/Fixture Gain.vst3"
-mkdir -p "$bundle/Contents/MacOS" "$bundle/Contents/Resources" "$scratch/src/plugins"
+mkdir -p "$bundle/Contents/MacOS" "$bundle/Contents/Resources" "$scratch/src"
 cp "$fixture/Info.plist" "$bundle/Contents/Info.plist"
 cp "$fixture/moduleinfo.json" "$bundle/Contents/Resources/moduleinfo.json"
-cp "$fixture/gain.rs" "$fixture/verify.rs" "$scratch/src/"
-ln -s "$project/src/plugins/vst3.rs" "$scratch/src/plugins/vst3.rs"
+cp "$fixture/gain.rs" "$fixture/controller.rs" "$fixture/verify.rs" "$scratch/src/"
+ln -s "$project/src/plugins" "$scratch/src/plugins"
 ln -s "$project/native" "$scratch/native"
 
 cat > "$scratch/Cargo.toml" <<'EOF'
