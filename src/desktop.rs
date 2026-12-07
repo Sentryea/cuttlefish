@@ -9,6 +9,11 @@ use std::{
     },
 };
 use tauri::{AppHandle, Emitter, Manager, State, WebviewWindowBuilder};
+use tauri_plugin_clipboard_manager::ClipboardExt;
+
+mod shortcuts;
+mod settings;
+mod language;
 
 enum Connection {
     Remote {
@@ -43,6 +48,20 @@ struct Shell {
     ready: AtomicBool,
     pending_quit: AtomicBool,
     subscription: Arc<AtomicU32>,
+}
+
+#[tauri::command]
+async fn read_clipboard_text(app: AppHandle, state: State<'_, Shell>) -> Result<String, String> {
+    if state.shot.is_some() { return Err("只读预览不能访问剪贴板。".into()); }
+    tauri::async_runtime::spawn_blocking(move || app.clipboard().read_text().map_err(|e| e.to_string()))
+        .await.map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn write_clipboard_text(app: AppHandle, state: State<'_, Shell>, text: String) -> Result<(), String> {
+    if state.shot.is_some() { return Err("只读预览不能访问剪贴板。".into()); }
+    tauri::async_runtime::spawn_blocking(move || app.clipboard().write_text(text).map_err(|e| e.to_string()))
+        .await.map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -266,6 +285,14 @@ pub fn run(store: &Path, publish: bool, shot: Option<PathBuf>) -> Result<(), Str
             start_error,
         }
     };
+    let shortcuts = shortcuts::RecordingShortcuts::new(match &engine {
+        Connection::Remote { client, .. } => Some(&client.store),
+        Connection::Preview(_) => None,
+    });
+    let preferences_store = match &engine {
+        Connection::Remote { client, .. } => client.store.clone(),
+        Connection::Preview(_) => store.to_owned(),
+    };
     let shell = Shell {
         engine: Arc::new(engine),
         shot,
@@ -274,9 +301,14 @@ pub fn run(store: &Path, publish: bool, shot: Option<PathBuf>) -> Result<(), Str
         subscription: Arc::new(AtomicU32::new(0)),
     };
     let app = tauri::Builder::default()
+        .plugin(tauri_plugin_clipboard_manager::init())
         .manage(shell)
+        .manage(shortcuts)
+        .manage(language::DesktopLanguage::default())
         .invoke_handler(tauri::generate_handler![
             engine_request,
+            read_clipboard_text,
+            write_clipboard_text,
             subscribe_engine,
             unsubscribe_engine,
             reconnect_engine,
@@ -286,21 +318,46 @@ pub fn run(store: &Path, publish: bool, shot: Option<PathBuf>) -> Result<(), Str
             capture_screenshot,
             screenshot_failed,
             quit_app,
-            quit_disconnected
+            quit_disconnected,
+            language::set_desktop_language,
+            shortcuts::recording_shortcuts,
+            shortcuts::save_recording_shortcuts,
+            shortcuts::capture_recording_shortcuts,
+            settings::desktop_info,
+            settings::open_location,
+            settings::choose_backup_path,
+            settings::export_diagnostics,
+            settings::component_notices,
+            settings::load_desktop_preferences,
+            settings::save_desktop_preferences
         ])
         .setup(move |app| {
             let config = app.config().app.windows.first().ok_or("缺少桌面窗口配置")?;
+            let preferences = if preview { Ok(None) } else { settings::load_preferences(&preferences_store) };
+            let (preferences, error) = match preferences {
+                Ok(value) => (value, None),
+                Err(error) => (None, Some(error)),
+            };
+            let mut builder = WebviewWindowBuilder::from_config(app, config)?;
+            if !preview && error.is_none() {
+                builder = builder.incognito(settings::webview_is_incognito(&preferences_store)?);
+                if let Some(path) = settings::webview_data_directory(&preferences_store)? {
+                    builder = builder.data_directory(path);
+                }
+            }
             let init = format!(
-                "window.__CUTTLEFISH_PLATFORM__={:?};window.__CUTTLEFISH_SCREENSHOT__={};",
+                "window.__CUTTLEFISH_PLATFORM__={:?};window.__CUTTLEFISH_SCREENSHOT__={};window.__CUTTLEFISH_PREFERENCES__={};",
                 std::env::consts::OS,
-                preview
+                preview,
+                json!({"value":preferences,"error":error})
             );
-            WebviewWindowBuilder::from_config(app, config)?
+            builder
                 .focused(!preview)
                 .initialization_script(init)
                 .build()?;
             #[cfg(target_os = "macos")]
             mac::install(app)?;
+            if !preview { shortcuts::install(app.handle()); }
             Ok(())
         })
         .build(tauri::generate_context!())
@@ -324,6 +381,11 @@ pub fn run(store: &Path, publish: bool, shot: Option<PathBuf>) -> Result<(), Str
         }
         tauri::RunEvent::MenuEvent(event) if event.id().as_ref() == "stop-and-quit" => {
             request_quit(app)
+        }
+        tauri::RunEvent::MenuEvent(event) if matches!(event.id().as_ref(), "settings-general" | "settings-about") => {
+            show(app);
+            let kind = if event.id().as_ref() == "settings-about" { "about" } else { "general" };
+            let _ = app.emit("cuttlefish://settings-requested", kind);
         }
         tauri::RunEvent::ExitRequested {
             api, code: None, ..
