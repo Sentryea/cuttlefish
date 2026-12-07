@@ -24,7 +24,13 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libasound2-dev libudev-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf pkg-config
+          sudo apt-get install -y libasound2-dev libudev-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf pkg-config ffmpeg
+      - name: Install macOS media tools
+        if: runner.os == 'macOS'
+        run: brew install ffmpeg
+      - name: Install Windows media tools
+        if: runner.os == 'Windows'
+        run: choco install ffmpeg --yes --no-progress
       - name: Build macOS app and driver package
         if: runner.os == 'macOS'
         run: bash build/macos/build.sh
@@ -35,6 +41,10 @@ jobs:
         if: runner.os == 'Windows'
         run: ./build/windows/build.ps1
       - run: cargo test --locked
+      - name: Exercise CLAP and Audio Unit hosts
+        run: cargo test --locked --manifest-path src/plugins/hosted/Cargo.toml --test native
+      - name: Exercise native VST3 host
+        run: cargo test --locked --manifest-path native/tests/vst3/Cargo.toml --test native
       - name: Verify Core Audio and HAL
         if: runner.os == 'macOS'
         run: |
