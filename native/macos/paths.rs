@@ -1,7 +1,11 @@
 use std::{env, path::PathBuf};
 
 pub fn config_root() -> Option<PathBuf> {
-    Some(PathBuf::from(env::var_os("HOME")?).join("Library/Application Support"))
+    crate::config::directory_root()
+}
+
+pub fn legacy_config_roots() -> Vec<PathBuf> {
+    dirs::home_dir().map(|home| home.join("Library/Application Support")).into_iter().collect()
 }
 
 pub fn vst3_paths() -> Vec<PathBuf> {

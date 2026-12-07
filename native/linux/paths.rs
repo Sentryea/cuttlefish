@@ -1,8 +1,11 @@
 use std::{env, path::PathBuf};
 
 pub fn config_root() -> Option<PathBuf> {
-    env::var_os("XDG_CONFIG_HOME").map(PathBuf::from)
-        .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
+    crate::config::directory_root()
+}
+
+pub fn legacy_config_roots() -> Vec<PathBuf> {
+    config_root().into_iter().collect()
 }
 
 pub fn vst3_paths() -> Vec<PathBuf> {

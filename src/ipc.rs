@@ -18,6 +18,13 @@ const VERSION: u8 = 1;
 // Keep the original socket, pipe and lock namespaces: a renamed client and an
 // older engine must still agree on the sole writer for a store and HAL manifest.
 
+fn store_key(store: &Path) -> String {
+    let id = store.as_os_str().as_encoded_bytes().iter().fold(0xcbf29ce484222325u64, |h, &c| {
+        (h ^ u64::from(c)).wrapping_mul(0x100000001b3)
+    });
+    format!("{id:016x}")
+}
+
 pub fn canonical_store(path: &Path) -> io::Result<PathBuf> {
     let path = std::path::absolute(path)?;
     fn resolve(path: &Path) -> io::Result<PathBuf> {
@@ -61,6 +68,15 @@ fn runtime_dir() -> io::Result<PathBuf> {
     Ok(path)
 }
 
+/// Default-directory migration is user-wide. Existing engines keep their
+/// original store locks, so neither a rename nor a new default can displace one.
+pub(crate) fn config_migration_guard() -> io::Result<fs::File> {
+    let file = fs::OpenOptions::new().create(true).truncate(false).read(true).write(true)
+        .open(runtime_dir()?.join("config-migration.lock"))?;
+    file.lock()?;
+    Ok(file)
+}
+
 #[cfg(windows)]
 fn runtime_dir() -> io::Result<PathBuf> {
     let path = PathBuf::from(
@@ -97,30 +113,27 @@ impl Client {
         let root = runtime_dir()?;
         // A short, stable filename fits macOS's sockaddr_un limit. The envelope
         // also checks the actual configuration path, not just its derived name.
-        let id = store
-            .as_os_str()
-            .as_encoded_bytes()
-            .iter()
-            .fold(0xcbf29ce484222325u64, |h, &c| {
-                (h ^ u64::from(c)).wrapping_mul(0x100000001b3)
-            });
+        let key = store_key(&store);
         Ok(Self {
             store,
             root,
-            key: format!("{id:016x}"),
+            key,
             isolated: !publish,
         })
     }
     fn name(&self) -> io::Result<Name<'static>> {
+        // A window can outlive its original engine. Follow the compatibility
+        // alias if a later default launch safely relocated the idle store.
+        let key = store_key(&canonical_store(&self.store)?);
         #[cfg(unix)]
         {
             self.root
-                .join(format!("{}.sock", self.key))
+                .join(format!("{key}.sock"))
                 .to_fs_name::<interprocess::local_socket::GenericFilePath>()
         }
         #[cfg(windows)]
         {
-            format!("soundrouter-{}", self.key)
+            format!("soundrouter-{key}")
                 .to_ns_name::<interprocess::local_socket::GenericNamespaced>()
         }
     }
@@ -132,7 +145,8 @@ impl Client {
             stream,
             &Request {
                 version: VERSION,
-                store: self.store.as_os_str().as_encoded_bytes().to_vec(),
+                store: canonical_store(&self.store).map_err(|e| e.to_string())?
+                    .as_os_str().as_encoded_bytes().to_vec(),
                 isolated: self.isolated,
                 request,
             },
@@ -156,6 +170,23 @@ impl Client {
             .map_err(|e| format!("音频引擎未连接（{}）：{e}", self.store.display()))?;
         self.send(stream, request)
     }
+    /// Serialize explicit launchers for this store, not ordinary readers or another store.
+    pub fn launch_guard(&self) -> Result<fs::File, String> {
+        let key = store_key(&canonical_store(&self.store).map_err(|e| e.to_string())?);
+        let path = self.root.join(format!("{key}.launch.lock"));
+        let lock = fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(path).map_err(|e| e.to_string())?;
+        lock.lock().map_err(|e| e.to_string())?;
+        Ok(lock)
+    }
+    pub(crate) fn try_store_guard(&self) -> io::Result<Option<fs::File>> {
+        let file = fs::OpenOptions::new().create(true).truncate(false).read(true).write(true)
+            .open(self.root.join(format!("{}.lock", self.key)))?;
+        match file.try_lock() {
+            Ok(()) => Ok(Some(file)),
+            Err(fs::TryLockError::WouldBlock) => Ok(None),
+            Err(fs::TryLockError::Error(error)) => Err(error),
+        }
+    }
     fn lock(&self, name: &str) -> Result<fs::File, String> {
         let path = self.root.join(format!("{name}.lock"));
         let file = fs::OpenOptions::new()
@@ -177,6 +208,9 @@ impl Client {
     pub fn serve(&self, publish: bool, ready: impl FnOnce()) -> Result<(), String> {
         // Acquire ownership before touching any store, HAL manifest or device.
         let _owner = self.lock(&self.key)?;
+        if canonical_store(&self.store).map_err(|e| e.to_string())? != self.store {
+            return Err("配置目录已迁移，请重新打开客户端以连接新的存档位置。".into());
+        }
         let _hal = if cfg!(any(target_os = "macos", target_os = "linux")) && publish {
             Some(self.lock("hal")?)
         } else {

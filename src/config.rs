@@ -6,6 +6,8 @@ use std::collections::HashSet;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
+mod migration;
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Boards {
     version: u32,
@@ -26,18 +28,26 @@ pub struct Boards {
 }
 
 pub fn path() -> Result<PathBuf, String> {
-    let base = crate::platform::config_root().ok_or("找不到用户配置目录，请指定 --config。")?;
-    default_store(&base).map_err(|e| format!("{}：{e}", base.display()))
+    let target = directory()?;
+    let legacy = crate::platform::legacy_config_roots().into_iter()
+        .flat_map(|root| [root.join("cuttlefish"), root.join("SoundRouter")]).collect::<Vec<_>>();
+    migration::resolve(&target, &legacy)
 }
 
-fn default_store(base: &Path) -> io::Result<PathBuf> {
-    let current = base.join("cuttlefish/Boards.ron");
-    let legacy = base.join("SoundRouter");
-    if !current.try_exists()? && (legacy.join("Boards.ron").try_exists()? || legacy.join("Extensions").try_exists()?) {
-        // Keep a single writer, the existing backups and the adjacent extension library.
-        return Ok(legacy.join("Boards.ron"));
-    }
-    Ok(current)
+/// XDG_CONFIG_HOME is honored on every desktop platform when it is absolute.
+/// Empty/relative values follow the XDG specification's fallback to ~/.config.
+pub(crate) fn directory_root() -> Option<PathBuf> {
+    configuration_root(dirs::home_dir().as_deref(), std::env::var_os("XDG_CONFIG_HOME").as_deref())
+}
+
+fn configuration_root(home: Option<&Path>, xdg: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+    xdg.map(PathBuf::from).filter(|path| path.is_absolute())
+        .or_else(|| home.map(|home| home.join(".config")))
+}
+
+pub(crate) fn directory() -> Result<PathBuf, String> {
+    crate::platform::config_root().map(|root| root.join("cuttlefish"))
+        .ok_or_else(|| "找不到用户配置目录，请指定 --config。".into())
 }
 
 impl Boards {
@@ -292,21 +302,15 @@ mod tests {
     use crate::profile::{EffectKind, Node, Stage};
 
     #[test]
-    fn new_installs_use_cuttlefish_and_old_libraries_stay_in_place() {
-        let root = std::env::temp_dir().join(format!("cuttlefish-config-root-{}", std::process::id()));
-        std::fs::create_dir(&root).unwrap();
-        let current = root.join("cuttlefish/Boards.ron");
-        let legacy = root.join("SoundRouter/Boards.ron");
-        assert_eq!(default_store(&root).unwrap(), current);
-        std::fs::create_dir_all(root.join("SoundRouter/Extensions")).unwrap();
-        assert_eq!(default_store(&root).unwrap(), legacy);
-        std::fs::write(&legacy, "existing store").unwrap();
-        assert_eq!(default_store(&root).unwrap(), legacy);
-        std::fs::create_dir(root.join("cuttlefish")).unwrap();
-        std::fs::write(&current, "selected store").unwrap();
-        assert_eq!(default_store(&root).unwrap(), current);
-        assert_eq!(std::fs::read_to_string(&legacy).unwrap(), "existing store");
-        std::fs::remove_dir_all(root).unwrap();
+    fn configuration_root_honors_absolute_xdg_and_ignores_empty_or_relative_values() {
+        let home = std::env::temp_dir().join("cuttlefish-home");
+        let xdg = std::env::temp_dir().join("cuttlefish-xdg");
+        assert_eq!(configuration_root(Some(&home), None), Some(home.join(".config")));
+        assert_eq!(configuration_root(Some(&home), Some(xdg.as_os_str())), Some(xdg));
+        for invalid in ["", "relative/config"] {
+            assert_eq!(configuration_root(Some(&home), Some(invalid.as_ref())), Some(home.join(".config")));
+        }
+        assert_eq!(configuration_root(None, None), None);
     }
 
     #[test]

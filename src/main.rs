@@ -35,6 +35,8 @@ const HELP: &str = "cuttlefish
   cuttlefish request <JSON>        发送本地协议命令
 
   --config <Boards.ron>             使用指定存档，可放在命令前后
+                                    默认：~/.config/cuttlefish/Boards.ron
+                                    绝对 XDG_CONFIG_HOME 可替换 ~/.config
   --no-virtual-devices              不发布系统端点
   --screenshot <file.png>           从存档生成只读画布截图
   --selftest                        输出接线规则自检";

@@ -9,15 +9,14 @@ impl Client {
     /// Only explicit starts and opening the desktop may launch an engine.
     /// Child handles are reaped, never killed when the client goes away.
     pub fn ensure_running(&self, publish: bool) -> Result<Value, String> {
-        match self.stream() {
-            Ok(stream) => return self.send(stream, json!({"op":"status"})),
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
-                ) => {}
-            Err(e) => return Err(e.to_string()),
-        }
+        let connected = || match self.stream() {
+            Ok(stream) => self.send(stream, json!({"op":"status"})).map(Some),
+            Err(e) if matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused) => Ok(None),
+            Err(e) => Err(e.to_string()),
+        };
+        if let Some(status) = connected()? { return Ok(status); }
+        let _guard = self.launch_guard()?;
+        if let Some(status) = connected()? { return Ok(status); }
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
         let mut cmd = Command::new(exe);
         cmd.args(["engine", "serve", "--announce", "--config"])
