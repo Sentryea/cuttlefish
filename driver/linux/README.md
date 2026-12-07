@@ -1,5 +1,5 @@
 # Linux 虚拟端点
 
-桌面和引擎可通过 CPAL 使用 ALSA 提供的设备。cuttlefish 0.1.0 不安装 Linux 驱动，虚拟设备页会报告当前平台不支持发布。
+cuttlefish 通过用户会话里的 `pw-loopback` 发布播放与录音设备。引擎持有进程，在设备停用或引擎退出时释放端点。系统混音和按应用捕获使用同一 PipeWire 图。
 
-这里用于 PipeWire 的 source/sink 实现和端点测试。验收需要核对实际 channel map、graph quantum、重连和双向回读，见[平台路线](../../docs/platforms.md)。桌面二进制由 [build/linux](../../build/linux/build.sh) 构建。
+工具要求、双向信号路径和实机验收步骤见 [PipeWire 子系统](../../docs/subsystems/pipewire.md)。桌面二进制由 [Linux 构建脚本](../../build/linux/build.sh) 生成。

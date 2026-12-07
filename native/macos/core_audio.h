@@ -55,13 +55,21 @@ int32_t sr_open_engine(uint64_t id, int is_input, uint32_t channels, sr_format f
 int32_t sr_open_application(const char *bundle_id, sr_io_callback callback,
                             void *user, void **handle, uint32_t *sample_rate);
 
+/* System playback uses an exclusive stereo tap: exclude this engine's own output
+ * so monitoring a system source cannot feed the tap back into itself. */
+int sr_system_capture_available(void);
+int32_t sr_open_system(sr_io_callback callback, void *user, void **handle, uint32_t *sample_rate);
+
 /* Close once on a control thread, outside the callback. After it returns user
  * can be freed. Passing NULL is allowed. */
 void sr_close(void *handle);
 
+/* HAL device master volume in its own direction; a null requested value means read only. */
+int32_t sr_device_volume(const char *uid, int input, const float *requested, float *actual, int *writable);
+
 /* Visit regular running apps synchronously. Both UTF-8 strings are borrowed
  * until visit returns. A bundle ID is emitted at most once. */
-void sr_list_apps(void (*visit)(void *user, const char *id, const char *name),
+void sr_list_apps(void (*visit)(void *user, const char *id, const char *name, const char *icon),
                   void *user);
 
 #ifdef __cplusplus

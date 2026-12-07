@@ -1,6 +1,7 @@
 #import "core_audio.h"
 
-#import <AppKit/NSRunningApplication.h>
+#import <AppKit/AppKit.h>
+#import <AudioToolbox/AudioHardwareService.h>
 #import <AppKit/NSWorkspace.h>
 #import <AVFoundation/AVCaptureDevice.h>
 #import <CoreAudio/AudioHardware.h>
@@ -16,6 +17,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 
 int sr_input_permission(void) {
     @autoreleasepool {
@@ -675,8 +677,9 @@ static OSStatus sr_watch_processes(SRStream *stream, NSString *bundle_id, NSSet<
 API_AVAILABLE(macos(14.4))
 static OSStatus sr_open_tap(NSString *bundle_id, NSSet<NSNumber *> *processes, SRStream *stream,
                             sr_io_callback callback, void *user, uint32_t *sample_rate) {
-    CATapDescription *tap = [[CATapDescription alloc] initStereoMixdownOfProcesses:processes.allObjects];
-    tap.name = @"cuttlefish Application Tap";
+    CATapDescription *tap = bundle_id ? [[CATapDescription alloc] initStereoMixdownOfProcesses:processes.allObjects]
+                                      : [[CATapDescription alloc] initStereoGlobalTapButExcludeProcesses:processes.allObjects];
+    tap.name = bundle_id ? @"cuttlefish Application Tap" : @"cuttlefish System Tap";
     tap.UUID = [NSUUID UUID];
     tap.privateTap = YES;
     tap.muteBehavior = CATapUnmuted;
@@ -696,7 +699,7 @@ static OSStatus sr_open_tap(NSString *bundle_id, NSSet<NSNumber *> *processes, S
     }
 
     NSDictionary *aggregate = @{
-        @kAudioAggregateDeviceNameKey: @"cuttlefish Application Input",
+        @kAudioAggregateDeviceNameKey: bundle_id ? @"cuttlefish Application Input" : @"cuttlefish System Input",
         @kAudioAggregateDeviceUIDKey: [@"io.soundrouter.tap." stringByAppendingString:NSUUID.UUID.UUIDString],
         @kAudioAggregateDeviceIsPrivateKey: @1,
         @kAudioAggregateDeviceTapAutoStartKey: @0,
@@ -722,7 +725,7 @@ static OSStatus sr_open_tap(NSString *bundle_id, NSSet<NSNumber *> *processes, S
         return kAudioDeviceUnsupportedFormatError;
     }
     status = sr_register(stream, true, 2, callback, user);
-    if (status == noErr) {
+    if (status == noErr && bundle_id) {
         status = sr_watch_processes(stream, bundle_id, processes);
     }
     if (status == noErr) {
@@ -776,7 +779,68 @@ int32_t sr_open_application(const char *bundle_id, sr_io_callback callback, void
     return kAudioHardwareUnsupportedOperationError;
 }
 
-void sr_list_apps(void (*visit)(void *user, const char *id, const char *name), void *user) {
+int sr_system_capture_available(void) {
+    if (@available(macOS 14.4, *)) return 1;
+    return 0;
+}
+
+int32_t sr_open_system(sr_io_callback callback, void *user, void **handle, uint32_t *sample_rate) {
+    if (handle) *handle = NULL;
+    if (sample_rate) *sample_rate = 0;
+    if (!callback || !handle || !sample_rate) return kAudioHardwareIllegalOperationError;
+    if (@available(macOS 14.4, *)) {
+        @autoreleasepool {
+            pid_t pid = getpid();
+            AudioObjectPropertyAddress address = sr_address(kAudioHardwarePropertyTranslatePIDToProcessObject, kAudioObjectPropertyScopeGlobal);
+            AudioObjectID process = kAudioObjectUnknown;
+            UInt32 size = sizeof(process);
+            OSStatus status = AudioObjectGetPropertyData(kAudioObjectSystemObject, &address, sizeof(pid), &pid, &size, &process);
+            if (status != noErr) return status;
+            if (size != sizeof(process) || process == kAudioObjectUnknown) return kAudioHardwareNotReadyError;
+            SRStream *stream = [SRStream new];
+            if (!stream) return kAudioHardwareUnspecifiedError;
+            status = sr_open_tap(nil, [NSSet setWithObject:@(process)], stream, callback, user, sample_rate);
+            if (status != noErr) { sr_dispose(stream); return status; }
+            *handle = (__bridge_retained void *)stream;
+            return noErr;
+        }
+    }
+    return kAudioHardwareUnsupportedOperationError;
+}
+
+int32_t sr_device_volume(const char *uid, int input, const float *requested, float *actual, int *writable) {
+    if (!uid || !actual || !writable || (requested && (!isfinite(*requested) || *requested < 0 || *requested > 1))) return kAudioHardwareIllegalOperationError;
+    @autoreleasepool {
+        AudioObjectID dev = kAudioObjectUnknown;
+        NSString *name = [NSString stringWithUTF8String:uid]; if (!name) return kAudioHardwareBadDeviceError;
+        OSStatus status = sr_translate(kAudioObjectSystemObject, kAudioHardwarePropertyTranslateUIDToDevice, (__bridge CFStringRef)name, &dev);
+        if (status || !dev) return status ? status : kAudioHardwareBadDeviceError;
+        AudioObjectPropertyAddress a = sr_address(kAudioHardwareServiceDeviceProperty_VirtualMainVolume, input ? kAudioObjectPropertyScopeInput : kAudioObjectPropertyScopeOutput);
+        if (!AudioObjectHasProperty(dev, &a)) a.mSelector = kAudioDevicePropertyVolumeScalar;
+        if (!AudioObjectHasProperty(dev, &a)) return kAudioHardwareUnknownPropertyError;
+        Boolean settable = false;
+        status = AudioObjectIsPropertySettable(dev, &a, &settable); *writable = (status == noErr && settable);
+        if (requested) {
+            if (!*writable) return kAudioHardwareIllegalOperationError;
+            status = AudioObjectSetPropertyData(dev, &a, 0, NULL, sizeof(*requested), requested); if (status) return status;
+        }
+        return sr_get(dev,a.mSelector,a.mScope,sizeof(*actual),actual);
+    }
+}
+
+static NSString *sr_app_icon(NSRunningApplication *app) {
+    NSImage *icon = app.icon; if (!icon) return nil;
+    NSBitmapImageRep *bitmap = [[NSBitmapImageRep alloc] initWithBitmapDataPlanes:NULL pixelsWide:32 pixelsHigh:32 bitsPerSample:8 samplesPerPixel:4 hasAlpha:YES isPlanar:NO colorSpaceName:NSDeviceRGBColorSpace bytesPerRow:0 bitsPerPixel:0];
+    if (!bitmap) return nil;
+    NSGraphicsContext *ctx = [NSGraphicsContext graphicsContextWithBitmapImageRep:bitmap]; if (!ctx) return nil;
+    [NSGraphicsContext saveGraphicsState]; [NSGraphicsContext setCurrentContext:ctx];
+    [icon drawInRect:NSMakeRect(0,0,32,32) fromRect:NSZeroRect operation:NSCompositingOperationCopy fraction:1];
+    [NSGraphicsContext restoreGraphicsState];
+    NSData *png = [bitmap representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+    return png ? [@"data:image/png;base64," stringByAppendingString:[png base64EncodedStringWithOptions:0]] : nil;
+}
+
+void sr_list_apps(void (*visit)(void *user, const char *id, const char *name, const char *icon), void *user) {
     if (!visit) {
         return;
     }
@@ -790,7 +854,7 @@ void sr_list_apps(void (*visit)(void *user, const char *id, const char *name), v
             if (identifier.length && ![seen containsObject:identifier]) {
                 [seen addObject:identifier];
                 NSString *name = app.localizedName;
-                visit(user, identifier.UTF8String, (name.length ? name : identifier).UTF8String);
+                visit(user, identifier.UTF8String, (name.length ? name : identifier).UTF8String, sr_app_icon(app).UTF8String);
             }
         }
     }

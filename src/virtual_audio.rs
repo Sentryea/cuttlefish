@@ -74,6 +74,7 @@ pub struct SyncReport {
 
 #[derive(Clone, Debug)]
 pub struct Application {
+    pub icon: Option<String>,
     pub id: String,
     pub name: String,
 }
@@ -83,19 +84,36 @@ pub fn owns_uid(uid: &str) -> bool {
         || uid.starts_with("io.soundrouter.tap.")
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub fn sync_report(_: &[Device]) -> SyncReport {
     SyncReport { status: Status::Unavailable, errors: Vec::new(), adjustable_format: false }
 }
 
-#[cfg(not(target_os = "macos"))]
-pub fn applications() -> Vec<Application> {
-    Vec::new()
-}
+#[cfg(target_os = "windows")]
+#[path = "../native/windows/virtual_audio.rs"]
+mod wasapi;
+#[cfg(target_os = "windows")]
+pub use wasapi::{applications, cable_pair, device_volume, system_capture_available, Stream};
+
+#[cfg(target_os = "linux")]
+#[path = "../native/linux/pipewire.rs"]
+mod pipewire;
+#[cfg(target_os = "linux")]
+pub use pipewire::{applications, system_capture_available, Publisher, Stream};
+
+#[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
+pub fn applications() -> Vec<Application> { Vec::new() }
+#[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
+pub fn system_capture_available() -> bool { false }
 
 #[cfg(target_os = "macos")]
-pub use macos::{applications, input_permission, sync_report, Stream};
+pub use macos::{applications, device_volume, input_permission, sync_report, system_capture_available, Stream};
 
 #[cfg(target_os = "macos")]
 #[path = "../native/macos/virtual_audio.rs"]
 mod macos;
+
+#[cfg(not(any(target_os = "macos", windows)))]
+pub fn device_volume(_: &str, _:bool, request: Option<f32>) -> Result<Option<(f32,bool)>,String> {
+    if request.is_some() { Err("当前平台未提供设备音量控制。".into()) } else { Ok(None) }
+}

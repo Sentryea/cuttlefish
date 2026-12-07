@@ -2,11 +2,13 @@
 
 #import <CoreAudio/AudioHardwareTapping.h>
 #import <CoreAudio/CATapDescription.h>
+#import <AudioToolbox/AudioHardwareService.h>
 #import <Foundation/Foundation.h>
 
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
+#include <unistd.h>
 
 enum { Driver = 12, Public = 17, PublicIn = 18, PublicOut = 19, Engine = 20, EngineIn = 21, EngineOut = 22,
        Tap = 30, Aggregate = 31, TapStream = 32 };
@@ -33,6 +35,10 @@ static BOOL input_enabled[4], output_enabled[4];
 static unsigned next_proc, tap_count;
 static AudioObjectID target_ids[] = {40, 42};
 static BOOL change_on_subscribe;
+static AudioObjectID self_process = 71;
+static BOOL expect_system;
+static Float32 device_gain[] = {0.25f, 0.5f};
+static BOOL output_volume_present = YES;
 static AudioObjectPropertyListenerBlock process_listener;
 static char tap_events[16];
 static size_t tap_event_count;
@@ -91,12 +97,18 @@ OSStatus AudioObjectGetPropertyData(AudioObjectID object, const AudioObjectPrope
         return_data(size, out, &plugin, sizeof(plugin));
         return noErr;
     }
+    case kAudioHardwarePropertyTranslatePIDToProcessObject:
+        assert(object == kAudioObjectSystemObject && qualifier_size == sizeof(pid_t) && *(const pid_t *)qualifier == getpid());
+        return_data(size, out, &self_process, sizeof(self_process));
+        return noErr;
     case kAudioHardwarePropertyTranslateUIDToDevice: {
         assert(object == kAudioObjectSystemObject || object == Driver);
         assert(address->mScope == kAudioObjectPropertyScopeGlobal && qualifier_size == sizeof(CFStringRef));
         CFStringRef uid = *(const CFStringRef *)qualifier;
         AudioObjectID device = Public;
-        if (CFEqual(uid, CFSTR("io.soundrouter.engine.18446744073709551615"))) {
+        if (CFEqual(uid, CFSTR("fixture.volume"))) {
+            device = 80;
+        } else if (CFEqual(uid, CFSTR("io.soundrouter.engine.18446744073709551615"))) {
             if (object == Driver) {
                 plugin_lookups++;
             }
@@ -116,6 +128,12 @@ OSStatus AudioObjectGetPropertyData(AudioObjectID object, const AudioObjectPrope
             stream = TapStream;
         }
         return_data(size, out, &stream, sizeof(stream));
+        return noErr;
+    }
+    case kAudioHardwareServiceDeviceProperty_VirtualMainVolume:
+    case kAudioDevicePropertyVolumeScalar: {
+        assert(object == 80);
+        return_data(size, out, &device_gain[input_scope(address->mScope) ? 0 : 1], sizeof(Float32));
         return noErr;
     }
     case kAudioDevicePropertyNominalSampleRate: {
@@ -211,6 +229,10 @@ OSStatus AudioObjectGetPropertyDataSize(AudioObjectID object, const AudioObjectP
 }
 
 Boolean AudioObjectHasProperty(AudioObjectID object, const AudioObjectPropertyAddress *address) {
+    if (object == 80) {
+        if (input_scope(address->mScope)) return address->mSelector == kAudioDevicePropertyVolumeScalar;
+        return output_volume_present && address->mSelector == kAudioHardwareServiceDeviceProperty_VirtualMainVolume;
+    }
     assert(object == Driver && address->mSelector == 'srfm');
     assert(address->mScope == kAudioObjectPropertyScopeGlobal && address->mElement == kAudioObjectPropertyElementMain);
     return configurable_driver;
@@ -218,6 +240,7 @@ Boolean AudioObjectHasProperty(AudioObjectID object, const AudioObjectPropertyAd
 
 OSStatus AudioObjectIsPropertySettable(AudioObjectID object, const AudioObjectPropertyAddress *address,
                                        Boolean *settable) {
+    if (object == 80) { *settable = !input_scope(address->mScope); return noErr; }
     (void)endpoint_index(object);
     assert(address->mSelector == kAudioDevicePropertyBufferFrameSize && address->mScope == kAudioObjectPropertyScopeGlobal);
     *settable = !fixed_buffer;
@@ -227,6 +250,11 @@ OSStatus AudioObjectIsPropertySettable(AudioObjectID object, const AudioObjectPr
 OSStatus AudioObjectSetPropertyData(AudioObjectID object, const AudioObjectPropertyAddress *address,
                                    UInt32 qualifier_size, const void *qualifier, UInt32 size, const void *data) {
     assert(address->mElement == kAudioObjectPropertyElementMain && qualifier_size == 0 && qualifier == NULL);
+    if (object == 80) {
+        assert(address->mSelector == kAudioHardwareServiceDeviceProperty_VirtualMainVolume && address->mScope == kAudioObjectPropertyScopeOutput && size == sizeof(Float32));
+        device_gain[1] = *(const Float32 *)data;
+        return noErr;
+    }
     if (address->mSelector == 'srbd') {
         assert(object == Driver && address->mScope == kAudioObjectPropertyScopeGlobal);
         assert(size == sizeof(CFPropertyListRef));
@@ -339,8 +367,9 @@ OSStatus AudioHardwareCreateProcessTap(CATapDescription *description, AudioObjec
             [expected addObject:@(target_ids[i])];
         }
     }
+    if (expect_system) expected = [NSMutableSet setWithObject:@(self_process)];
     assert([[NSSet setWithArray:description.processes] isEqualToSet:expected]);
-    assert(description.isPrivate && description.isMixdown && !description.isMono && !description.isExclusive);
+    assert(description.isPrivate && description.isMixdown && !description.isMono && description.isExclusive == expect_system);
     assert(description.muteBehavior == CATapUnmuted);
     *tap = Tap;
     tap_count++;
@@ -642,6 +671,34 @@ static void test_app_tap(void) {
     assert(!handle && !rate && tap_event_count == 9 && memcmp(tap_events, "TALSlsiat", 9) == 0);
 }
 
+static void test_system_tap(void) {
+    expect_system = YES;
+    next_proc = 0; tap_event_count = 0; start_error = noErr;
+    uint32_t rate = 0; unsigned received = 0; void *handle = NULL;
+    assert(sr_system_capture_available());
+    assert(sr_open_system(receive, &received, &handle, &rate) == noErr);
+    assert(rate == 44100 && handle && !process_listener);
+    float samples[] = {1, 2, 3, 4};
+    AudioBufferList in = {.mNumberBuffers = 1, .mBuffers = {{2, sizeof(samples), samples}}};
+    run_io(blocks[0], &in, NULL);
+    assert(received == 1);
+    sr_close(handle);
+    assert(tap_event_count == 7 && memcmp(tap_events, "TASsiat", 7) == 0);
+    self_process = kAudioObjectUnknown;
+    assert(sr_open_system(receive, &received, &handle, &rate) == kAudioHardwareNotReadyError);
+    assert(!rate && !handle && tap_event_count == 7);
+}
+
+static void test_device_volume(void) {
+    float actual = 0, request = 0.75f;
+    int writable = -1;
+    assert(sr_device_volume("fixture.volume", 1, NULL, &actual, &writable) == noErr && actual == 0.25f && !writable);
+    assert(sr_device_volume("fixture.volume", 1, &request, &actual, &writable) == kAudioHardwareIllegalOperationError && device_gain[0] == 0.25f);
+    assert(sr_device_volume("fixture.volume", 0, &request, &actual, &writable) == noErr && actual == request && writable);
+    output_volume_present = NO;
+    assert(sr_device_volume("fixture.volume", 0, NULL, &actual, &writable) == kAudioHardwareUnknownPropertyError);
+}
+
 int main(void) {
     @autoreleasepool {
         if (@available(macOS 14.4, *)) {
@@ -649,6 +706,8 @@ int main(void) {
             test_buffer_control();
             test_duplex_and_close();
             test_app_tap();
+            test_system_tap();
+            test_device_volume();
             puts("OK: legacy and extended manifests, HAL buffer control and rollback, hidden UID, duplex I/O and tap recovery");
             return 0;
         }

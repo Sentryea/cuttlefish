@@ -7,7 +7,7 @@ use std::time::Duration;
 const DEVICE_PREFIX: &str = "io.soundrouter.device.";
 const DIAGNOSTIC_SIZE: usize = 384;
 type Callback = unsafe extern "C" fn(*mut c_void, *const f32, *mut f32, u32);
-type AppCallback = unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char);
+type AppCallback = unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char, *const c_char);
 
 extern "C" {
     fn sr_input_permission() -> c_int;
@@ -16,9 +16,14 @@ extern "C" {
     fn sr_configure_device(id: u64, channels: u32, format: Format, error: *mut c_char, capacity: usize) -> i32;
     fn sr_open_engine(id: u64, is_input: c_int, channels: u32, format: Format, callback: Callback, user: *mut c_void, handle: *mut *mut c_void, error: *mut c_char, capacity: usize) -> i32;
     fn sr_open_application(bundle_id: *const c_char, callback: Callback, user: *mut c_void, handle: *mut *mut c_void, sample_rate: *mut u32) -> i32;
+    fn sr_system_capture_available() -> c_int;
+    fn sr_open_system(callback: Callback, user: *mut c_void, handle: *mut *mut c_void, sample_rate: *mut u32) -> i32;
     fn sr_close(handle: *mut c_void);
+    fn sr_device_volume(uid:*const c_char, input:c_int, requested:*const f32, actual:*mut f32, writable:*mut c_int) -> i32;
     fn sr_list_apps(visit: AppCallback, user: *mut c_void);
 }
+
+pub fn system_capture_available() -> bool { unsafe { sr_system_capture_available() != 0 } }
 
 pub fn input_permission(is_input: bool) -> Result<(), String> {
     match unsafe { sr_input_permission() } {
@@ -180,13 +185,22 @@ fn public_devices() -> Result<Vec<(u64, Option<String>)>, String> {
     }).collect())
 }
 
+pub fn device_volume(uid:&str, input:bool, request:Option<f32>) -> Result<Option<(f32,bool)>,String> {
+    let parsed=uid.parse::<cpal::DeviceId>().map_err(|_|"设备 ID 无效。")?;
+    let uid=CString::new(parsed.id()).map_err(|e|e.to_string())?;
+    let mut actual=0.; let mut writable=0;
+    let code=unsafe { sr_device_volume(uid.as_ptr(),input.into(),request.as_ref().map_or(std::ptr::null(), |v|v),&mut actual,&mut writable) };
+    if code==0 { Ok(Some((actual, writable!=0))) } else if request.is_none() { Ok(None) } else { Err(format!("设备音量未改变（Core Audio {code}）。")) }
+}
+
 pub fn applications() -> Vec<Application> {
-    unsafe extern "C" fn insert(user: *mut c_void, id: *const c_char, name: *const c_char) {
+    unsafe extern "C" fn insert(user: *mut c_void, id: *const c_char, name: *const c_char, icon: *const c_char) {
         // The C function visits the available apps before returning. It owns the strings.
         let applications = unsafe { &mut *user.cast::<Vec<Application>>() };
         let id = unsafe { CStr::from_ptr(id) }.to_string_lossy().into_owned();
         let name = unsafe { CStr::from_ptr(name) }.to_string_lossy().into_owned();
-        applications.push(Application { id, name });
+        let icon = (!icon.is_null()).then(|| unsafe { CStr::from_ptr(icon) }.to_string_lossy().into_owned());
+        applications.push(Application { id, name, icon });
     }
     let mut applications = Vec::<Application>::new();
     unsafe { sr_list_apps(insert, (&mut applications as *mut Vec<Application>).cast()) };
@@ -235,11 +249,25 @@ impl Stream {
 
     pub fn application(id: &str, callback: impl FnMut(Option<&[f32]>, Option<&mut [f32]>) + Send + 'static) -> Result<(Self, u32), String> {
         let id = CString::new(id).map_err(|_| "Invalid application ID.".to_owned())?;
+        Self::capture(Some(id), callback)
+    }
+
+    pub fn system(callback: impl FnMut(Option<&[f32]>, Option<&mut [f32]>) + Send + 'static) -> Result<(Self, u32), String> {
+        Self::capture(None, callback)
+    }
+
+    fn capture(app: Option<CString>, callback: impl FnMut(Option<&[f32]>, Option<&mut [f32]>) + Send + 'static) -> Result<(Self, u32), String> {
         let mut context = Box::new(Context { channels: 2, callback: Box::new(callback) });
         let mut handle = std::ptr::null_mut();
         let mut rate = 0;
-        let status = unsafe { sr_open_application(id.as_ptr(), frames, (&mut *context as *mut Context).cast(), &mut handle, &mut rate) };
-        let handle = NonNull::new(handle).filter(|_| status == 0).ok_or_else(|| format!("Open the app and start audio. Check System Audio Recording access if it still fails (Core Audio {status})."))?;
+        let user = (&mut *context as *mut Context).cast();
+        let status = unsafe { match &app {
+            Some(id) => sr_open_application(id.as_ptr(), frames, user, &mut handle, &mut rate),
+            None => sr_open_system(frames, user, &mut handle, &mut rate),
+        } };
+        let handle = NonNull::new(handle).filter(|_| status == 0).ok_or_else(|| if app.is_some() {
+            format!("打开目标应用并播放音频；如仍失败，请检查系统音频录制权限（Core Audio {status}）。")
+        } else { format!("系统混音捕获失败。请检查系统音频录制权限（Core Audio {status}）。") })?;
         Ok((Self { handle, _context: context }, rate))
     }
 }

@@ -177,7 +177,7 @@ impl Client {
     pub fn serve(&self, publish: bool, ready: impl FnOnce()) -> Result<(), String> {
         // Acquire ownership before touching any store, HAL manifest or device.
         let _owner = self.lock(&self.key)?;
-        let _hal = if cfg!(target_os = "macos") && publish {
+        let _hal = if cfg!(any(target_os = "macos", target_os = "linux")) && publish {
             Some(self.lock("hal")?)
         } else {
             None

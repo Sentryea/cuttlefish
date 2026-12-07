@@ -42,7 +42,12 @@ impl Driver {
         let (request, requests) = mpsc::channel::<Manifest>();
         let (results, response) = mpsc::channel();
         let worker = std::thread::spawn(move || {
+            #[cfg(target_os = "linux")]
+            let mut publisher = virtual_audio::Publisher::default();
             for manifest in requests {
+                #[cfg(target_os = "linux")]
+                let report = publisher.sync_report(&manifest);
+                #[cfg(not(target_os = "linux"))]
                 let report = virtual_audio::sync_report(&manifest);
                 if results.send((manifest, report)).is_err() {
                     break;

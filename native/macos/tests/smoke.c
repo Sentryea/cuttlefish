@@ -5,6 +5,7 @@
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 static void receive(void *user, const float *in, float *out, uint32_t frames) {
     (void)user;
@@ -14,7 +15,8 @@ static void receive(void *user, const float *in, float *out, uint32_t frames) {
     abort(); // The smoke test never starts an IOProc.
 }
 
-static void visit(void *user, const char *id, const char *name) {
+static void visit(void *user, const char *id, const char *name, const char *icon) {
+    if (icon) assert(strncmp(icon,"data:image/png;base64,",22)==0);
     assert(id && *id && name && *name);
     ++*(unsigned *)user;
 }
