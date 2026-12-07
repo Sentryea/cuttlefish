@@ -1,0 +1,9 @@
+(
+    schema: 1,
+    id: "io.cuttlefish.example.network-receive",
+    name: "局域网接收",
+    category: network,
+    runtime: network_receive,
+    input_channels: 0,
+    output_channels: 2,
+)

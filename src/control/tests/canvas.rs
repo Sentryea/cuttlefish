@@ -1,0 +1,301 @@
+use super::*;
+use crate::profile::Node;
+
+fn first_profile(state: &Value) -> &Value {
+    &state["profiles"][0]
+}
+
+fn tile<'a>(profile: &'a Value, id: &str) -> &'a Value {
+    profile["nodes"].as_array().unwrap().iter().find(|n| n["id"] == id).unwrap()
+}
+
+#[test]
+fn positive_db_node_gains_persist_without_reinterpreting_legacy_amplitudes() {
+    let dir = Sandbox::new();
+    let mut c = Controller::open(&dir.file(), false).unwrap();
+    let src = add(&mut c, json!({"op":"source.add","source_kind":"device"}));
+    assert_eq!(tile(first_profile(&c.status()), &src)["volume"], 1.0);
+    for gain in [0.0, 0.5, 2.0, 15.848_932_f32] {
+        edit(&mut c, json!({"op":"node.update","id":1,"node":src,"patch":{"volume":gain}})).unwrap();
+        let reopened = Controller::preview(&dir.file()).unwrap();
+        assert_eq!(reopened.model.sources[0].volume, gain);
+    }
+    for invalid in [-0.1, 16.0] {
+        assert!(edit(&mut c, json!({"op":"node.update","id":1,"node":src,"patch":{"volume":invalid}})).is_err());
+    }
+}
+
+fn add(c: &mut Controller, mut req: Value) -> String {
+    req["id"] = json!(1);
+    let before = c.status();
+    let previous = first_profile(&before)["nodes"].as_array().unwrap();
+    let after = edit(c, req).unwrap();
+    first_profile(&after)["nodes"].as_array().unwrap().iter()
+        .find(|n| !previous.iter().any(|old| old["id"] == n["id"]))
+        .unwrap()["id"].as_str().unwrap().to_owned()
+}
+
+fn wire(c: &mut Controller, from: &str, send: usize, to: &str, receive: usize) -> Value {
+    let wire = json!({"from":{"node":from,"channel":send},"to":{"node":to,"channel":receive}});
+    let mut cmd = wire.clone();
+    cmd["op"] = "wire.connect".into();
+    cmd["id"] = 1.into();
+    edit(c, cmd).unwrap();
+    wire
+}
+
+#[test]
+fn blank_canvas_explicit_bus_and_legacy_operations_preserve_direct_routes() {
+    let dir = Sandbox::new();
+    let mut c = Controller::open(&dir.file(), false).unwrap();
+    assert_eq!(first_profile(&c.status())["nodes"], json!([]));
+    let devices = c.model.devices.clone();
+    let src = add(&mut c, json!({"op":"source.add","source_kind":"device"}));
+    let out = add(&mut c, json!({"op":"monitor.add"}));
+    add(&mut c, json!({"op":"effect.add","plugin_id":"builtin:gain"}));
+    assert!(!c.model.bus_present && c.model.wires.is_empty());
+    let direct = wire(&mut c, &src, 0, &out, 1);
+    let explicit = wire(&mut c, &src, 1, "bus", 0);
+    assert_eq!(first_profile(&c.status())["wires"], json!([direct, explicit]));
+    assert!(edit(&mut c, json!({"op":"bus.add","id":1})).is_err());
+
+    let position = json!({"x":-70.5,"y":20.25});
+    edit(&mut c, json!({"op":"node.move","id":1,"node":"bus","position":position})).unwrap();
+    edit(&mut c, json!({"op":"profile.bind","id":1,"device_id":1,"position":{"x":1,"y":2}})).unwrap();
+    assert_eq!(node(first_profile(&c.status()), "bus")["position"], position);
+    edit(&mut c, json!({"op":"node.update","id":1,"node":"bus","patch":{"volume":0.25}})).unwrap();
+    wire(&mut c, "bus", 1, &out, 0);
+    let removed = edit(&mut c, json!({"op":"node.remove","id":1,"node":"bus"})).unwrap();
+    assert_eq!(first_profile(&removed)["wires"], json!([direct]));
+    assert!(!c.model.bus_present && c.model.device_id.is_none());
+    assert!(c.model.placements.iter().all(|p| p.node != Node::Bus));
+    assert_eq!(c.model.devices, devices);
+    edit(&mut c, json!({"op":"profile.start","id":1})).unwrap();
+    let plan = c.model.plan(|_| None);
+    assert_eq!((plan.graph.master, plan.graph.out_channels), (1.0, 0));
+    // A saved bus-less graph may still carry the previous bus's fader values.
+    let mut old_blank = (*c.model).clone();
+    old_blank.volume = 0.25;
+    old_blank.muted = true;
+    assert_eq!(old_blank.plan(|_| None).graph.master, 1.0);
+    assert!(plan.sources.iter().chain(&plan.outputs).all(Option::is_none));
+    assert_eq!(first_profile(&c.request(json!({"op":"sync"})).unwrap()["state"])["wires"], json!([direct]));
+
+    let id = edit(&mut c, json!({"op":"profile.create"})).unwrap()["active_id"].clone();
+    assert!(!c.model.bus_present && c.model.sources.is_empty() && c.model.effects.is_empty() && c.model.monitors.is_empty());
+    edit(&mut c, json!({"op":"bus.resize","id":id,"channels":4})).unwrap();
+    assert!(c.model.bus_present && c.model.out_channels == 4);
+    edit(&mut c, json!({"op":"node.remove","id":id,"node":"bus"})).unwrap();
+    edit(&mut c, json!({"op":"source.add","id":id,"source_kind":"application"})).unwrap();
+    edit(&mut c, json!({"op":"profile.bind","id":id,"device_id":1})).unwrap();
+    assert!(c.model.bus_present && c.model.out_channels == 2 && c.model.wires.len() == 2);
+    assert_eq!(Controller::preview(&dir.file()).unwrap().model.profiles, c.model.profiles);
+}
+
+#[test]
+fn dropping_each_kind_validates_and_saves_its_position_in_one_undo_step() {
+    let dir = Sandbox::new();
+    let mut c = Controller::open(&dir.file(), false).unwrap();
+    let network = audio::network::Settings::default();
+    let mut commands = vec![
+        json!({"op":"source.add","source_kind":"device"}),
+        json!({"op":"monitor.add"}), json!({"op":"bus.add"}),
+        json!({"op":"effect.add","plugin_id":"builtin:gain"}),
+        json!({"op":"network.add","direction":"send","settings":network}),
+        json!({"op":"network.add","direction":"receive","settings":network}),
+    ];
+    if audio::media::capabilities().ffmpeg {
+        commands.push(json!({"op":"recorder.add","path":dir.0.join("drop.wav")}));
+    }
+    let pos = json!({"x":-123.25,"y":40.5});
+    for mut cmd in commands {
+        let rev = c.saved.revision();
+        cmd["id"] = 1.into();
+        cmd["position"] = json!({"x":1e100,"y":0});
+        assert!(edit(&mut c, cmd.clone()).is_err());
+        assert_eq!(c.saved.revision(), rev);
+        cmd["position"] = pos.clone();
+        let state = edit(&mut c, cmd).unwrap();
+        assert_eq!(state["revision"], rev + 1);
+        let nodes = first_profile(&state)["nodes"].as_array().unwrap();
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(nodes[0]["position"], pos);
+        assert_eq!(first_profile(&state)["wires"], json!([]));
+        assert_eq!(Controller::preview(&dir.file()).unwrap().model.placements, c.model.placements);
+        let undo = edit(&mut c, json!({"op":"history.undo","id":1})).unwrap();
+        assert_eq!(first_profile(&undo)["nodes"], json!([]));
+        assert_eq!(undo["history"]["can_undo"], false);
+        let redo = edit(&mut c, json!({"op":"history.redo","id":1})).unwrap();
+        assert_eq!(first_profile(&state), first_profile(&redo));
+        edit(&mut c, json!({"op":"history.undo","id":1})).unwrap();
+    }
+}
+
+fn inventory(c: &mut Controller) {
+    let device = |id: &str, channels| audio::DeviceInfo {
+        id: id.into(), name: id.into(), channels, is_default: false, sample_rate: 48000,
+    };
+    c.model.available_sources = vec![device("four-in", 4), device("one-in", 1)];
+    c.model.available_monitors = vec![device("two-out", 2), device("one-out", 1)];
+    c.apps = vec![virtual_audio::Application { id: "app-uid".into(), name: "Player".into(), icon: None }];
+}
+
+#[test]
+fn selecting_io_reuses_the_tile_and_only_trims_out_of_range_ports() {
+    let dir = Sandbox::new();
+    let mut c = Controller::open(&dir.file(), false).unwrap();
+    let mic = json!({"op":"source.add","source_kind":"device"});
+    let output = json!({"op":"monitor.add"});
+    let previous = add(&mut c, mic.clone());
+    let src = add(&mut c, mic.clone());
+    let app = add(&mut c, json!({"op":"source.add","source_kind":"application"}));
+    let out = add(&mut c, output.clone());
+    assert_ne!(previous, src);
+    edit(&mut c, json!({"op":"node.remove","id":1,"node":previous})).unwrap();
+    let state = c.status();
+    for (id, name) in [(&src, "音频输入"), (&app, "应用音频"), (&out, "音频输出")] {
+        let node = tile(first_profile(&state), id);
+        assert_eq!(node["channels"], 2);
+        assert_eq!(node["name"], name);
+        assert_eq!(node["pending"], true);
+        assert_eq!(node["uid"], "");
+        assert!(c.request(json!({"op":"device.volume","id":1,"node":id})).is_err());
+    }
+    let position = json!({"x":4.25,"y":-19.75});
+    for id in [&src, &out] {
+        edit(&mut c, json!({"op":"node.move","id":1,"node":id,"position":position})).unwrap();
+        edit(&mut c, json!({"op":"node.update","id":1,"node":id,"patch":{"volume":0.5,"muted":true,"enabled":false}})).unwrap();
+    }
+    wire(&mut c, &src, 0, &out, 0);
+    wire(&mut c, &src, 1, &out, 0);
+    wire(&mut c, &app, 0, &out, 1);
+    let before = c.status();
+    drop(c);
+    let mut c = Controller::open(&dir.file(), false).unwrap();
+    assert_eq!(c.status()["profiles"], before["profiles"]);
+    let plan = c.model.plan(|_| None);
+    assert!(plan.sources.iter().chain(&plan.outputs).all(Option::is_none));
+    inventory(&mut c);
+    let select = |id: &str, uid| json!({"op":"device.select","id":1,"node":id,"uid":uid});
+    let mut stale = select(&src, "one-in");
+    stale["expected_revision"] = json!(c.saved.revision() - 1);
+    assert!(c.request(stale).unwrap_err().contains("修订号"));
+    for (id, wrong) in [(&src, "two-out"), (&out, "four-in"), (&app, "one-in")] {
+        assert!(edit(&mut c, select(id, wrong)).is_err());
+    }
+    assert_eq!(c.status()["revision"], before["revision"]);
+    edit(&mut c, select(&src, "four-in")).unwrap();
+    edit(&mut c, select(&out, "two-out")).unwrap();
+    let selected = edit(&mut c, select(&app, "app-uid")).unwrap();
+    for (id, width) in [("source:device:four-in", 4), ("monitor:two-out", 2)] {
+        let tile = tile(first_profile(&selected), id);
+        assert_eq!(tile["channels"], width);
+        assert_eq!(tile["position"], position);
+        assert_eq!(tile["volume"], 0.5);
+        assert_eq!(tile["enabled"], false);
+        assert_eq!(tile["muted"], true);
+        assert!(tile.get("pending").is_none());
+    }
+    assert_eq!(first_profile(&selected)["wires"].as_array().unwrap().len(), 3);
+    assert_eq!(c.model.plan(|_| None).sources[1], Some(audio::Target::Application("app-uid".into())));
+    for (cmd, uid) in [(mic, "four-in"), (output, "two-out"), (json!({"op":"source.add","source_kind":"application"}), "app-uid")] {
+        let other = add(&mut c, cmd);
+        assert!(edit(&mut c, select(&other, uid)).unwrap_err().contains("已在方案"));
+    }
+    edit(&mut c, select("source:device:four-in", "one-in")).unwrap();
+    let state = edit(&mut c, select("monitor:two-out", "one-out")).unwrap();
+    assert_eq!(first_profile(&state)["wires"], json!([{
+        "from":{"node":"source:device:one-in","channel":0},"to":{"node":"monitor:one-out","channel":0}
+    }]));
+    let undo = edit(&mut c, json!({"op":"history.undo"})).unwrap();
+    assert_eq!(first_profile(&undo)["wires"].as_array().unwrap().len(), 2);
+    edit(&mut c, json!({"op":"history.redo"})).unwrap();
+    assert_eq!(Controller::preview(&dir.file()).unwrap().status()["profiles"], state["profiles"]);
+}
+
+#[test]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn virtual_devices_are_independent_io_nodes_and_keep_direction_and_meter_identity() {
+    let dir = Sandbox::new();
+    let mut c = Controller::open(&dir.file(), false).unwrap();
+    let devices = edit(&mut c, json!({"op":"device.create","patch":{"name":"会议麦克风","channels":4}})).unwrap()["devices"].clone();
+    let (a, b) = (&devices[0], &devices[1]);
+    let input = add(&mut c, json!({"op":"source.add","source_kind":"device","uid":a["io_uid"]}));
+    let output = add(&mut c, json!({"op":"monitor.add","uid":b["io_uid"],"position":{"x":40,"y":50}}));
+    let direct = wire(&mut c, &input, 0, &output, 3);
+    let first = c.status();
+    assert_eq!(first_profile(&first)["nodes"].as_array().unwrap().len(), 2);
+    assert_eq!(first_profile(&first)["device_id"], Value::Null);
+    assert_eq!(first_profile(&first)["wires"], json!([direct]));
+    assert_eq!(tile(first_profile(&first), &input)["virtual_device_id"], a["id"]);
+    assert_eq!(tile(first_profile(&first), &output)["virtual_device_id"], b["id"]);
+    assert!(c.request(json!({"op":"device.volume","id":1,"node":output,"volume":0.5})).is_err());
+    assert_eq!(c.request(json!({"op":"io.list"})).unwrap()["virtual_devices"], devices);
+
+    edit(&mut c, json!({"op":"profile.start","id":1})).unwrap();
+    let plan = c.model.plan(|id| c.model.devices.iter().find(|d| d.id == id));
+    let target = |d: &Value| audio::Target::Virtual { id: d["id"].as_u64().unwrap(), channels: d["channels"].as_u64().unwrap() as usize, format: virtual_audio::Format::default() };
+    assert_eq!(plan.sources, vec![Some(target(a))]);
+    assert_eq!(plan.outputs, vec![Some(target(b))]);
+    assert_eq!((plan.graph.master, plan.graph.out_channels, plan.graph.wires.len()), (1., 0, 1));
+    let unpublished = c.model.plan(|_| None);
+    assert_eq!((unpublished.sources, unpublished.outputs), (vec![None], vec![None]));
+
+    let mut snapshot = runtime::Snapshot::default();
+    let mut source = audio::StreamInfo::default();
+    source.target = Some(target(a)); source.state = audio::StreamState::Running;
+    source.source_levels = vec![audio::Level { peak: 0.25, ..Default::default() }; 2];
+    let mut monitor = audio::StreamInfo::default();
+    monitor.target = Some(target(b)); monitor.state = audio::StreamState::Running;
+    monitor.levels = vec![audio::Level { peak: 0.5, ..Default::default() }; 4];
+    snapshot.profiles.insert(1, audio::Shared { scope: 1, sources: vec![source], monitors: vec![monitor], ..Default::default() });
+    let telemetry = view::telemetry(&c.model, &c.model.devices, &snapshot, true);
+    assert_eq!(telemetry["streams"].as_array().unwrap().len(), 2);
+    for (index, id, peak) in [(0, &input, 0.25), (1, &output, 0.5)] {
+        assert_eq!(telemetry["streams"][index]["node"], id.as_str());
+        assert_eq!(telemetry["node_levels"][index]["levels"][0]["peak"], peak);
+    }
+    assert!(edit(&mut c, json!({"op":"monitor.add","id":1,"uid":b["io_uid"]})).is_err());
+    edit(&mut c, json!({"op":"preset.save","id":1,"name":"端点接线"})).unwrap();
+    let smaller = edit(&mut c, json!({"op":"device.update","id":b["id"],"patch":{"channels":2,"name":"通话"}})).unwrap();
+    assert_eq!(tile(first_profile(&smaller), &output)["name"], "通话");
+    assert_eq!(first_profile(&smaller)["wires"], json!([]));
+    let preset = edit(&mut c, json!({"op":"preset.create","preset":"端点接线"})).unwrap();
+    assert_eq!(preset["profiles"][1]["wires"], json!([]));
+    assert_eq!(tile(&preset["profiles"][1], &output)["channels"], 2);
+    let rebound = edit(&mut c, json!({"op":"device.select","id":1,"node":output,"uid":a["io_uid"]})).unwrap();
+    assert_eq!(node(first_profile(&rebound), "monitor")["virtual_device_id"], a["id"]);
+    let plan = c.model.profiles[0].plan(|id| c.model.devices.iter().find(|d| d.id == id));
+    assert_eq!(plan.sources, plan.outputs, "both directions of the same bridge can be selected");
+    let rebound_output = node(first_profile(&rebound), "monitor")["id"].as_str().unwrap();
+    wire(&mut c, &input, 0, rebound_output, 0);
+    let offline = edit(&mut c, json!({"op":"device.delete","id":a["id"]})).unwrap();
+    assert_eq!(first_profile(&offline)["enabled"], true);
+    assert_eq!(first_profile(&offline)["wires"].as_array().unwrap().len(), 1);
+    assert_eq!(Controller::preview(&dir.file()).unwrap().status()["profiles"], offline["profiles"]);
+    inventory(&mut c);
+    let recovered = edit(&mut c, json!({"op":"device.select","id":1,"node":rebound_output,"uid":"two-out"})).unwrap();
+    assert_eq!(node(first_profile(&recovered), "monitor")["position"], json!({"x":40.0,"y":50.0}));
+    assert_eq!(first_profile(&recovered)["wires"][0]["to"]["node"], "monitor:two-out");
+}
+
+#[test]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn legacy_bus_and_pass_thru_only_change_directional_ownership_on_explicit_edits() {
+    let dir = Sandbox::new();
+    let mut c = Controller::open(&dir.file(), false).unwrap();
+    let state = edit(&mut c, json!({"op":"profile.bind","id":1,"device_id":1})).unwrap();
+    let uid = &state["devices"][0]["io_uid"];
+    let pass = add(&mut c, json!({"op":"source.add","source_kind":"passthru","position":{"x":8,"y":9}}));
+    let legacy = c.model.plan(|_| c.model.devices.first());
+    assert_eq!(legacy.sources, legacy.outputs);
+    assert!(edit(&mut c, json!({"op":"source.add","source_kind":"device","id":1,"uid":uid})).is_err());
+    assert!(edit(&mut c, json!({"op":"monitor.add","id":1,"uid":uid})).is_err());
+    let rebound = edit(&mut c, json!({"op":"device.select","id":1,"node":pass,"uid":uid})).unwrap();
+    assert_eq!(node(first_profile(&rebound), "source")["position"], json!({"x":8.0,"y":9.0}));
+    assert_eq!(c.model.plan(|_| c.model.devices.first()), legacy);
+    edit(&mut c, json!({"op":"profile.bind","id":1,"device_id":null})).unwrap();
+    let independent = c.model.plan(|_| c.model.devices.first());
+    assert_eq!(independent.sources, legacy.sources);
+    assert!(independent.outputs.is_empty());
+}

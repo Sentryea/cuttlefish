@@ -2,7 +2,7 @@
 //!
 //! Capture streams read the real input devices and playback streams write the
 //! real output devices. Between them sits a mixer on a thread of its own that
-//! renders at 44.1 kHz. A single capture stream clocks the mixer from the
+//! renders at the profile’s sample rate. A single capture stream clocks the mixer from the
 //! frames it delivers; adding another source keeps that clock. Plans that
 //! start with multiple inputs use a timer. Playback tracks each device.
 //!
@@ -22,17 +22,17 @@ use crate::profile::{Effect, Wire};
 use crate::virtual_audio::Format;
 
 mod flow;
+pub mod latency;
+pub mod media;
+pub mod network;
 mod telemetry;
 pub use telemetry::{BINS as WAVE_BINS, BIN_FRAMES as WAVE_BIN_FRAMES};
 
-/// The rate the mixer runs at.
+/// Default rate for new profiles and legacy archives.
 pub const ENGINE_RATE: f32 = 44_100.0;
 
 /// Timer for multi-source mixing, stream health, and missed capture callbacks.
 const TICK: Duration = Duration::from_millis(5);
-/// The most frames one pass of the mixer produces, so it catches up in a few
-/// steps after its thread was held up instead of all at once.
-const MAX_TICK_FRAMES: usize = ENGINE_RATE as usize / 4;
 /// How long to wait before a stream that failed is opened again.
 const RETRY_AFTER: Duration = Duration::from_secs(1);
 /// A running stream that moves nothing for this long is treated as gone.
@@ -78,14 +78,10 @@ const CLIP_HOLD_FULL: f32 = 0.96;
 
 // --- what the window sees ----------------------------------------------------
 
-/// The numbers the mixer really runs with, as one line of text.
-///
-/// These are the same numbers the mechanics sheet lists, so the sheet can be
-/// read next to what the program does instead of next to what its source
-/// says.
+/// Default profile rate and shared mixer settings for the standalone self-test.
 pub fn settings() -> String {
     format!(
-        "engine {} Hz, capture-clocked on single-source start, otherwise {} ms mixer tick; \
+        "default profile {} Hz (configurable 44100–192000 Hz), capture-clocked on single-source start, otherwise {} ms mixer tick; \
          independent clocks: I/O block + lookahead + {:.0} ms headroom, \
          resampler {TAPS} taps x {PHASES} phases (window {KAISER_BETA}), \
          meter falls {METER_FALL}/s, holds {HOLD_TIME:.3} s and lets go \
@@ -141,12 +137,16 @@ pub struct StreamInfo {
     pub dropouts: u64,
     /// One meter per channel.
     pub levels: Vec<Level>,
+    /// Source tile output after resampling and its fader. `levels` measures capture.
+    pub source_levels: Vec<Level>,
     /// The rate negotiated with the endpoint, when a stream is open.
     pub sample_rate: Option<u32>,
     /// Actual endpoint width and last observed I/O callback (frames, not samples).
     pub channels: Option<usize>,
     pub buffer_frames: Option<usize>,
+    pub latency: Option<latency::StreamBuffer>,
     pub target: Option<Target>,
+    pub media: Option<media::Progress>,
     ticket: u64,
     /// The loudest sample of every channel since the meters were last read.
     pending: Vec<f32>,
@@ -162,6 +162,9 @@ pub struct Shared {
     pub bus: Vec<Level>,
     pub telemetry: telemetry::Report,
     pub effect_errors: Vec<flow::EffectReport>,
+    pub effect_levels: Vec<(u64, Vec<Level>)>,
+    pub analyzers: Vec<(u64, crate::analysis::Reading)>,
+    pub latency: latency::Report,
 }
 
 // --- what the window asks for ------------------------------------------------
@@ -183,6 +186,10 @@ pub enum Target {
     Device(String),
     Application(String),
     Virtual { id: u64, channels: usize, format: Format },
+    System,
+    Network { id:String, settings: network::Settings },
+    MediaInput { id: String, file: media::MediaInput },
+    MediaOutput { id: String, recorder: media::MediaOutput },
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -201,7 +208,9 @@ pub struct Engine {
 }
 
 impl Engine {
-    pub fn new() -> Self {
+    #[cfg(test)]
+    pub fn new() -> Self { Self::at_rate(crate::model::default_rate()) }
+    pub fn at_rate(rate: u32) -> Self {
         let (cmd, inbox) = channel::<Cmd>();
         let shared = Arc::new(Mutex::new(Shared::default()));
         let stopped = Arc::new(AtomicBool::new(false));
@@ -215,7 +224,7 @@ impl Engine {
                     Arc::clone(&tickets),
                     cmd.clone(),
                 );
-                move || engine_loop(inbox, opener, &shared, &stopped, &tickets)
+                move || engine_loop(rate, inbox, opener, &shared, &stopped, &tickets)
             })
             .expect("the audio engine could not be started");
         Self { cmd, shared, stopped, worker: Some(worker) }
@@ -271,6 +280,7 @@ struct Handle {
     buf: Arc<Mutex<Elastic>>,
     channels: usize,
     sample_rate: u32,
+    network_buffer: Option<network::BufferObserver>,
     /// Cleared when the handle goes, so the thread that holds the stream
     /// closes it, and its callbacks keep their hands off the place on the
     /// board it belonged to.
@@ -292,8 +302,9 @@ struct Opened {
 }
 
 enum DeviceStream {
+    Network(network::Stream),
     Physical { _stream: cpal::Stream },
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os="linux", windows))]
     Native { _stream: crate::virtual_audio::Stream },
 }
 
@@ -302,6 +313,7 @@ enum DeviceStream {
 struct Slot {
     target: Option<Target>,
     rt: Option<Handle>,
+    media: Option<media::Endpoint>,
     /// Which open this place is waiting for; every open gets its own number.
     ticket: u64,
     opening: bool,
@@ -309,9 +321,12 @@ struct Slot {
     /// The frames the stream had moved at the last look.
     seen: u64,
     silent: f32,
+    node_meter: PeakWindow,
+    capture_meters: Vec<Meter>,
 }
 
 fn engine_loop(
+    rate: u32,
     inbox: Receiver<Cmd>,
     opener: Sender<Cmd>,
     shared: &Arc<Mutex<Shared>>,
@@ -321,13 +336,14 @@ fn engine_loop(
     let mut graph = Graph::default();
     let mut sources: Vec<Slot> = Vec::new();
     let mut monitors: Vec<Slot> = Vec::new();
-    let mut mixer = Mixer::default();
+    let mut mixer = Mixer { flow: flow::Flow::at_rate(rate), ..Mixer::default() };
     let mut clock = MixClock::default();
-    let mut meters = Meters::default();
     let mut last = Instant::now();
     let mut report_at = last;
+    let mut reported = last;
     let mut carry = 0.0f64;
     let mut streams = Vec::new();
+    let mut media_workers: Vec<thread::JoinHandle<()>> = Vec::new();
 
     loop {
         // Unpark coalesces callbacks without queueing commands on the audio
@@ -344,35 +360,97 @@ fn engine_loop(
         let elapsed = (now - last).as_secs_f64().min(0.25);
         last = now;
         let dt = elapsed as f32;
-        carry += elapsed * f64::from(ENGINE_RATE);
-        let timed_frames = (carry as usize).min(MAX_TICK_FRAMES);
+        carry += elapsed * f64::from(rate);
+        let timed_frames = (carry as usize).min(rate as usize / 4);
         carry -= timed_frames as f64;
 
+        // Media endpoint construction only creates bounded queues and schedules workers.
+        // Give a newly armed recorder the very first mixed block of the plan.
+        media_workers.retain(|w| !w.is_finished());
+        for (slots, side) in [(&mut sources, Side::Source), (&mut monitors, Side::Monitor)] {
+            for (index, slot) in slots.iter_mut().enumerate() {
+                let Some(target @ (Target::MediaInput { .. } | Target::MediaOutput { .. })) = &slot.target else { continue };
+                if slot.media.is_some() || slot.opening { continue; }
+                let result = media::Endpoint::start(graph.scope, target, rate, &mut media_workers);
+                let mut state = shared.lock().unwrap();
+                let info = match side { Side::Source => &mut state.sources[index], Side::Monitor => &mut state.monitors[index] };
+                match result {
+                    Ok(endpoint) => {
+                        slot.media = Some(endpoint);
+                        let width = slot.channels();
+                        info.pending.resize(width, 0.0);
+                        info.channels = Some(width);
+                        info.sample_rate = Some(rate);
+                    }
+                    Err(e) => { info.state = StreamState::Failed; info.error = e; slot.opening = true; }
+                }
+            }
+        }
         let (frames, pace) = clock.schedule(&sources, last, timed_frames);
         mix(&sources, &monitors, &graph, &mut mixer, frames, dt, pace);
+        let stride = mixer.widths.iter().sum();
+        for (i, slot) in sources.iter_mut().enumerate() {
+            slot.node_meter.observe(&mixer.inputs, stride, mixer.offsets[i], mixer.widths[i],
+                graph.source_gain.get(i).copied().unwrap_or(0.0));
+        }
+        for (slot, peaks) in monitors.iter_mut().zip(&mixer.mon_peak) {
+            slot.node_meter.observe(peaks, peaks.len(), 0, peaks.len(), 1.0);
+        }
 
         {
             let mut s = shared.lock().unwrap();
-            if last >= report_at {
+            let publish = last >= report_at;
+            if publish {
+                let meter_dt = (last - reported).as_secs_f32();
+                reported = last;
+                for (slot, info) in sources.iter_mut().zip(&mut s.sources) {
+                    slot.node_meter.publish(meter_dt, &mut info.source_levels);
+                }
+                for (slot, info) in monitors.iter_mut().zip(&mut s.monitors) {
+                    slot.node_meter.publish(meter_dt, &mut info.levels);
+                }
+                mixer.flow.publish_levels(&mut s, meter_dt);
                 s.telemetry = mixer.telemetry.report();
                 s.effect_errors = mixer.flow.errors();
+                s.analyzers = mixer.flow.analyzers();
                 report_at = last + Duration::from_millis(32);
             }
             for (info, drops) in s.sources.iter_mut().zip(&mixer.source_drop) {
                 info.dropouts = *drops;
             }
-            for (info, peaks) in s.monitors.iter_mut().zip(&mixer.mon_peak) {
-                for (pending, peak) in info.pending.iter_mut().zip(peaks) {
-                    *pending = pending.max(*peak);
-                }
-            }
             for (info, drops) in s.monitors.iter_mut().zip(&mixer.mon_drop) {
                 info.dropouts = *drops;
             }
-            let outs = graph.out_channels.max(1);
-            meters.step(&mut s, &mixer.bus_peak, &sources, &monitors, outs, dt);
+            for (slot, info) in sources.iter_mut().zip(&mut s.sources) {
+                if let Some(endpoint) = &slot.media { endpoint.report(info); }
+                step_capture(slot, info, dt);
+            }
+            for (slot, info) in monitors.iter().zip(&mut s.monitors) {
+                if let Some(endpoint) = &slot.media { endpoint.report(info); }
+            }
             watch(&mut sources, &mut s.sources, dt);
             watch(&mut monitors, &mut s.monitors, dt);
+            // The same live rings and DSP instances that render the graph
+            // supply the budget; configured block sizes are never substituted
+            // for an endpoint that has not delivered a callback yet.
+            if publish {
+                let Shared { sources: source_info, monitors: monitor_info, .. } = &mut *s;
+                for (slot, info) in sources.iter().zip(source_info)
+                    .chain(monitors.iter().zip(monitor_info)) {
+                    info.latency = slot.rt.as_ref().and_then(|rt| {
+                        let buffer = rt.buf.lock().unwrap();
+                        let mut delay = buffer.latency()?;
+                        if let Some(observer) = &rt.network_buffer {
+                            let network = observer.lock().unwrap();
+                            delay.extra_ms = network.known_ms;
+                            delay.unknowns.extend_from_slice(&network.unknowns);
+                        }
+                        Some(delay)
+                    });
+                }
+                s.latency = latency::estimate(&graph, &s, &mixer.flow.latencies(), rate,
+                    if pace.is_some() { 0.0 } else { TICK.as_secs_f64() * 1000.0 });
+            }
         }
         // Devices are opened on threads of their own: opening one can take a
         // moment, and the sound that is already running must not wait for it.
@@ -380,15 +458,15 @@ fn engine_loop(
         // HAL can block opening an output as well as an input while the system
         // is asking about this capture route. Output-only plans never ask.
         let with_input = cfg!(target_os = "macos") && sources.iter().any(|s| matches!(s.target, Some(Target::Device(_))));
-        reopen(&mut sources, Side::Source, with_input, &opener, shared, tickets, &mut streams);
-        reopen(&mut monitors, Side::Monitor, with_input, &opener, shared, tickets, &mut streams);
+        reopen(&mut sources, Side::Source, with_input, rate, &opener, shared, tickets, &mut streams);
+        reopen(&mut monitors, Side::Monitor, with_input, rate, &opener, shared, tickets, &mut streams);
     }
     // Drop both live handles and any late open results before joining their
     // owners. No stream may outlive a completed engine shutdown.
     drop(sources);
     drop(monitors);
     drop(inbox);
-    for worker in streams {
+    for worker in streams.into_iter().chain(media_workers) {
         let _ = worker.join();
     }
 }
@@ -404,14 +482,18 @@ fn handle(
         Cmd::Configure(plan) => {
             *graph = plan.graph;
             let mut s = shared.lock().unwrap();
-            if s.scope != graph.scope {
+            let same_scope = s.scope == graph.scope;
+            if !same_scope {
                 s.scope = graph.scope;
                 s.telemetry = Default::default();
                 s.effect_errors.clear();
+                s.effect_levels.clear();
+                s.analyzers.clear();
+                s.latency = Default::default();
                 s.bus.clear();
             }
-            assign(sources, &mut s.sources, plan.sources);
-            assign(monitors, &mut s.monitors, plan.outputs);
+            assign(sources, &mut s.sources, plan.sources, same_scope);
+            assign(monitors, &mut s.monitors, plan.outputs, same_scope);
         }
         Cmd::Opened { side, index, ticket, result } => {
             let slots = match side {
@@ -445,6 +527,7 @@ fn handle(
                     info.sample_rate = Some(rt.sample_rate);
                     info.channels = Some(rt.channels);
                     info.buffer_frames = None;
+                    info.latency = None;
                     slot.seen = 0;
                     slot.silent = 0.0;
                     slot.retry = None;
@@ -460,13 +543,54 @@ fn handle(
     }
 }
 
-fn assign(slots: &mut Vec<Slot>, infos: &mut Vec<StreamInfo>, targets: Vec<Option<Target>>) {
+impl Target {
+    fn media_id(&self) -> Option<&str> {
+        match self { Self::MediaInput { id, .. } | Self::MediaOutput { id, .. } => Some(id), _ => None }
+    }
+}
+
+impl Slot {
+    fn channels(&self) -> usize {
+        match &self.target {
+            Some(Target::MediaInput { file, .. }) => file.channels,
+            Some(Target::MediaOutput { recorder, .. }) => recorder.channels,
+            _ => self.rt.as_ref().map_or(0, |rt| rt.channels),
+        }
+    }
+}
+
+fn assign(slots: &mut Vec<Slot>, infos: &mut Vec<StreamInfo>, targets: Vec<Option<Target>>, same_scope: bool) {
+    // Hardware callbacks address a fixed slot. Files have no device callback: reattach
+    // their running decoder/encoder by stable node ID when a preceding tile is removed.
+    let mut media = std::collections::HashMap::new();
+    for (slot, info) in slots.iter_mut().zip(infos.iter_mut()) {
+        if let Some(id) = slot.target.as_ref().and_then(Target::media_id).map(str::to_owned) {
+            let old = (std::mem::take(slot), std::mem::take(info));
+            if same_scope { media.insert(id, old); }
+        }
+    }
     slots.resize_with(targets.len(), Slot::default);
     infos.resize_with(targets.len(), StreamInfo::default);
     for ((slot, info), target) in slots.iter_mut().zip(infos).zip(targets) {
+        if let Some(old) = target.as_ref().and_then(Target::media_id).and_then(|id| media.remove(id)) {
+            (*slot, *info) = old;
+        }
         if slot.target != target {
+            if let (Some(Target::MediaInput { id: a, file: old }), Some(Target::MediaInput { id: b, file })) = (&slot.target, &target) {
+                if a == b && old.path == file.path && old.channels == file.channels && old.seek_serial == file.seek_serial && old.position_ms == file.position_ms {
+                    if let Some(endpoint) = &mut slot.media { endpoint.transport(file); }
+                    info.target = target.clone(); slot.target = target;
+                    continue;
+                }
+            }
             *slot = Slot { target: target.clone(), ..Default::default() };
             *info = StreamInfo { target, ..Default::default() };
+        } else if !same_scope {
+            slot.node_meter = PeakWindow::default();
+            slot.capture_meters.clear();
+            info.pending.fill(0.0);
+            info.levels.clear();
+            info.source_levels.clear();
         }
     }
 }
@@ -483,7 +607,7 @@ fn watch(slots: &mut [Slot], infos: &mut [StreamInfo], dt: f32) {
         slot.silent = if moved > 0 { 0.0 } else { slot.silent + dt };
         let gone = if info.state == StreamState::Failed {
             true
-        } else if slot.silent >= SILENT_LIMIT {
+        } else if slot.silent >= SILENT_LIMIT && !(cfg!(windows) && matches!(slot.target, Some(Target::System | Target::Application(_)))) {
             info.state = StreamState::Failed;
             info.error = "the device stopped delivering audio".to_owned();
             true
@@ -503,6 +627,7 @@ fn reopen(
     slots: &mut [Slot],
     side: Side,
     with_input: bool,
+    engine_rate: u32,
     opener: &Sender<Cmd>,
     shared: &Arc<Mutex<Shared>>,
     tickets: &AtomicU64,
@@ -510,7 +635,7 @@ fn reopen(
 ) {
     for (index, slot) in slots.iter_mut().enumerate() {
         let Some(target) = &slot.target else { continue };
-        if slot.rt.is_some() || slot.opening {
+        if target.media_id().is_some() || slot.rt.is_some() || slot.opening {
             continue;
         }
         if slot.retry.map_or(false, |at| Instant::now() < at) {
@@ -532,7 +657,7 @@ fn reopen(
         match thread::Builder::new()
             .name("audio-open".into())
             .spawn(move || {
-                let held = match open(side, &target, index, ticket, &shared, with_input) {
+                let held = match open(side, &target, index, ticket, &shared, with_input, engine_rate) {
                     Ok(Opened { stream, handle }) => {
                         let live = Arc::clone(&handle.live);
                         // The engine is told first. An answer that is not wanted
@@ -549,6 +674,21 @@ fn reopen(
                 // of what it was given; then it is closed here.
                 if let Some((stream, live)) = held {
                     while live.load(Ordering::Relaxed) {
+                        let failure = match &stream {
+                            DeviceStream::Network(s) => s.error(),
+                            #[cfg(any(windows, target_os="linux"))]
+                            DeviceStream::Native { _stream } => _stream.error(),
+                            _ => None,
+                        };
+                        if let Some(error) = failure {
+                            let mut state = shared.lock().unwrap();
+                            let list = match side { Side::Source => &mut state.sources, Side::Monitor => &mut state.monitors };
+                            if let Some(info) = list.get_mut(index).filter(|i| i.ticket == ticket) {
+                                info.state = StreamState::Failed;
+                                info.error = error;
+                            }
+                            break;
+                        }
                         thread::sleep(TICK);
                     }
                     drop(stream);
@@ -583,7 +723,7 @@ impl MixClock {
         let live_clock = self.capture.and_then(|(ticket, _, _)| sources.iter().enumerate()
             .find(|(_, slot)| slot.ticket == ticket && slot.rt.is_some()));
         let clock = live_clock.or_else(|| {
-            let mut assigned = sources.iter().enumerate().filter(|(_, s)| s.target.is_some());
+            let mut assigned = sources.iter().enumerate().filter(|(_, s)| s.target.as_ref().is_some_and(|t| t.media_id().is_none()));
             let first = assigned.next()?;
             assigned.next().is_none().then_some(first)
         });
@@ -600,7 +740,7 @@ impl MixClock {
             (*ticket, *written, *last) = (slot.ticket, buf.written, now);
         }
         let block = buf.block / buf.step;
-        let deadline = block / f64::from(ENGINE_RATE) + BUFFER_HEADROOM;
+        let deadline = buf.block / buf.writer_rate + BUFFER_HEADROOM;
         let frames = if now.duration_since(*last).as_secs_f64() > deadline || buf.jump || (buf.starved && buf.fade > 0.0) {
             // A missing callback must not freeze the graph or effect tails.
             // Normal reads fade to silence and count the loss once.
@@ -619,7 +759,6 @@ struct Mixer {
     widths: Vec<usize>,
     flow: flow::Flow,
     telemetry: telemetry::Telemetry,
-    bus_peak: Vec<f32>,
     playback: Vec<f32>,
     source_drop: Vec<u64>,
     mon_peak: Vec<Vec<f32>>,
@@ -631,7 +770,7 @@ fn mix(sources: &[Slot], monitors: &[Slot], graph: &Graph, mixer: &mut Mixer, fr
     mixer.offsets.clear();
     mixer.widths.clear();
     for slot in sources {
-        let channels = slot.rt.as_ref().map_or(0, |rt| rt.channels);
+        let channels = slot.channels();
         mixer.offsets.push(stride);
         mixer.widths.push(channels);
         stride += channels;
@@ -641,8 +780,12 @@ fn mix(sources: &[Slot], monitors: &[Slot], graph: &Graph, mixer: &mut Mixer, fr
     mixer.source_drop.clear();
     mixer.source_drop.resize(sources.len(), 0);
     for (index, slot) in sources.iter().enumerate() {
-        let Some(rt) = &slot.rt else { continue; };
         let from = mixer.offsets[index];
+        if let Some(file) = &slot.media {
+            if frames > 0 { file.read(&mut mixer.inputs[from..], stride, frames); }
+            continue;
+        }
+        let Some(rt) = &slot.rt else { continue; };
         let mut buffer = rt.buf.lock().unwrap();
         if pace.is_some_and(|clock| clock.source == index) {
             buffer.drift = 0.0;
@@ -650,7 +793,7 @@ fn mix(sources: &[Slot], monitors: &[Slot], graph: &Graph, mixer: &mut Mixer, fr
         } else {
             buffer.wake_mixer = None;
             buffer.peer = pace.map_or(PeerBlock::None, |clock| PeerBlock::Reads(clock.block * buffer.step));
-            buffer.steer(if pace.is_some() { frames as f32 / ENGINE_RATE } else { dt });
+            buffer.steer(if pace.is_some() { frames as f32 / mixer.flow.rate() as f32 } else { dt });
         }
         if frames > 0 { buffer.read(&mut mixer.inputs[from..], frames, stride); }
         mixer.source_drop[index] = buffer.dropouts;
@@ -661,16 +804,7 @@ fn mix(sources: &[Slot], monitors: &[Slot], graph: &Graph, mixer: &mut Mixer, fr
     let input = flow::Input { samples: &mixer.inputs, stride, offsets: &mixer.offsets, widths: &mixer.widths };
     mixer.flow.prepare(graph, monitors.len());
     mixer.flow.render(graph, &input, frames);
-    let width = graph.out_channels.max(1);
-    let bus = mixer.flow.bus();
-    mixer.bus_peak.clear();
-    mixer.bus_peak.resize(width, 0.0);
-    for frame in bus.chunks_exact(width) {
-        for (peak, sample) in mixer.bus_peak.iter_mut().zip(frame) {
-            *peak = peak.max((sample * graph.master).abs());
-        }
-    }
-    mixer.telemetry.record(graph.scope, bus, width, graph.master);
+    mixer.telemetry.record(graph.scope, mixer.flow.bus(), graph.out_channels, graph.master, frames);
 
     mixer.mon_peak.resize_with(monitors.len(), Vec::new);
     mixer.mon_drop.resize(monitors.len(), 0);
@@ -678,17 +812,20 @@ fn mix(sources: &[Slot], monitors: &[Slot], graph: &Graph, mixer: &mut Mixer, fr
         let peaks = &mut mixer.mon_peak[index];
         peaks.clear();
         mixer.mon_drop[index] = 0;
-        let Some(rt) = &slot.rt else { continue; };
+        let channels = slot.channels();
+        if channels == 0 { continue; }
         mixer.playback.clear();
-        mixer.playback.resize(frames * rt.channels, 0.0);
-        mixer.flow.monitor(graph, &input, index, rt.channels, &mut mixer.playback);
-        peaks.resize(rt.channels, 0.0);
-        for frame in mixer.playback.chunks_exact_mut(rt.channels) {
+        mixer.playback.resize(frames * channels, 0.0);
+        mixer.flow.monitor(graph, &input, index, channels, &mut mixer.playback);
+        peaks.resize(channels, 0.0);
+        for frame in mixer.playback.chunks_exact_mut(channels) {
             for (peak, sample) in peaks.iter_mut().zip(frame) {
                 if !sample.is_finite() { *sample = 0.0; }
                 *peak = peak.max(sample.abs());
             }
         }
+        if let Some(recorder) = &slot.media { recorder.write(&mixer.playback); continue; }
+        let Some(rt) = &slot.rt else { continue; };
         let mut buffer = rt.buf.lock().unwrap();
         // A device clock is identified by the endpoint, never merely by an
         // equal nominal rate. App taps and other devices may drift apart.
@@ -713,64 +850,43 @@ struct Meter {
     age: f32,
 }
 
+/// Each channel retains the largest sample across *all* mixer blocks until
+/// the next report. Neither a quiet block nor an empty capture tick erases it.
 #[derive(Default)]
-struct Meters {
-    sources: Vec<Vec<Meter>>,
-    bus: Vec<Meter>,
-    monitors: Vec<Vec<Meter>>,
+struct PeakWindow {
+    peaks: Vec<f32>,
+    meters: Vec<Meter>,
 }
 
-impl Meters {
-    fn step(
-        &mut self,
-        s: &mut Shared,
-        bus_peak: &[f32],
-        sources: &[Slot],
-        monitors: &[Slot],
-        outs: usize,
-        dt: f32,
-    ) {
-        self.sources.resize(s.sources.len(), Vec::new());
-        self.monitors.resize(s.monitors.len(), Vec::new());
-        self.bus.resize(outs, Meter::default());
-        s.bus.resize(outs, Level::default());
-        for ((meter, level), peak) in self.bus.iter_mut().zip(&mut s.bus).zip(bus_peak) {
-            step_meter(meter, *peak, dt);
-            *level = meter.level;
+impl PeakWindow {
+    fn observe(&mut self, samples: &[f32], stride: usize, offset: usize, width: usize, gain: f32) {
+        self.peaks.resize(width, 0.0);
+        if width == 0 || gain == 0.0 { return; }
+        for frame in samples.chunks_exact(stride) {
+            for (peak, &v) in self.peaks.iter_mut().zip(&frame[offset..]) {
+                if v.is_finite() { *peak = peak.max((v * gain).abs()); }
+            }
         }
-        step_side(
-            &mut self.sources,
-            &mut s.sources,
-            sources.iter().map(|slot| slot.rt.is_some()),
-            dt,
-        );
-        step_side(
-            &mut self.monitors,
-            &mut s.monitors,
-            monitors.iter().map(|slot| slot.rt.is_some()),
-            dt,
-        );
+    }
+
+    fn publish(&mut self, dt: f32, levels: &mut Vec<Level>) {
+        self.meters.resize(self.peaks.len(), Meter::default());
+        levels.clear();
+        levels.extend(self.meters.iter_mut().zip(&mut self.peaks).map(|(meter, peak)| {
+            step_meter(meter, std::mem::take(peak), dt);
+            meter.level
+        }));
     }
 }
 
-fn step_side(
-    meters: &mut [Vec<Meter>],
-    infos: &mut [StreamInfo],
-    live: impl Iterator<Item = bool>,
-    dt: f32,
-) {
-    for ((meter, info), live) in meters.iter_mut().zip(infos).zip(live) {
-        meter.resize(info.pending.len(), Meter::default());
-        info.levels.resize(info.pending.len(), Level::default());
-        for ((meter, level), peak) in meter.iter_mut().zip(&mut info.levels).zip(&mut info.pending) {
-            if live {
-                step_meter(meter, *peak, dt);
-            } else {
-                *meter = Meter::default();
-            }
-            *level = meter.level;
-            *peak = 0.0;
-        }
+fn step_capture(slot: &mut Slot, info: &mut StreamInfo, dt: f32) {
+    slot.capture_meters.resize(info.pending.len(), Meter::default());
+    info.levels.resize(info.pending.len(), Level::default());
+    for ((meter, level), peak) in slot.capture_meters.iter_mut().zip(&mut info.levels).zip(&mut info.pending) {
+        if slot.rt.is_some() || slot.media.is_some() { step_meter(meter, *peak, dt); }
+        else { *meter = Meter::default(); }
+        *level = meter.level;
+        *peak = 0.0;
     }
 }
 
@@ -886,6 +1002,7 @@ struct Elastic {
     /// of taps be read without wrapping.
     chans: Vec<Vec<f32>>,
     kernel: Kernel,
+    writer_rate: f64,
     /// How many frames the writer has written.
     written: u64,
     /// Where the reader is, counted in frames of the writer.
@@ -914,6 +1031,14 @@ struct Elastic {
 }
 
 impl Elastic {
+    fn latency(&self) -> Option<latency::StreamBuffer> {
+        (self.block > 0.0).then(|| latency::StreamBuffer {
+            callback_ms:self.block * 1000.0 / self.writer_rate,
+            ring_ms:self.depth(0.5) * 1000.0 / self.writer_rate,
+            lookahead_ms:(AHEAD + 1) as f64 * 1000.0 / self.writer_rate,
+            ..Default::default()
+        })
+    }
     /// `step` is the rate of the writer over the rate of the reader;
     /// `writer_rate` is the rate of the writer.
     fn new(channels: usize, step: f64, writer_rate: f64) -> Self {
@@ -921,6 +1046,7 @@ impl Elastic {
         Self {
             chans: vec![vec![0.0; 2 * CAP]; channels],
             kernel: Kernel::new(0.5 / step),
+            writer_rate,
             written: 0,
             pos: BEHIND as f64,
             step,
@@ -969,7 +1095,7 @@ impl Elastic {
     fn ready_frames(&self) -> usize {
         // At a fractional position the kernel uses floor(pos) + AHEAD, so
         // every position strictly below `written - AHEAD` is readable.
-        (((self.written as f64 - AHEAD as f64 - self.pos) / self.step).ceil() as usize).min(MAX_TICK_FRAMES)
+        (((self.written as f64 - AHEAD as f64 - self.pos) / self.step).ceil() as usize).min((self.writer_rate / self.step) as usize / 4)
     }
 
     fn push(&mut self, frame: &[f32]) {
@@ -1053,7 +1179,7 @@ impl Elastic {
 
     fn playback(&mut self, samples: &mut [f32], frames: usize, width: usize) {
         self.observe_callback(frames, Side::Monitor);
-        self.steer((frames as f64 * self.step / f64::from(ENGINE_RATE)) as f32);
+        self.steer((frames as f64 * self.step / self.writer_rate) as f32);
         self.read(samples, frames, width);
     }
 
@@ -1142,7 +1268,6 @@ impl Tap {
         self.report(frames);
     }
 
-    #[cfg(target_os = "macos")]
     fn playback_samples(&mut self, output: &mut [f32]) {
         let mut buf = self.buf.lock().unwrap();
         let width = buf.width();
@@ -1255,30 +1380,35 @@ fn from_f32(format: SampleFormat, data: &mut cpal::Data, from: &[f32]) {
     }
 }
 
-fn open(side: Side, target: &Target, index: usize, ticket: u64, shared: &Arc<Mutex<Shared>>, _with_input: bool) -> Result<Opened, String> {
+fn open(side: Side, target: &Target, index: usize, ticket: u64, shared: &Arc<Mutex<Shared>>, _with_input: bool, engine_rate: u32) -> Result<Opened, String> {
     match target {
         Target::Device(id) => {
+            let id = id.parse().map_err(|_| "Invalid audio device ID".to_owned())?;
             #[cfg(target_os = "macos")]
             if _with_input { crate::virtual_audio::input_permission(side == Side::Source)?; }
-            let id = id.parse().map_err(|_| "Invalid audio device ID".to_owned())?;
             let device = cpal::default_host().device_by_id(&id)
                 .ok_or_else(|| "Reconnect this audio device or choose another one.".to_owned())?;
             match side {
-                Side::Source => open_input(&device, index, ticket, shared),
-                Side::Monitor => open_output(&device, index, ticket, shared),
+                Side::Source => open_input(&device, index, ticket, shared, engine_rate),
+                Side::Monitor => open_output(&device, index, ticket, shared, engine_rate),
             }
         }
-        #[cfg(target_os = "macos")]
-        Target::Application(_) | Target::Virtual { .. } => open_native(side, target, index, ticket, shared),
-        #[cfg(not(target_os = "macos"))]
-        _ => Err("Virtual and application audio require macOS.".to_owned()),
+        Target::Network {..} => open_callback_stream(side,target,index,ticket,shared,engine_rate),
+        Target::MediaInput { .. } | Target::MediaOutput { .. } => unreachable!("media has no device stream"),
+        #[cfg(any(windows, target_os="macos", target_os="linux"))]
+        Target::System | Target::Application(_) => open_callback_stream(side, target, index, ticket, shared, engine_rate),
+        #[cfg(any(target_os="macos", target_os="linux"))]
+        Target::Virtual { .. } => open_callback_stream(side, target, index, ticket, shared, engine_rate),
+        #[cfg(not(any(target_os="macos", target_os="linux")))]
+        _ => Err("当前平台无法发布自定义系统端点。".into()),
     }
 }
 
-#[cfg(target_os = "macos")]
-fn open_native(side: Side, target: &Target, index: usize, ticket: u64, shared: &Arc<Mutex<Shared>>) -> Result<Opened, String> {
+fn open_callback_stream(side: Side, target: &Target, index: usize, ticket: u64, shared: &Arc<Mutex<Shared>>, engine_rate:u32) -> Result<Opened, String> {
+    #[cfg(any(windows, target_os="macos", target_os="linux"))]
     use crate::virtual_audio::Stream;
     let channels = match target {
+        Target::Network { settings, .. } => settings.channels,
         Target::Virtual { channels, .. } => *channels,
         _ => 2,
     };
@@ -1301,27 +1431,36 @@ fn open_native(side: Side, target: &Target, index: usize, ticket: u64, shared: &
         }
     };
     let (stream, rate) = match target {
-        Target::Application(bundle_id) => Stream::application(bundle_id, on_frames)?,
-        Target::Virtual { id, format, .. } => (
-            Stream::bridge(*id, side == Side::Source, channels, *format, on_frames)?,
-            format.sample_rate,
-        ),
-        Target::Device(_) => unreachable!(),
+        Target::Network { settings, .. } => {
+            let dir = if side == Side::Source {network::Direction::Receive} else {network::Direction::Send};
+            let (s,_,rate)=network::try_open(settings,dir,on_frames)?; (DeviceStream::Network(s),rate)
+        }
+        #[cfg(any(windows, target_os="macos", target_os="linux"))]
+        other => {
+            let (stream, rate) = match other {
+                Target::System => Stream::system(on_frames)?, Target::Application(id) => Stream::application(id,on_frames)?,
+                #[cfg(any(target_os="macos", target_os="linux"))]
+                Target::Virtual {id,format,..} => (Stream::bridge(*id,side==Side::Source,channels,*format,on_frames)?,format.sample_rate), _=>unreachable!(),
+            }; (DeviceStream::Native {_stream:stream},rate)
+        }
+        #[cfg(not(any(windows, target_os="macos", target_os="linux")))]
+        _ => unreachable!(),
     };
+    let network_buffer = match &stream { DeviceStream::Network(stream) => Some(stream.buffer_observer()), _ => None };
     let (from, to) = match side {
-        Side::Source => (f64::from(rate), f64::from(ENGINE_RATE)),
-        Side::Monitor => (f64::from(ENGINE_RATE), f64::from(rate)),
+        Side::Source => (f64::from(rate), f64::from(engine_rate)),
+        Side::Monitor => (f64::from(engine_rate), f64::from(rate)),
     };
     let buf = Arc::new(Mutex::new(Elastic::new(channels, from / to, from)));
     let live = Arc::new(AtomicBool::new(true));
     *tap.lock().unwrap() = Some(Tap::new(&buf, shared, side, index, ticket, &live));
-    Ok(Opened { stream: DeviceStream::Native { _stream: stream }, handle: Handle {
-        buf, channels, sample_rate: rate,
+    Ok(Opened { stream, handle: Handle {
+        buf, channels, sample_rate: rate, network_buffer,
         live,
     } })
 }
 
-fn open_input(device: &Device, index: usize, ticket: u64, shared: &Arc<Mutex<Shared>>) -> Result<Opened, String> {
+fn open_input(device: &Device, index: usize, ticket: u64, shared: &Arc<Mutex<Shared>>, engine_rate:u32) -> Result<Opened, String> {
     let supported = device.default_input_config().map_err(|err| err.to_string())?;
     let rate = f64::from(supported.sample_rate());
     let format = supported.sample_format();
@@ -1330,7 +1469,7 @@ fn open_input(device: &Device, index: usize, ticket: u64, shared: &Arc<Mutex<Sha
 
     let buf = Arc::new(Mutex::new(Elastic::new(
         channels,
-        rate / f64::from(ENGINE_RATE),
+        rate / f64::from(engine_rate),
         rate,
     )));
     let live = Arc::new(AtomicBool::new(true));
@@ -1352,12 +1491,13 @@ fn open_input(device: &Device, index: usize, ticket: u64, shared: &Arc<Mutex<Sha
             buf,
             channels,
             sample_rate: rate as u32,
+            network_buffer: None,
             live,
         },
     })
 }
 
-fn open_output(device: &Device, index: usize, ticket: u64, shared: &Arc<Mutex<Shared>>) -> Result<Opened, String> {
+fn open_output(device: &Device, index: usize, ticket: u64, shared: &Arc<Mutex<Shared>>, engine_rate:u32) -> Result<Opened, String> {
     let supported = device.default_output_config().map_err(|err| err.to_string())?;
     let rate = f64::from(supported.sample_rate());
     let format = supported.sample_format();
@@ -1366,8 +1506,8 @@ fn open_output(device: &Device, index: usize, ticket: u64, shared: &Arc<Mutex<Sh
 
     let buf = Arc::new(Mutex::new(Elastic::new(
         channels,
-        f64::from(ENGINE_RATE) / rate,
-        f64::from(ENGINE_RATE),
+        f64::from(engine_rate) / rate,
+        f64::from(engine_rate),
     )));
     let live = Arc::new(AtomicBool::new(true));
     let tap = Arc::new(Mutex::new(Tap::new(&buf, shared, Side::Monitor, index, ticket, &live)));
@@ -1388,6 +1528,7 @@ fn open_output(device: &Device, index: usize, ticket: u64, shared: &Arc<Mutex<Sh
             buf,
             channels,
             sample_rate: rate as u32,
+            network_buffer: None,
             live,
         },
     })
@@ -1463,7 +1604,7 @@ mod tests {
         let live = Arc::new(AtomicBool::new(true));
         let mut tap = Tap::new(&buf, &shared, Side::Source, 0, 0, &live);
         handle(Cmd::Opened { side: Side::Source, index: 0, ticket: 0, result: Ok(Handle {
-            buf, live, channels: 2, sample_rate: 48_000,
+            buf, live, channels: 2, sample_rate: 48_000, network_buffer: None,
         }) }, &mut graph, &mut inputs, &mut outputs, &shared);
         assert_eq!(shared.lock().unwrap().sources[0].buffer_frames, None);
         // The first counter update misses the lock. The next one must carry
@@ -1572,6 +1713,7 @@ mod tests {
                     buf: Arc::new(Mutex::new(buf)),
                     channels: 2,
                     sample_rate: rate as u32,
+                    network_buffer: None,
                     live: Arc::new(AtomicBool::new(true)),
                 }),
                 ..Slot::default()
@@ -1598,7 +1740,9 @@ mod tests {
         let frames = 640;
         let mut mixer = Mixer::default();
         mix(&sources, &monitors, &graph, &mut mixer, frames, 0.0, None);
-        assert!((mixer.bus_peak[0] - 0.5).abs() < 0.001);
+        let mut report = Shared::default();
+        mixer.flow.publish_levels(&mut report, 0.032);
+        assert!((report.bus[0].peak - 0.5).abs() < 0.001);
         let start = 3200.0 - source.buf.lock().unwrap().depth(1.0);
         for (monitor, channel, gain) in [(0, 1, 0.4), (2, 0, 0.5)] {
             let buffer = monitors[monitor].rt.as_ref().unwrap().buf.lock().unwrap();

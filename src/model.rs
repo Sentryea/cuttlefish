@@ -1,12 +1,19 @@
 //! The routing model: devices, channels, wires and the rules that fill them.
 
-use crate::audio::{self, DeviceInfo, Target};
+use crate::audio::{self, media, DeviceInfo, Target};
 pub use crate::profile::{Endpoint, Wire};
-use crate::profile::{self, Effect, EffectKind, Node, Placement};
+use crate::profile::{self, Effect, EffectKind, Node, Placement, PluginNode, PluginRuntime, PluginTarget};
 use crate::virtual_audio::Format;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::ops::{Deref, DerefMut};
 use std::path::PathBuf;
+
+pub fn default_rate() -> u32 { 44_100 }
+pub fn valid_rate(rate: u32) -> bool { (44_100..=192_000).contains(&rate) }
+/// Persist linear amplitude for compatibility; the interface displays dB.
+pub fn valid_gain(gain: f32) -> bool { gain.is_finite() && (0.0..=15.848_932).contains(&gain) }
+fn legacy_bus() -> bool { true }
 
 pub const MAX_DEVICES: usize = 16;
 pub const MAX_PROFILES: usize = 64;
@@ -28,6 +35,9 @@ pub enum SourceKind {
     /// Audio sent by other apps to this board's system output.
     PassThru,
     Application,
+    System,
+    File,
+    Network,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -57,6 +67,34 @@ pub struct Monitor {
     pub format: String,
 }
 
+#[derive(Clone, Copy)]
+pub enum DeviceSlot { Input, Application, Output }
+
+/// The fields replaced by a device selection. Faders, transport and canvas
+/// coordinates belong to the tile and survive a change of endpoint.
+struct DeviceChoice {
+    id: String,
+    name: String,
+    channels: usize,
+    format: String,
+}
+
+impl DeviceChoice {
+    fn physical(d: &DeviceInfo) -> Self {
+        Self { id: d.id.clone(), name: d.name.clone(), channels: d.channels.max(1),
+            format: format_line(d.sample_rate, d.channels) }
+    }
+
+    fn application(id: &str, name: &str) -> Self {
+        Self { id: id.into(), name: name.into(), channels: 2, format: "Application Audio".into() }
+    }
+
+    fn virtual_device(d: &VirtualDevice) -> Self {
+        Self { id: d.io_uid(), name: d.name.clone(), channels: d.channels,
+            format: format_line(d.format.sample_rate, d.channels) }
+    }
+}
+
 /// OS-facing identity and format. A profile can change without renaming the endpoint.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct VirtualDevice {
@@ -67,22 +105,52 @@ pub struct VirtualDevice {
     pub format: Format,
 }
 
+// A graph device UID, separate from the public OS endpoint and from CPAL's host IDs.
+const VIRTUAL_IO_PREFIX: &str = "cuttlefish:virtual:";
+
+pub fn virtual_io_id(uid: &str) -> Option<u64> {
+    uid.strip_prefix(VIRTUAL_IO_PREFIX)?.parse().ok()
+}
+
+impl VirtualDevice {
+    pub fn io_uid(&self) -> String { format!("{VIRTUAL_IO_PREFIX}{}", self.id) }
+
+    fn target(&self) -> Target {
+        Target::Virtual { id: self.id, channels: self.channels, format: self.format }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Profile {
+    #[serde(default = "default_rate")]
+    pub sample_rate: u32,
     pub id: u64,
     pub name: String,
     pub enabled: bool,
     #[serde(default)]
     pub device_id: Option<u64>,
+    #[serde(default = "legacy_bus")]
+    pub bus_present: bool,
     pub volume: f32,
     pub muted: bool,
     pub sources: Vec<Source>,
     pub monitors: Vec<Monitor>,
+    /// Unbound I/O tiles use the same positional addresses as wires and placements.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending: Vec<Node>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub files: BTreeMap<String, media::MediaInput>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub recorders: BTreeMap<String, media::MediaOutput>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub network: BTreeMap<String, audio::network::Settings>,
     pub out_channels: usize,
     pub out_names: Vec<String>,
     pub wires: Vec<Wire>,
     #[serde(default)]
     pub effects: Vec<Effect>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub plugins: Vec<PluginNode>,
     #[serde(default)]
     pub placements: Vec<Placement>,
 }
@@ -94,6 +162,7 @@ pub enum Selection {
     Monitor(usize),
     Bus,
     Effect(u64),
+    Plugin(u64),
 }
 
 #[derive(Clone)]
@@ -127,46 +196,78 @@ impl DerefMut for Model {
 impl Profile {
     fn new(id: u64, name: String) -> Self {
         Self {
-            id, name, enabled: false, device_id: None, volume: 1.0, muted: false,
-            sources: Vec::new(), monitors: Vec::new(), out_channels: 2,
+            id, name, sample_rate: default_rate(), enabled: false, device_id: None, bus_present: false,
+            volume: 1.0, muted: false, pending: Vec::new(),
+            sources: Vec::new(), monitors: Vec::new(), files: BTreeMap::new(), recorders: BTreeMap::new(), network:BTreeMap::new(), out_channels: 2,
             out_names: default_channel_names(2), wires: Vec::new(),
             effects: Vec::new(), placements: Vec::new(),
+            plugins: Vec::new(),
         }
     }
 
-    pub fn plan(&self, published: Option<&VirtualDevice>) -> audio::Plan {
-        let bridge = published.map(|device| Target::Virtual {
-            id: device.id, channels: device.channels, format: device.format,
-        });
-        let sources: Vec<_> = self.sources.iter().map(|source| {
-            if !source.enabled { return None; }
+    pub fn plan<'a>(&self, published: impl Fn(u64) -> Option<&'a VirtualDevice>) -> audio::Plan {
+        let bridge = |id| published(id).map(VirtualDevice::target);
+        let device_target = |uid: &str| match virtual_io_id(uid) {
+            Some(id) => bridge(id),
+            None => Some(Target::Device(uid.to_owned())),
+        };
+        let sources: Vec<_> = self.sources.iter().enumerate().map(|(i, source)| {
+            if !source.enabled || self.pending.contains(&Node::Source(i)) { return None; }
             match source.kind {
-                SourceKind::Device => Some(Target::Device(source.id.clone())),
+                SourceKind::Device => device_target(&source.id),
                 SourceKind::Application => Some(Target::Application(source.id.clone())),
-                SourceKind::PassThru => bridge.clone(),
+                SourceKind::PassThru => self.device_id.and_then(bridge),
+                SourceKind::System => Some(Target::System),
+                SourceKind::Network => self.network.get(&source.id).map(|s| Target::Network { id:source.id.clone(),settings:s.clone() }),
+                SourceKind::File => self.files.get(&source.id).map(|file| Target::MediaInput { id: source.id.clone(), file: file.clone() }),
             }
         }).collect();
-        let mut outputs: Vec<_> = self.monitors.iter().map(|monitor| {
-            monitor.enabled.then(|| Target::Device(monitor.id.clone()))
+        let outputs: Vec<_> = self.monitors.iter().enumerate().map(|(i, monitor)| {
+            if !monitor.enabled || self.pending.contains(&Node::Monitor(i)) { return None; }
+            if let Some(recorder) = self.recorders.get(&monitor.id) {
+                return Some(Target::MediaOutput { id: monitor.id.clone(), recorder: recorder.clone() });
+            }
+            if let Some(settings) = self.network.get(&monitor.id) {
+                return Some(Target::Network { id: monitor.id.clone(), settings: settings.clone() });
+            }
+            device_target(&monitor.id)
         }).collect();
-        let mut graph = audio::Graph {
+        let bus_gain = if self.muted { 0.0 } else { self.volume };
+        let graph = audio::Graph {
             scope: self.id,
-            master: if self.enabled && !self.muted { self.volume } else { 0.0 },
-            out_channels: self.out_channels,
+            master: if !self.enabled { 0.0 } else if self.bus_present { bus_gain } else { 1.0 },
+            out_channels: if self.bus_present { self.out_channels } else { 0 },
             source_gain: self.sources.iter().map(|s| if s.enabled && !s.muted { s.volume } else { 0.0 }).collect(),
             monitor_gain: self.monitors.iter().map(|m| if m.enabled && !m.muted { m.volume } else { 0.0 }).collect(),
             effects: self.effects.clone(),
             wires: self.wires.clone(),
         };
-        if let Some(bridge) = bridge {
-            let monitor = outputs.len();
-            outputs.push(Some(bridge));
-            graph.monitor_gain.push(1.0);
-            graph.wires.extend((0..self.out_channels).map(|channel| Wire {
+        let mut plan = audio::Plan { graph, sources, outputs };
+        crate::plugins::nodes::compile(self, &mut plan, bridge);
+        if let Some(bridge) = self.device_id.and_then(bridge) {
+            let monitor = plan.outputs.len();
+            plan.outputs.push(Some(bridge));
+            plan.graph.monitor_gain.push(1.0);
+            plan.graph.wires.extend((0..self.out_channels).map(|channel| Wire {
                 from: Endpoint::Output { channel }, to: Endpoint::Monitor { device: monitor, channel },
             }));
         }
-        audio::Plan { graph, sources, outputs }
+        plan
+    }
+
+    pub fn valid_media(&self) -> bool {
+        self.sources.iter().all(|s| match s.kind {
+            SourceKind::Network => self.network.get(&s.id).is_some_and(|n| n.channels == s.channels),
+            SourceKind::System => s.channels == 2,
+            SourceKind::File => self.files.get(&s.id).is_some_and(|file| file.valid() && file.channels == s.channels),
+            _ => true,
+        }) && self.network.iter().all(|(id,n)| {
+            let inputs=self.sources.iter().filter(|s|s.kind==SourceKind::Network && &s.id==id).count();
+            let outputs=self.monitors.iter().filter(|m|&m.id==id && m.channels==n.channels).count();
+            !self.recorders.contains_key(id) && inputs+outputs==1 && n.validate(if inputs==1 {audio::network::Direction::Receive} else {audio::network::Direction::Send}).is_ok()
+        }) && self.files.keys().all(|id| self.sources.iter().filter(|s| s.kind == SourceKind::File && &s.id == id).count() == 1)
+            && self.recorders.iter().all(|(id, r)| r.valid() && self.monitors.iter().filter(|m| &m.id == id).count() == 1
+                && self.monitors.iter().any(|m| &m.id == id && m.channels == r.channels))
     }
 
     pub fn valid_endpoint(&self, endpoint: Endpoint) -> bool {
@@ -174,8 +275,14 @@ impl Profile {
         match endpoint.node() {
             Node::Source(device) => self.sources.get(device).is_some_and(|s| channel < s.channels),
             Node::Monitor(device) => self.monitors.get(device).is_some_and(|m| channel < m.channels),
-            Node::Bus => channel < self.out_channels,
-            Node::Effect(id) => self.effects.iter().any(|e| e.id == id && channel < e.channels),
+            Node::Bus => self.bus_present && channel < self.out_channels,
+            Node::Effect(id) => self.effects.iter().any(|e| e.id == id && (channel < e.channels ||
+                (channel == e.channels && matches!(endpoint, Endpoint::EffectIn { .. }) && matches!(&e.kind, EffectKind::Builtin(s) if s.accepts_sidechain())))),
+            Node::Plugin(id) => self.plugins.iter().find(|p| p.id == id).is_some_and(|p| match endpoint {
+                Endpoint::PluginIn { .. } => channel < p.input_channels,
+                Endpoint::PluginOut { .. } => channel < p.output_channels,
+                _ => false,
+            }),
         }
     }
 
@@ -183,8 +290,30 @@ impl Profile {
         match node {
             Node::Source(i) => i < self.sources.len(),
             Node::Monitor(i) => i < self.monitors.len(),
-            Node::Bus => true,
+            Node::Bus => self.bus_present,
             Node::Effect(id) => self.effects.iter().any(|e| e.id == id),
+            Node::Plugin(id) => self.plugins.iter().any(|p| p.id == id),
+        }
+    }
+
+    pub fn device_slot(&self, node: Node) -> Option<DeviceSlot> {
+        match node {
+            Node::Plugin(id) => match self.plugins.iter().find(|p| p.id == id)?.runtime {
+                PluginRuntime::DeviceInput => Some(DeviceSlot::Input),
+                PluginRuntime::DeviceOutput => Some(DeviceSlot::Output),
+                PluginRuntime::ApplicationInput => Some(DeviceSlot::Application),
+                _ => None,
+            },
+            Node::Source(i) => match self.sources.get(i)?.kind {
+                SourceKind::Device => Some(DeviceSlot::Input),
+                SourceKind::Application => Some(DeviceSlot::Application),
+                _ => None,
+            },
+            Node::Monitor(i) => {
+                let id = &self.monitors.get(i)?.id;
+                (!self.recorders.contains_key(id) && !self.network.contains_key(id)).then_some(DeviceSlot::Output)
+            }
+            _ => None,
         }
     }
 
@@ -200,11 +329,8 @@ impl Profile {
 
 impl Model {
     pub fn new() -> Self {
-        let mut profile = Profile::new(1, "cuttlefish".to_owned());
-        profile.enabled = true;
-        profile.device_id = Some(1);
         Self {
-            profiles: vec![profile],
+            profiles: vec![Profile::new(1, "cuttlefish".to_owned())],
             devices: vec![VirtualDevice { id: 1, name: "cuttlefish".to_owned(), enabled: true,
                 channels: 2, format: Format::default() }],
             active: 0,
@@ -233,7 +359,7 @@ impl Model {
             return false;
         }
         self.wires.push(Wire { from, to });
-        if profile::execution_order(&self.effects, &self.wires).is_none() {
+        if profile::execution_order_with_plugins(&self.effects, &self.plugins, &self.wires).is_none() {
             self.wires.pop();
             return false;
         }
@@ -265,6 +391,7 @@ impl Model {
     /// single channel is the one exception, it is sent to the first two bus
     /// channels, so a mono microphone feeds both sides of a stereo bus.
     pub fn auto_map_source(&mut self, device: usize) {
+        if !self.bus_present { return; }
         let Some(src) = self.sources.get(device) else { return };
         let count = src.channels.max(1);
         let out = self.out_channels.max(1);
@@ -292,6 +419,7 @@ impl Model {
     /// of the two channel counts. There is no special case for a mono device
     /// on this side.
     pub fn auto_map_monitor(&mut self, device: usize) {
+        if !self.bus_present { return; }
         let Some(mon) = self.monitors.get(device) else { return };
         let count = mon.channels.max(1);
         let out = self.out_channels.max(1);
@@ -316,20 +444,162 @@ impl Model {
         self.sources.iter().any(|source| source.kind == kind && source.id == id)
     }
 
+    #[cfg(test)]
     pub fn add_source(&mut self, device: &DeviceInfo, enabled: bool) -> bool {
-        self.add_source_tile(Source {
-            name: device.name.clone(), id: device.id.clone(), kind: SourceKind::Device,
-            enabled, channels: device.channels.max(1), volume: NEW_TILE_VOLUME,
-            muted: false, options_open: false, format: format_line(device.sample_rate, device.channels),
-        })
+        self.insert_io(DeviceSlot::Input, DeviceChoice::physical(device), enabled, NEW_TILE_VOLUME, false).is_ok()
     }
 
     pub fn add_application(&mut self, id: &str, name: &str) -> bool {
+        self.insert_io(DeviceSlot::Application, DeviceChoice::application(id, name), true, NEW_TILE_VOLUME, false).is_ok()
+    }
+
+    fn lookup_io(&self, slot: DeviceSlot, uid: &str, apps: &[crate::virtual_audio::Application]) -> Result<DeviceChoice, String> {
+        if !matches!(slot, DeviceSlot::Application) {
+            if let Some(id) = virtual_io_id(uid) {
+                if !cfg!(any(target_os = "macos", target_os = "linux")) {
+                    return Err("此平台请在系统设备列表选择音频端点。".into());
+                }
+                return self.devices.iter().find(|d| d.id == id).map(DeviceChoice::virtual_device)
+                    .ok_or_else(|| "虚拟设备已移除，请选择其他设备。".into());
+            }
+        }
+        match slot {
+            DeviceSlot::Input => self.available_sources.iter().find(|d| d.id == uid).map(DeviceChoice::physical)
+                .ok_or_else(|| "输入设备不存在，请刷新设备列表。".into()),
+            DeviceSlot::Output => self.available_monitors.iter().find(|d| d.id == uid).map(DeviceChoice::physical)
+                .ok_or_else(|| "监听设备不存在，请刷新设备列表。".into()),
+            DeviceSlot::Application => apps.iter().find(|a| a.id == uid).map(|a| DeviceChoice::application(&a.id, &a.name))
+                .ok_or_else(|| "应用不存在，请刷新设备列表。".into()),
+        }
+    }
+
+    pub fn add_io(&mut self, slot: DeviceSlot, uid: Option<&str>, apps: &[crate::virtual_audio::Application]) -> Result<Node, String> {
+        if let Some(uid) = uid {
+            let choice = self.lookup_io(slot, uid, apps)?;
+            return self.insert_io(slot, choice, true, NEW_TILE_VOLUME, false);
+        }
+        let name = match slot {
+            DeviceSlot::Input => "音频输入", DeviceSlot::Application => "应用音频", DeviceSlot::Output => "音频输出",
+        };
+        let id = format!("pending-{}", self.allocate_id().ok_or("节点编号已用尽。")?);
+        let choice = DeviceChoice { id, name: name.into(), channels: 2, format: "".into() };
+        let node = self.insert_io(slot, choice, true, NEW_TILE_VOLUME, false)?;
+        self.pending.push(node);
+        Ok(node)
+    }
+
+    fn insert_io(&mut self, slot: DeviceSlot, choice: DeviceChoice, enabled: bool, volume: f32, options_open: bool) -> Result<Node, String> {
+        let DeviceChoice { id, name, channels, format } = choice;
+        match slot {
+            DeviceSlot::Input | DeviceSlot::Application => {
+                let kind = if matches!(slot, DeviceSlot::Input) { SourceKind::Device } else { SourceKind::Application };
+                let index = self.sources.len();
+                self.add_source_tile(Source { id, name, channels, format, kind, enabled, volume, options_open, muted: false })
+                    .then_some(Node::Source(index)).ok_or_else(|| "此输入已在方案中。".into())
+            }
+            DeviceSlot::Output => {
+                if self.monitors.iter().any(|m| m.id == id) { return Err("此监听已在方案中。".into()); }
+                let index = self.monitors.len();
+                self.monitors.push(Monitor { id, name, channels, format, enabled, volume, options_open, muted: false });
+                self.auto_map_monitor(index);
+                Ok(Node::Monitor(index))
+            }
+        }
+    }
+
+    pub fn select_io(&mut self, node: Node, uid: &str, apps: &[crate::virtual_audio::Application]) -> Result<(), String> {
+        let slot = match node {
+            Node::Source(i) if self.sources.get(i).is_some_and(|s| s.kind == SourceKind::PassThru) => DeviceSlot::Input,
+            _ => self.device_slot(node).ok_or("请在音频输入、音频输出或应用节点上选择设备。")?,
+        };
+        let DeviceChoice { id, name, channels, format } = self.lookup_io(slot, uid, apps)?;
+        match node {
+            Node::Plugin(plugin_id) => {
+                if !(1..=MAX_CHANNELS).contains(&channels) { return Err("节点设备需要 1–32 个通道。".into()); }
+                let plugin = self.plugins.iter_mut().find(|p| p.id == plugin_id).unwrap();
+                plugin.target = Some(if matches!(slot, DeviceSlot::Application) {
+                    PluginTarget::Application { id }
+                } else if let Some(id) = virtual_io_id(&id) {
+                    PluginTarget::Virtual { id }
+                } else {
+                    PluginTarget::Device { uid: id }
+                });
+                if plugin.runtime.is_source() { plugin.output_channels = channels; }
+                else { plugin.input_channels = channels; }
+            }
+            Node::Source(i) => {
+                let kind = if matches!(slot, DeviceSlot::Application) { SourceKind::Application } else { SourceKind::Device };
+                if self.sources.iter().enumerate().any(|(j, s)| i != j && s.kind == kind && s.id == id) {
+                    return Err("此输入已在方案中。".into());
+                }
+                let s = &mut self.sources[i];
+                s.kind = kind;
+                (s.id, s.name, s.channels, s.format) = (id, name, channels, format);
+            }
+            Node::Monitor(i) => {
+                if self.monitors.iter().enumerate().any(|(j, m)| i != j && m.id == id) {
+                    return Err("此监听已在方案中。".into());
+                }
+                let m = &mut self.monitors[i];
+                (m.id, m.name, m.channels, m.format) = (id, name, channels, format);
+            }
+            _ => unreachable!(),
+        }
+        self.pending.retain(|n| *n != node);
+        self.trim_node_wires(node, channels);
+        Ok(())
+    }
+
+    pub fn add_system(&mut self) -> bool {
         self.add_source_tile(Source {
-            name: name.to_owned(), id: id.to_owned(), kind: SourceKind::Application,
-            enabled: true, channels: 2, volume: NEW_TILE_VOLUME, muted: false,
-            options_open: false, format: "Application Audio".to_owned(),
+            id: "system".into(), kind: SourceKind::System, name: "系统混音".into(), format: "系统音频 · 2 通道".into(),
+            channels: 2, enabled: true, muted: false, volume: NEW_TILE_VOLUME, options_open: false,
         })
+    }
+
+    pub fn add_file(&mut self, file: media::MediaInput) -> Result<(), String> {
+        let id = format!("file-{}", self.allocate_id().ok_or("节点编号已用尽。")?);
+        let added = self.add_source_tile(Source {
+            name: media::filename(&file.path), id: id.clone(), kind: SourceKind::File, enabled: true,
+            channels: file.channels, volume: NEW_TILE_VOLUME, muted: false, options_open: false,
+            format: format!("{} · {}", media::format(&file.path)?.to_uppercase(), format_line(file.sample_rate, file.channels)),
+        });
+        if !added { return Err("文件节点编号已被使用。".into()); }
+        self.files.insert(id, file);
+        Ok(())
+    }
+
+    pub fn add_network(&mut self, dir:audio::network::Direction, settings:audio::network::Settings) -> Result<Node,String> {
+        settings.validate(dir)?;
+        let id=format!("udp-{}",self.allocate_id().ok_or("节点编号已用尽。")?);
+        let format=format_line(settings.sample_rate,settings.channels);
+        let name=format!("{}:{}",settings.address,settings.port);
+        let node = if dir==audio::network::Direction::Receive {
+            let index = self.sources.len();
+            if !self.add_source_tile(Source {name,id:id.clone(),kind:SourceKind::Network,enabled:true,channels:settings.channels,volume:1.,muted:false,options_open:false,format}) {
+                return Err("网络节点编号已被使用。".into());
+            }
+            Node::Source(index)
+        } else {
+            let index=self.monitors.len(); self.monitors.push(Monitor{name,id:id.clone(),enabled:true,channels:settings.channels,volume:1.,muted:false,options_open:false,format}); self.auto_map_monitor(index);
+            Node::Monitor(index)
+        };
+        self.network.insert(id,settings); Ok(node)
+    }
+
+    pub fn add_recorder(&mut self, recorder: media::MediaOutput) -> Result<(), String> {
+        if self.recorders.values().any(|r| r.path == recorder.path) { return Err("此方案已有录音节点使用该文件名。".into()); }
+        let id = format!("take-{}", self.allocate_id().ok_or("节点编号已用尽。")?);
+        if self.monitors.iter().any(|m| m.id == id) { return Err("录音节点编号已被使用。".into()); }
+        let index = self.monitors.len();
+        self.monitors.push(Monitor {
+            name: media::filename(&recorder.path), id: id.clone(), enabled: false,
+            channels: recorder.channels, volume: NEW_TILE_VOLUME, muted: false, options_open: false,
+            format: format!("{} · {} 通道", media::format(&recorder.path)?.to_uppercase(), recorder.channels),
+        });
+        self.recorders.insert(id, recorder);
+        self.auto_map_monitor(index);
+        Ok(())
     }
 
     pub fn add_passthru(&mut self) -> bool {
@@ -356,21 +626,9 @@ impl Model {
         next.is_some_and(|device| self.add_monitor(&device, NEW_TILE_VOLUME, false))
     }
 
+    #[cfg(test)]
     pub fn add_monitor(&mut self, device: &DeviceInfo, volume: f32, options_open: bool) -> bool {
-        if self.monitors.iter().any(|monitor| monitor.id == device.id) { return false; }
-        let index = self.monitors.len();
-        self.monitors.push(Monitor {
-            name: device.name.clone(),
-            id: device.id.clone(),
-            enabled: true,
-            channels: device.channels.max(1),
-            volume,
-            muted: false,
-            options_open,
-            format: format_line(device.sample_rate, device.channels),
-        });
-        self.auto_map_monitor(index);
-        true
+        self.insert_io(DeviceSlot::Output, DeviceChoice::physical(device), true, volume, options_open).is_ok()
     }
 
     /// Take a capture device off the board. The wires that touch it go with
@@ -379,7 +637,9 @@ impl Model {
         if index >= self.sources.len() {
             return;
         }
-        self.sources.remove(index);
+        let removed = self.sources.remove(index);
+        self.network.remove(&removed.id);
+        if removed.kind == SourceKind::File { self.files.remove(&removed.id); }
         self.wires.retain(|w| {
             !matches!(w.from, Endpoint::Source { device, .. } if device == index)
                 && !matches!(w.to, Endpoint::Source { device, .. } if device == index)
@@ -391,11 +651,7 @@ impl Model {
                 }
             }
         }
-        self.placements.retain_mut(|placement| match &mut placement.node {
-            Node::Source(device) if *device == index => false,
-            Node::Source(device) if *device > index => { *device -= 1; true }
-            _ => true,
-        });
+        self.forget_node(Node::Source(index));
         self.selection = None;
     }
 
@@ -404,7 +660,9 @@ impl Model {
         if index >= self.monitors.len() {
             return;
         }
-        self.monitors.remove(index);
+        let removed = self.monitors.remove(index);
+        self.network.remove(&removed.id);
+        self.recorders.remove(&removed.id);
         self.wires.retain(|w| {
             !matches!(w.from, Endpoint::Monitor { device, .. } if device == index)
                 && !matches!(w.to, Endpoint::Monitor { device, .. } if device == index)
@@ -421,11 +679,7 @@ impl Model {
                 }
             }
         }
-        self.placements.retain_mut(|placement| match &mut placement.node {
-            Node::Monitor(device) if *device == index => false,
-            Node::Monitor(device) if *device > index => { *device -= 1; true }
-            _ => true,
-        });
+        self.forget_node(Node::Monitor(index));
         self.selection = None;
     }
 
@@ -438,7 +692,15 @@ impl Model {
     pub fn add_profile(&mut self, duplicate: bool) -> bool {
         if self.profiles.len() >= MAX_PROFILES { return false; }
         let Some(id) = self.allocate_id() else { return false; };
-        let name = unique_name(format!("方案 {id}"), |name| self.profiles.iter().any(|p| p.name == name));
+        let taken = |name: &str| self.profiles.iter().any(|p| p.name == name);
+        let name = if duplicate {
+            (1..).map(|i| {
+                let suffix = if i == 1 { " 副本".into() } else { format!(" 副本 ({i})") };
+                self.name.chars().take(64 - suffix.chars().count()).collect::<String>() + &suffix
+            }).find(|name| !taken(name)).unwrap()
+        } else {
+            (1..).map(|i| format!("方案 {i}")).find(|name| !taken(name)).unwrap()
+        };
         let mut profile = if duplicate { (**self).clone() } else { Profile::new(id, name.clone()) };
         profile.name = name;
         profile.id = id;
@@ -513,8 +775,9 @@ impl Model {
         let Some(current) = self.devices.iter_mut().find(|d| d.id == device.id) else { return Err("设备已移除。") };
         *current = device.clone();
         current.name = name.to_owned();
-        for profile in self.profiles.iter_mut().filter(|p| p.device_id == Some(device.id)) {
-            profile.set_out_channels(device.channels);
+        for profile in &mut self.profiles {
+            profile.refresh_virtual_io(current);
+            if profile.device_id == Some(device.id) { profile.set_out_channels(device.channels); }
         }
         self.selection = None;
         Ok(())
@@ -533,6 +796,7 @@ impl Model {
         let id = self.effects.iter().map(|effect| effect.id).max().unwrap_or(0).checked_add(1)?;
         self.effects.push(Effect { id, kind, channels, bypass: false });
         if insert_before_bus {
+            self.ensure_routed_bus();
             let inserts = channels.min(self.out_channels);
             for wire in &mut self.wires {
                 if let Endpoint::OutputIn { channel } = wire.to {
@@ -547,10 +811,39 @@ impl Model {
         Some(id)
     }
 
+    pub fn add_plugin_node(&mut self, mut plugin: PluginNode) -> Option<u64> {
+        plugin.id = self.next_id;
+        if self.plugins.len() >= profile::MAX_NODE_PLUGINS || !plugin.valid() {
+            return None;
+        }
+        let id = self.allocate_id()?;
+        plugin.id = id;
+        self.plugins.push(plugin);
+        self.selection = Some(Selection::Plugin(id));
+        Some(id)
+    }
+
+    pub fn remove_plugin_node(&mut self, id: u64) {
+        self.plugins.retain(|plugin| plugin.id != id);
+        self.wires.retain(|wire| wire.from.node() != Node::Plugin(id) && wire.to.node() != Node::Plugin(id));
+        self.placements.retain(|p| p.node != Node::Plugin(id));
+        self.selection = None;
+    }
+
     pub fn remove_effect(&mut self, id: u64) {
         self.effects.retain(|effect| effect.id != id);
         self.wires.retain(|wire| wire.from.node() != Node::Effect(id) && wire.to.node() != Node::Effect(id));
         self.placements.retain(|p| p.node != Node::Effect(id));
+        self.selection = None;
+    }
+
+    pub fn remove_bus(&mut self) {
+        self.bind_device(None);
+        self.bus_present = false;
+        self.volume = 1.0;
+        self.muted = false;
+        self.wires.retain(|w| w.from.node() != Node::Bus && w.to.node() != Node::Bus);
+        self.forget_node(Node::Bus);
         self.selection = None;
     }
 
@@ -560,12 +853,93 @@ impl Model {
             Some(Selection::Source(i)) => self.remove_source(i),
             Some(Selection::Monitor(i)) => self.remove_monitor(i),
             Some(Selection::Effect(id)) => self.remove_effect(id),
-            None | Some(Selection::Bus) => {}
+            Some(Selection::Plugin(id)) => self.remove_plugin_node(id),
+            Some(Selection::Bus) => self.remove_bus(),
+            None => {}
         }
     }
 }
 
 impl Profile {
+    pub fn check_bus_io(&self) -> Result<(), &'static str> {
+        let mut inputs = std::collections::HashSet::new();
+        let mut outputs = std::collections::HashSet::new();
+        for plugin in &self.plugins {
+            let Some(PluginTarget::Virtual { id }) = plugin.target else { continue };
+            let (seen, duplicate) = if plugin.runtime.is_source() {
+                (&mut inputs, self.sources.iter().any(|s| s.kind == SourceKind::Device && virtual_io_id(&s.id) == Some(id))
+                    || self.device_id == Some(id) && self.sources.iter().any(|s| s.kind == SourceKind::PassThru))
+            } else {
+                (&mut outputs, self.monitors.iter().any(|m| virtual_io_id(&m.id) == Some(id)) || self.device_id == Some(id))
+            };
+            if duplicate || !seen.insert(id) {
+                return Err("同一方向的虚拟设备已在方案中，请从已有节点分线。" );
+            }
+        }
+        let Some(bound) = self.device_id else { return Ok(()) };
+        if self.monitors.iter().any(|m| virtual_io_id(&m.id) == Some(bound)) {
+            return Err("总线和输出节点选了同一虚拟设备，请在总线上解除绑定或选择其他输出。");
+        }
+        if self.sources.iter().any(|s| s.kind == SourceKind::PassThru)
+            && self.sources.iter().any(|s| s.kind == SourceKind::Device && virtual_io_id(&s.id) == Some(bound)) {
+            return Err("Pass-Thru 已接收这台虚拟设备，请从已有输入分线。");
+        }
+        Ok(())
+    }
+
+    /// A device can change while a patch is in the undo history or saved as a preset.
+    /// Retain tile identity and surviving connections when bringing its ports up to date.
+    pub fn refresh_virtual_io(&mut self, device: &VirtualDevice) {
+        let mut resized = Vec::new();
+        let mut refresh = |node, name: &mut String, channels: &mut usize, format: &mut String| {
+            name.clone_from(&device.name);
+            *format = format_line(device.format.sample_rate, device.channels);
+            if *channels > device.channels { resized.push(node); }
+            *channels = device.channels;
+        };
+        for (i, s) in self.sources.iter_mut().enumerate() {
+            if s.kind == SourceKind::Device && virtual_io_id(&s.id) == Some(device.id) {
+                refresh(Node::Source(i), &mut s.name, &mut s.channels, &mut s.format);
+            }
+        }
+        for (i, m) in self.monitors.iter_mut().enumerate() {
+            if virtual_io_id(&m.id) == Some(device.id) {
+                refresh(Node::Monitor(i), &mut m.name, &mut m.channels, &mut m.format);
+            }
+        }
+        for plugin in &mut self.plugins {
+            if matches!(plugin.target, Some(PluginTarget::Virtual { id }) if id == device.id) {
+                if plugin.channels() > device.channels { resized.push(Node::Plugin(plugin.id)); }
+                if plugin.runtime.is_source() { plugin.output_channels = device.channels; }
+                else { plugin.input_channels = device.channels; }
+            }
+        }
+        for node in resized { self.trim_node_wires(node, device.channels); }
+    }
+
+    fn forget_node(&mut self, removed: Node) {
+        let shift = |node: &mut Node| {
+            if *node == removed { return false; }
+            match (node, removed) {
+                (Node::Source(i), Node::Source(at)) | (Node::Monitor(i), Node::Monitor(at)) if *i > at => *i -= 1,
+                _ => (),
+            }
+            true
+        };
+        self.placements.retain_mut(|p| shift(&mut p.node));
+        self.pending.retain_mut(shift);
+    }
+
+    pub fn trim_node_wires(&mut self, node: Node, channels: usize) {
+        let valid = |end: Endpoint| end.node() != node || end.channel() < channels;
+        self.wires.retain(|w| valid(w.from) && valid(w.to));
+    }
+
+    /// Explicit legacy bus operations materialize the original channel mapping.
+    pub fn ensure_routed_bus(&mut self) {
+        if !self.bus_present { self.set_out_channels(self.out_channels); }
+    }
+
     pub fn remove_channel(&mut self, channel: usize) {
         if self.out_channels <= 1 || channel >= self.out_channels { return; }
         let pass = self.sources.iter().position(|source| source.kind == SourceKind::PassThru);
@@ -587,18 +961,20 @@ impl Profile {
 
     pub fn set_out_channels(&mut self, count: usize) {
         let count = count.clamp(1, MAX_CHANNELS);
+        let had_bus = self.bus_present;
+        self.bus_present = true;
         while self.out_channels > count {
             self.remove_channel(self.out_channels - 1);
         }
         let previous = self.out_channels;
-        if count == previous { return; }
+        if had_bus && count == previous { return; }
         self.out_channels = count;
         self.out_names.extend(default_channel_names(count).into_iter().skip(previous));
         if let Some(pass) = self.sources.iter_mut().find(|source| source.kind == SourceKind::PassThru) {
             pass.channels = count;
         }
         // Auto-map only the new channels. Manually removed links stay removed.
-        for channel in previous..count {
+        for channel in (if had_bus { previous } else { 0 })..count {
             for device in 0..self.sources.len() {
                 let source = &self.sources[device];
                 let mapped = if source.channels == 1 && source.kind != SourceKind::PassThru && channel < 2 {
@@ -648,6 +1024,8 @@ pub fn endpoint(endpoint: Endpoint) -> String {
         Endpoint::Monitor { device, channel } => format!("monitor {device} channel {channel}"),
         Endpoint::EffectIn { id, channel } => format!("effect {id} input {channel}"),
         Endpoint::EffectOut { id, channel } => format!("effect {id} output {channel}"),
+        Endpoint::PluginIn { id, channel } => format!("plugin {id} input {channel}"),
+        Endpoint::PluginOut { id, channel } => format!("plugin {id} output {channel}"),
     }
 }
 
@@ -724,6 +1102,36 @@ pub(crate) mod tests {
         let values = sheet();
         assert!(values.len() > 40, "the sheet holds {} values", values.len());
         assert!(value_of("source_auto_map_rule").contains("one to one"));
+    }
+
+    #[test]
+    fn default_profile_names_reuse_holes_while_ids_keep_advancing() {
+        let mut m = Model::new();
+        m.add_device().unwrap();
+        m.add_io(DeviceSlot::Input, None, &[]).unwrap();
+        assert!(m.add_profile(false));
+        let first = m.id;
+        assert_eq!(m.name, "方案 1");
+        assert!(m.add_profile(false));
+        assert_eq!(m.name, "方案 2");
+        m.select_profile(1);
+        m.rename_profile("录音").unwrap();
+        assert!(m.add_profile(false));
+        assert_eq!(m.name, "方案 1");
+        assert!(m.id > first);
+        m.select_profile(2);
+        assert!(m.remove_profile());
+        assert!(m.add_profile(false));
+        assert_eq!(m.name, "方案 2");
+        let original = m.active;
+        for suffix in [" 副本", " 副本 (2)"] {
+            m.select_profile(original);
+            assert!(m.add_profile(true));
+            assert_eq!(m.name, format!("方案 2{suffix}"));
+        }
+        m.rename_profile(&"声".repeat(64)).unwrap();
+        assert!(m.add_profile(true));
+        assert!(checked_name(&m.name).is_ok() && m.name.ends_with(" 副本"));
     }
 
     #[test]

@@ -1,0 +1,9 @@
+(
+    schema: 1,
+    id: "io.cuttlefish.example.listening-output",
+    name: "监听输出",
+    category: outputs,
+    runtime: device_output,
+    input_channels: 2,
+    output_channels: 0,
+)

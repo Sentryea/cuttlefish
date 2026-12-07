@@ -4,8 +4,9 @@
 use super::library::Library;
 use super::view::{resolve_node, Port};
 use super::{field, optional};
-use crate::model::{Model, VirtualDevice, MAX_CHANNELS};
-use crate::profile::{self, EffectKind, Node, Stage};
+use crate::audio::media::{self, MediaInput, MediaOutput};
+use crate::model::{DeviceSlot, Model, VirtualDevice, MAX_CHANNELS};
+use crate::profile::{self, EffectKind, Node, PluginRuntime, PluginTarget, Stage};
 use crate::virtual_audio::{Application, Format};
 use serde::Deserialize;
 use serde_json::Value;
@@ -60,6 +61,7 @@ pub(super) fn apply(
             .ok_or("方案不存在。")?;
         model.select_profile(index);
     }
+    let mut added = None;
     match op {
         "profile.create" | "profile.duplicate" => {
             if !model.add_profile(op == "profile.duplicate") {
@@ -77,15 +79,44 @@ pub(super) fn apply(
             }
         }
         "profile.start" | "profile.stop" => model.set_running(op == "profile.start"),
+        "recording.start" | "recording.stop" => {
+            if model.recorders.is_empty() { return Err("当前方案没有录音文件节点，请先添加并接线。".into()); }
+            let start = op == "recording.start";
+            for monitor in &model.monitors {
+                if let Some(recorder) = model.recorders.get(&monitor.id) {
+                    if start && (!model.enabled || !monitor.enabled) {
+                        media::check_recording_ready(model.id, &monitor.id, &recorder.path)?;
+                        recorder.check_destination()?;
+                    }
+                }
+            }
+            let ids: Vec<_> = model.recorders.keys().cloned().collect();
+            for monitor in &mut model.monitors {
+                if ids.contains(&monitor.id) { monitor.enabled = start; }
+            }
+            if start { model.set_running(true); }
+        }
         "profile.rename" => model.rename_profile(field(req, "name")?)?,
+        "profile.rate" => {
+            let rate = field(req,"sample_rate")?;
+            if !crate::model::valid_rate(rate) { return Err("方案采样率须在 44100–192000 Hz 之间。".into()); }
+            if model.enabled { return Err("请先停止方案，再调整采样率。".into()); }
+            model.sample_rate = rate;
+        }
         "profile.bind" => {
             let id: Option<u64> = field(req, "device_id")?;
             if id.is_some_and(|id| !model.devices.iter().any(|d| d.id == id)) {
                 return Err("虚拟设备不存在。".into());
             }
+            if id.is_some() && !model.bus_present { added = Some(Node::Bus); }
             model.bind_device(id);
         }
         "canvas.reset" => model.placements.clear(),
+        "bus.add" => {
+            if model.bus_present { return Err("此方案已有输出总线。".into()); }
+            model.bus_present = true;
+            added = Some(Node::Bus);
+        }
         "bus.resize" | "bus.channel.remove" => {
             if model.device_id.is_some() {
                 return Err("请在绑定的虚拟设备上调整通道数。".into());
@@ -101,6 +132,7 @@ pub(super) fn apply(
                 if channel >= model.out_channels || model.out_channels == 1 {
                     return Err("不能移除此通道。".into());
                 }
+                model.ensure_routed_bus();
                 model.remove_channel(channel);
             }
         }
@@ -110,83 +142,165 @@ pub(super) fn apply(
             if name.chars().count() > 64 || name.chars().any(char::is_control) {
                 return Err("通道名称最多 64 个字符，不能含有控制字符。".into());
             }
+            model.ensure_routed_bus();
             *model.out_names.get_mut(channel).ok_or("通道不存在。")? = name.into();
         }
         "source.add" => {
-            let added = match field::<&str>(req, "source_kind")? {
+            let index = model.sources.len();
+            let inserted = match field::<&str>(req, "source_kind")? {
                 "passthru" if model.device_id.is_some() => model.add_passthru(),
                 "passthru" => return Err("先为方案绑定虚拟设备，再添加 Pass-Thru。".into()),
-                "device" => {
-                    let uid: &str = field(req, "uid")?;
-                    let input = model
-                        .available_sources
-                        .iter()
-                        .find(|d| d.id == uid)
-                        .cloned()
-                        .ok_or("输入设备不存在，请刷新设备列表。")?;
-                    model.add_source(&input, true)
+                "system" if crate::virtual_audio::system_capture_available() => model.add_system(),
+                "system" => return Err("当前系统没有可用的混音捕获端点。".into()),
+                "file" => {
+                    let path: PathBuf = field(req, "path")?;
+                    let file = MediaInput::inspect(&path, optional(req, "paused")?.unwrap_or(false), optional(req, "looped")?.unwrap_or(false))?;
+                    model.add_file(file)?;
+                    true
                 }
-                "application" => {
-                    let uid: &str = field(req, "uid")?;
-                    let app = apps
-                        .iter()
-                        .find(|a| a.id == uid)
-                        .ok_or("应用不存在，请刷新设备列表。")?;
-                    model.add_application(&app.id, &app.name)
+                kind @ ("device" | "application") => {
+                    let slot = if kind == "device" { DeviceSlot::Input } else { DeviceSlot::Application };
+                    model.add_io(slot, optional(req, "uid")?, apps)?;
+                    true
                 }
                 _ => return Err("未知的输入类型。".into()),
             };
-            if !added {
+            if !inserted {
                 return Err("此输入已在方案中。".into());
             }
+            added = Some(Node::Source(index));
+        }
+        "network.add" => added = Some(model.add_network(field(req,"direction")?,field(req,"settings")?)?),
+        "network.update" => {
+            use crate::audio::network::{Direction, Settings};
+            let settings: Settings=field(req,"settings")?; let n=resolve_node(model,field(req,"node")?)?;
+            if let Node::Plugin(id) = n {
+                let plugin = model.plugins.iter_mut().find(|p| p.id == id).unwrap();
+                let dir = match plugin.runtime {
+                    PluginRuntime::NetworkReceive => Direction::Receive,
+                    PluginRuntime::NetworkSend => Direction::Send,
+                    _ => return Err("请选择网络节点。".into()),
+                };
+                settings.validate(dir)?;
+                if dir == Direction::Receive { plugin.output_channels = settings.channels; }
+                else { plugin.input_channels = settings.channels; }
+                plugin.target = Some(PluginTarget::Network { settings: settings.clone() });
+                model.trim_node_wires(n, settings.channels);
+            } else {
+            let (id,dir)=match n {Node::Source(i)=>(model.sources[i].id.clone(),Direction::Receive),Node::Monitor(i)=>(model.monitors[i].id.clone(),Direction::Send),_=>return Err("请选择网络节点。".into())};
+            if !model.network.contains_key(&id) {return Err("请选择网络节点。".into())} settings.validate(dir)?;
+            let name=format!("{}:{}",settings.address,settings.port); let format=format!("{} Hz · {} 通道",settings.sample_rate,settings.channels);
+            match n {Node::Source(i)=>{let t=&mut model.sources[i]; t.name=name;t.format=format;t.channels=settings.channels;},Node::Monitor(i)=>{let t=&mut model.monitors[i]; t.name=name;t.format=format;t.channels=settings.channels;},_=>unreachable!()}
+            model.trim_node_wires(n, settings.channels);
+            model.network.insert(id,settings);
+            }
+        }
+        "media.transport" => {
+            let Node::Source(i) = resolve_node(model, field(req, "node")?)? else { return Err("请选择文件输入。".into()) };
+            let id = model.sources[i].id.clone();
+            let file = model.files.get_mut(&id).ok_or("请选择文件输入。")?;
+            if let Some(v) = optional(req, "paused")? { file.paused = v; }
+            if let Some(v) = optional(req, "looped")? { file.looped = v; }
+            if let Some(ms) = optional(req, "position_ms")? {
+                if file.duration_ms.is_some_and(|end| ms > end) || ms > u64::MAX / 192_000 {
+                    return Err("跳转位置超出音频长度。".into());
+                }
+                file.position_ms = ms;
+                file.seek_serial = file.seek_serial.checked_add(1).ok_or("跳转序号已用尽。")?;
+            }
+        }
+        "recorder.add" => {
+            let path: PathBuf = field(req, "path")?;
+            let channels = optional(req, "channels")?.unwrap_or(model.out_channels);
+            let recorder = MediaOutput::new(&path, channels, optional(req, "wav_encoding")?,
+                optional(req, "append")?.unwrap_or(false), optional::<Option<u32>>(req, "sample_rate")?.flatten(), model.sample_rate,
+                optional(req, "timestamped")?.unwrap_or(false), optional(req, "policy")?.unwrap_or_default())?;
+            added = Some(Node::Monitor(model.monitors.len()));
+            model.add_recorder(recorder)?;
+        }
+        "recorder.path" => {
+            let Node::Monitor(i) = resolve_node(model, field(req, "node")?)? else { return Err("请选择录音节点。".into()) };
+            let id = model.monitors[i].id.clone();
+            let old = model.recorders.get(&id).ok_or("请选择录音节点。")?;
+            if model.enabled && model.monitors[i].enabled { return Err("请先停止录音，再更改文件名。".into()); }
+            let path: PathBuf = field(req, "path")?;
+            let encoding = optional(req, "wav_encoding")?.or_else(|| (media::format(&path) == Ok("wav")).then_some(old.wav_encoding));
+            let append = optional(req, "append")?.unwrap_or(path == old.path && old.append);
+            let rate = optional::<Option<u32>>(req, "sample_rate")?.unwrap_or(old.sample_rate);
+            let timestamped = optional(req, "timestamped")?.unwrap_or(old.timestamped);
+            let policy = optional(req, "policy")?.unwrap_or_else(|| old.policy.clone());
+            let recorder = MediaOutput::new(&path, old.channels, encoding, append, rate, model.sample_rate, timestamped, policy)?;
+            if model.recorders.iter().any(|(other, r)| other != &id && r.path == recorder.path) {
+                return Err("此方案已有录音节点使用该文件名。".into());
+            }
+            model.monitors[i].name = media::filename(&recorder.path);
+            model.monitors[i].format = format!("{} · {} 通道", media::format(&recorder.path)?.to_uppercase(), recorder.channels);
+            model.recorders.insert(id, recorder);
         }
         "monitor.add" => {
-            let uid: &str = field(req, "uid")?;
-            let output = model
-                .available_monitors
-                .iter()
-                .find(|d| d.id == uid)
-                .cloned()
-                .ok_or("监听设备不存在，请刷新设备列表。")?;
-            if !model.add_monitor(&output, 1.0, false) {
-                return Err("此监听已在方案中。".into());
-            }
+            added = Some(model.add_io(DeviceSlot::Output, optional(req, "uid")?, apps)?);
+        }
+        "device.select" => {
+            let node = resolve_node(model, field(req, "node")?)?;
+            model.select_io(node, field(req, "uid")?, apps)?;
         }
         "effect.add" => {
             let kind = plugins.effect(field(req, "plugin_id")?)?;
             let channels = optional(req, "channels")?.unwrap_or_else(|| {
-                if matches!(kind, EffectKind::Vst3 { .. }) {
+                if matches!(kind, EffectKind::Vst3 { .. } | EffectKind::Hosted {..}) {
                     model.out_channels.min(2)
                 } else {
                     model.out_channels
                 }
             });
-            let insert = optional(req, "insert_before_bus")?.unwrap_or(true);
-            if model.add_effect(kind, channels, insert).is_none() {
-                return Err("效果数量或通道数超出支持范围。".into());
+            let insert = optional(req, "insert_before_bus")?.unwrap_or(model.bus_present);
+            let id = model.add_effect(kind, channels, insert).ok_or("效果数量或通道数超出支持范围。")?;
+            added = Some(Node::Effect(id));
+        }
+        "effect.parameter" => {
+            let Node::Effect(id) = resolve_node(model, field(req, "node")?)? else { return Err("请选择插件节点。".into()); };
+            let rate = model.sample_rate;
+            let effect = model.effects.iter_mut().find(|e| e.id == id).unwrap();
+            plugins.set_parameter(&mut effect.kind, effect.channels, rate, field(req, "parameter")?, field(req, "normalized")?)?;
+        }
+        "plugin.add" => {
+            let plugin = plugins.node(field(req, "plugin_id")?)?;
+            if plugin.runtime == PluginRuntime::SystemInput && !crate::virtual_audio::system_capture_available() {
+                return Err("当前平台没有可用的系统音频捕获端点。".into());
             }
+            let id = model.add_plugin_node(plugin).ok_or("节点扩展数量或定义超出支持范围。")?;
+            added = Some(Node::Plugin(id));
+        }
+        "plugin.parameter" => {
+            let Node::Plugin(id) = resolve_node(model, field(req, "node")?)? else { return Err("请选择节点扩展。".into()); };
+            model.plugins.iter_mut().find(|p| p.id == id).unwrap()
+                .set_parameter(field(req, "parameter")?, field(req, "value")?)?;
         }
         "node.update" | "node.move" | "node.remove" => {
-            let node = resolve_node(model, field(req, "node")?)?;
+            let id = field(req, "node")?;
+            if id == "bus" && op != "node.remove" { model.ensure_routed_bus(); }
+            let node = resolve_node(model, id)?;
             match op {
                 "node.update" => update_node(model, node, field(req, "patch")?)?,
-                "node.move" => {
-                    let pos = &req["position"];
-                    let (x, y): (f32, f32) = (field(pos, "x")?, field(pos, "y")?);
-                    if !x.is_finite() || !y.is_finite() {
-                        return Err("节点位置必须是有限坐标。".into());
-                    }
-                    model.set_position(node, x, y);
-                }
+                "node.move" => place(model, node, &req["position"])?,
                 _ => match node {
                     Node::Source(i) => model.remove_source(i),
                     Node::Monitor(i) => model.remove_monitor(i),
                     Node::Effect(id) => model.remove_effect(id),
-                    Node::Bus => return Err("不能移除主输出。".into()),
+                    Node::Plugin(id) => model.remove_plugin_node(id),
+                    Node::Bus => model.remove_bus(),
                 },
             }
         }
         "wire.connect" | "wire.disconnect" => {
+            if !model.bus_present && (req["from"]["node"] == "bus" || req["to"]["node"] == "bus") {
+                if op == "wire.connect" {
+                    // The explicit connection supplies its own mapping.
+                    model.bus_present = true;
+                } else {
+                    model.ensure_routed_bus();
+                }
+            }
             let from = field::<Port>(req, "from")?.endpoint(model, true)?;
             let to = field::<Port>(req, "to")?.endpoint(model, false)?;
             if op == "wire.connect" {
@@ -204,9 +318,19 @@ pub(super) fn apply(
         }
         _ => return Err(format!("未知操作：{op}。")),
     }
+    if let (Some(node), Some(position)) = (added, req.get("position")) {
+        place(model, node, position)?;
+    }
     if let Some(index) = model.profiles.iter().position(|p| p.id == active_id) {
         model.select_profile(index);
     }
+    Ok(())
+}
+
+fn place(model: &mut Model, node: Node, position: &Value) -> Result<(), String> {
+    let (x, y): (f32, f32) = (field(position, "x")?, field(position, "y")?);
+    if !x.is_finite() || !y.is_finite() { return Err("节点位置必须是有限坐标。".into()); }
+    model.set_position(node, x, y);
     Ok(())
 }
 
@@ -228,6 +352,33 @@ fn update_node(model: &mut Model, node: Node, patch: NodePatch) -> Result<(), St
         bypass,
         stages,
     } = patch;
+    if let Node::Plugin(id) = node {
+        let plugin = model.plugins.iter_mut().find(|p| p.id == id).unwrap();
+        if plugin.runtime.is_processor() {
+            if volume.is_some() || muted.is_some() || enabled.is_some() {
+                return Err("处理与分析扩展只接受旁通和效果参数。".into());
+            }
+            if let Some(value) = bypass { plugin.bypass = value; }
+            if let Some(stages) = stages {
+                if plugin.runtime != PluginRuntime::Stages || stages.len() != plugin.stages.len()
+                    || stages.iter().zip(&plugin.stages).any(|(new, old)| !new.valid() || std::mem::discriminant(old) != std::mem::discriminant(new)) {
+                    return Err("扩展效果类型或参数不受支持。".into());
+                }
+                plugin.stages = stages;
+            }
+        } else {
+            if bypass.is_some() || stages.is_some() { return Err("此扩展使用设备或网络参数。".into()); }
+            if let Some(value) = volume {
+                if !crate::model::valid_gain(value) { return Err("节点增益须在静音到 +24 dB 之间。".into()); }
+                plugin.volume = value;
+            }
+            if let Some(value) = muted { plugin.muted = value; }
+            if let Some(value) = enabled { plugin.enabled = value; }
+        }
+        plugin.sync_parameters()?;
+        if !plugin.valid() { return Err("节点设置超出扩展支持范围。".into()); }
+        return Ok(());
+    }
     if let Node::Effect(id) = node {
         if volume.is_some() || muted.is_some() || enabled.is_some() {
             return Err("效果节点只接受旁通和效果参数。".into());
@@ -257,6 +408,14 @@ fn update_node(model: &mut Model, node: Node, patch: NodePatch) -> Result<(), St
         if bypass.is_some() || stages.is_some() {
             return Err("此节点没有效果参数。".into());
         }
+        if let Node::Monitor(i) = node {
+            if enabled == Some(true) && !model.monitors[i].enabled {
+                if let Some(recorder) = model.recorders.get(&model.monitors[i].id) {
+                    media::check_recording_ready(model.id, &model.monitors[i].id, &recorder.path)?;
+                    recorder.check_destination()?;
+                }
+            }
+        }
         let profile = &mut **model;
         let (gain, mute, on) = match node {
             Node::Source(i) => {
@@ -268,11 +427,11 @@ fn update_node(model: &mut Model, node: Node, patch: NodePatch) -> Result<(), St
                 (&mut n.volume, &mut n.muted, Some(&mut n.enabled))
             }
             Node::Bus => (&mut profile.volume, &mut profile.muted, None),
-            Node::Effect(_) => unreachable!(),
+            Node::Effect(_) | Node::Plugin(_) => unreachable!(),
         };
         if let Some(v) = volume {
-            if !(0.0..=1.0).contains(&v) {
-                return Err("增益必须在 0 到 1 之间。".into());
+            if !crate::model::valid_gain(v) {
+                return Err("节点增益须在静音到 +24 dB 之间。".into());
             }
             *gain = v;
         }

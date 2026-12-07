@@ -1,0 +1,14 @@
+(
+    schema: 1,
+    id: "io.cuttlefish.example.microphone",
+    name: "话筒输入",
+    category: inputs,
+    runtime: device_input,
+    input_channels: 0,
+    output_channels: 2,
+    parameters: [(
+        id: "gain", name: "话筒增益", unit: "dB",
+        min: -24.0, max: 24.0, value: 0.0, step: 0.5,
+        binding: gain_db,
+    )],
+)

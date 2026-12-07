@@ -5,6 +5,8 @@ use serde::{Deserialize, Serialize};
 
 pub const MAX_EFFECTS: usize = 32;
 pub const MAX_EXTENSION_STAGES: usize = 8;
+pub const MAX_NODE_PLUGINS: usize = 64;
+pub const MAX_PLUGIN_PARAMETERS: usize = 128;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub enum Endpoint {
@@ -14,13 +16,15 @@ pub enum Endpoint {
     Monitor { device: usize, channel: usize },
     EffectIn { id: u64, channel: usize },
     EffectOut { id: u64, channel: usize },
+    PluginIn { id: u64, channel: usize },
+    PluginOut { id: u64, channel: usize },
 }
 
 impl Endpoint {
     pub fn sends(self) -> bool {
         matches!(
             self,
-            Self::Source { .. } | Self::Output { .. } | Self::EffectOut { .. }
+            Self::Source { .. } | Self::Output { .. } | Self::EffectOut { .. } | Self::PluginOut { .. }
         )
     }
 
@@ -30,6 +34,7 @@ impl Endpoint {
             Self::Monitor { device, .. } => Node::Monitor(device),
             Self::OutputIn { .. } | Self::Output { .. } => Node::Bus,
             Self::EffectIn { id, .. } | Self::EffectOut { id, .. } => Node::Effect(id),
+            Self::PluginIn { id, .. } | Self::PluginOut { id, .. } => Node::Plugin(id),
         }
     }
 
@@ -40,7 +45,9 @@ impl Endpoint {
             | Self::OutputIn { channel }
             | Self::Output { channel }
             | Self::EffectIn { channel, .. }
-            | Self::EffectOut { channel, .. } => channel,
+            | Self::EffectOut { channel, .. }
+            | Self::PluginIn { channel, .. }
+            | Self::PluginOut { channel, .. } => channel,
         }
     }
 }
@@ -57,6 +64,377 @@ pub enum Node {
     Bus,
     Effect(u64),
     Monitor(usize),
+    Plugin(u64),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PluginCategory {
+    Inputs,
+    Outputs,
+    Monitors,
+    Network,
+    Effects,
+}
+
+impl PluginCategory {
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Inputs => "inputs",
+            Self::Outputs => "outputs",
+            Self::Monitors => "monitors",
+            Self::Network => "network",
+            Self::Effects => "effects",
+        }
+    }
+
+    pub fn valid_ports(self, input: usize, output: usize) -> bool {
+        let width = |channels| channels <= crate::model::MAX_CHANNELS;
+        width(input) && width(output) && match self {
+            Self::Inputs => input == 0 && output > 0,
+            Self::Outputs | Self::Monitors => input > 0 && output == 0,
+            Self::Network => input > 0 || output > 0,
+            Self::Effects => input > 0 && output > 0,
+        }
+    }
+}
+
+/// The controlled runtime adapters available to a declarative node extension.
+/// A manifest can describe a node without loading a third-party library in the
+/// realtime mixer thread. Native plugin hosting remains represented by the
+/// existing VST3/CLAP/AU effect entries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PluginRuntime {
+    DeviceInput,
+    DeviceOutput,
+    ApplicationInput,
+    SystemInput,
+    NetworkReceive,
+    NetworkSend,
+    Stages,
+    Analyzer(crate::analysis::Kind),
+}
+
+impl Default for PluginRuntime {
+    fn default() -> Self {
+        Self::Stages
+    }
+}
+
+impl PluginRuntime {
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::DeviceInput => "device_input",
+            Self::DeviceOutput => "device_output",
+            Self::ApplicationInput => "application_input",
+            Self::SystemInput => "system_input",
+            Self::NetworkReceive => "network_receive",
+            Self::NetworkSend => "network_send",
+            Self::Stages => "stages",
+            Self::Analyzer(_) => "analyzer",
+        }
+    }
+
+    pub fn is_source(self) -> bool {
+        matches!(
+            self,
+            Self::DeviceInput
+                | Self::ApplicationInput
+                | Self::SystemInput
+                | Self::NetworkReceive
+        )
+    }
+
+    pub fn is_output(self) -> bool {
+        matches!(self, Self::DeviceOutput | Self::NetworkSend)
+    }
+
+    pub fn is_processor(self) -> bool {
+        matches!(self, Self::Stages | Self::Analyzer(_))
+    }
+}
+
+/// A persisted target for a node adapter. `None` means the node is waiting for
+/// the user to choose an endpoint in the node itself.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PluginTarget {
+    Device { uid: String },
+    Application { id: String },
+    System,
+    Virtual { id: u64 },
+    Network { settings: crate::audio::network::Settings },
+}
+
+impl PluginTarget {
+    pub fn valid(&self, runtime: PluginRuntime) -> bool {
+        match self {
+            Self::Device { uid } | Self::Application { id: uid } => {
+                !uid.is_empty() && uid.len() <= 512 && !uid.chars().any(char::is_control)
+            }
+            Self::System => true,
+            Self::Virtual { id } => *id > 0,
+            Self::Network { settings } => settings
+                .address
+                .len()
+                <= 128
+                && !settings.address.chars().any(char::is_control)
+                && settings.validate(if runtime == PluginRuntime::NetworkReceive {
+                    crate::audio::network::Direction::Receive
+                } else {
+                    crate::audio::network::Direction::Send
+                }).is_ok(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PluginParameter {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub unit: String,
+    pub min: f32,
+    pub max: f32,
+    pub value: f32,
+    #[serde(default = "default_parameter_step")]
+    pub step: f32,
+    pub binding: PluginParameterBinding,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PluginParameterBinding {
+    GainDb,
+    Stage { index: usize, field: String },
+}
+
+fn default_parameter_step() -> f32 { 0.1 }
+
+impl PluginParameter {
+    pub fn valid(&self) -> bool {
+        !self.id.is_empty()
+            && self.id.len() <= 64
+            && self.id.bytes().all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+            && !self.name.trim().is_empty()
+            && self.name.chars().count() <= 64
+            && !self.name.chars().any(char::is_control)
+            && self.unit.chars().count() <= 16
+            && !self.unit.chars().any(char::is_control)
+            && self.min.is_finite()
+            && self.max.is_finite()
+            && self.value.is_finite()
+            && self.step.is_finite()
+            && self.step > 0.0
+            && self.step <= self.max - self.min
+            && self.min < self.max
+            && (self.min..=self.max).contains(&self.value)
+    }
+}
+
+/// A saved snapshot of a declarative node extension. `library` identifies its
+/// original manifest; the complete adapter and DSP definition stays with the
+/// profile so a rescan cannot rewrite or remove a running node.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PluginNode {
+    pub id: u64,
+    pub plugin_id: String,
+    pub name: String,
+    pub library: std::path::PathBuf,
+    pub category: PluginCategory,
+    pub input_channels: usize,
+    pub output_channels: usize,
+    #[serde(default)]
+    pub runtime: PluginRuntime,
+    #[serde(default)]
+    pub target: Option<PluginTarget>,
+    #[serde(default)]
+    pub stages: Vec<Stage>,
+    #[serde(default = "default_plugin_gain")]
+    pub volume: f32,
+    #[serde(default)]
+    pub muted: bool,
+    #[serde(default = "default_plugin_enabled")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub bypass: bool,
+    #[serde(default)]
+    pub parameters: Vec<PluginParameter>,
+}
+
+impl PluginNode {
+    pub fn valid(&self) -> bool {
+        let shape = match self.runtime {
+            PluginRuntime::DeviceInput | PluginRuntime::ApplicationInput | PluginRuntime::SystemInput =>
+                self.category == PluginCategory::Inputs && self.input_channels == 0 && self.stages.is_empty()
+                    && (self.runtime != PluginRuntime::SystemInput && self.runtime != PluginRuntime::ApplicationInput || self.output_channels == 2),
+            PluginRuntime::DeviceOutput => self.category == PluginCategory::Outputs && self.stages.is_empty(),
+            PluginRuntime::NetworkReceive => self.category == PluginCategory::Network && self.input_channels == 0 && self.stages.is_empty(),
+            PluginRuntime::NetworkSend => self.category == PluginCategory::Network && self.output_channels == 0 && self.stages.is_empty(),
+            PluginRuntime::Stages => {
+                self.category == PluginCategory::Effects
+                    && self.input_channels == self.output_channels
+                    && (1..=MAX_EXTENSION_STAGES).contains(&self.stages.len())
+                    && self.stages.iter().all(Stage::valid)
+            }
+            PluginRuntime::Analyzer(_) => {
+                self.category == PluginCategory::Monitors && self.stages.is_empty()
+            }
+        };
+        let target = match self.runtime {
+            PluginRuntime::DeviceInput | PluginRuntime::DeviceOutput => self.target.as_ref().is_none_or(|t|
+                matches!(t, PluginTarget::Device { .. } | PluginTarget::Virtual { .. }) && t.valid(self.runtime)),
+            PluginRuntime::ApplicationInput => self.target.as_ref().is_none_or(|t| matches!(t, PluginTarget::Application { .. }) && t.valid(self.runtime)),
+            PluginRuntime::SystemInput => self.target.as_ref().is_none_or(|t| matches!(t, PluginTarget::System)),
+            PluginRuntime::NetworkReceive | PluginRuntime::NetworkSend => self.target.as_ref().is_none_or(|t|
+                matches!(t, PluginTarget::Network { settings } if settings.channels == self.channels()) && t.valid(self.runtime)),
+            PluginRuntime::Stages | PluginRuntime::Analyzer(_) => self.target.is_none(),
+        };
+        self.id > 0
+            && valid_plugin_id(&self.plugin_id)
+            && !self.name.trim().is_empty()
+            && self.name.chars().count() <= 64
+            && !self.name.chars().any(char::is_control)
+            && self.library.is_absolute()
+            && self.category.valid_ports(self.input_channels, self.output_channels)
+            && shape
+            && target
+            && self.volume.is_finite()
+            && (0.0..=15.848_932).contains(&self.volume)
+            && (!self.runtime.is_processor() || self.enabled && !self.muted && self.volume == 1.0)
+            && self.parameters.len() <= MAX_PLUGIN_PARAMETERS
+            && self.parameters.iter().all(PluginParameter::valid)
+            && self.parameters.iter().enumerate().all(|(i, p)| {
+                self.parameters[..i].iter().all(|old| old.id != p.id && old.binding != p.binding)
+                    && self.valid_parameter_binding(p)
+            })
+    }
+
+    pub fn channels(&self) -> usize {
+        self.input_channels.max(self.output_channels)
+    }
+
+    fn valid_parameter_binding(&self, parameter: &PluginParameter) -> bool {
+        match &parameter.binding {
+            PluginParameterBinding::GainDb => !self.runtime.is_processor()
+                && parameter.min >= -48.0 && parameter.max <= 24.0
+                && (10.0_f32.powf(parameter.value / 20.0) - self.volume).abs() < 1e-5,
+            PluginParameterBinding::Stage { index, field } => self.runtime == PluginRuntime::Stages
+                && self.stages.get(*index).is_some_and(|stage| {
+                    stage_parameter(stage, field) == Some(parameter.value)
+                        && [parameter.min, parameter.max].iter().all(|&value| with_stage_parameter(stage, field, value).is_ok())
+                }),
+        }
+    }
+
+    pub fn set_parameter(&mut self, id: &str, value: f32) -> Result<(), String> {
+        let at = self.parameters.iter().position(|p| p.id == id).ok_or("找不到扩展参数。")?;
+        let parameter = &self.parameters[at];
+        if !value.is_finite() || !(parameter.min..=parameter.max).contains(&value) {
+            return Err("扩展参数超出声明范围。".into());
+        }
+        match &parameter.binding {
+            PluginParameterBinding::GainDb => self.volume = 10.0_f32.powf(value / 20.0),
+            PluginParameterBinding::Stage { index, field } => {
+                let stage = self.stages.get_mut(*index).ok_or("扩展效果绑定无效。")?;
+                *stage = with_stage_parameter(stage, field, value)?;
+            }
+        }
+        self.parameters[at].value = value;
+        Ok(())
+    }
+
+    pub fn sync_parameters(&mut self) -> Result<(), String> {
+        for parameter in &mut self.parameters {
+            parameter.value = match &parameter.binding {
+                PluginParameterBinding::GainDb => 20.0 * self.volume.log10(),
+                PluginParameterBinding::Stage { index, field } => self.stages.get(*index)
+                    .and_then(|stage| stage_parameter(stage, field)).ok_or("扩展效果绑定无效。")?,
+            };
+            if !parameter.valid() { return Err("节点参数超出扩展声明范围。".into()); }
+        }
+        Ok(())
+    }
+}
+
+fn default_plugin_gain() -> f32 { 1.0 }
+fn default_plugin_enabled() -> bool { true }
+
+/// A node advertised by a `.srnode.ron` extension. It is kept separate from
+/// the saved node so rescanning cannot silently rewrite an existing profile.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PluginDefinition {
+    pub id: String,
+    pub name: String,
+    pub library: std::path::PathBuf,
+    pub category: PluginCategory,
+    pub input_channels: usize,
+    pub output_channels: usize,
+    #[serde(default)]
+    pub runtime: PluginRuntime,
+    #[serde(default)]
+    pub stages: Vec<Stage>,
+    #[serde(default)]
+    pub parameters: Vec<PluginParameter>,
+}
+
+impl PluginDefinition {
+    pub fn valid(&self) -> bool {
+        let mut node = self.instantiate();
+        node.id = 1;
+        node.valid()
+    }
+
+    pub fn instantiate(&self) -> PluginNode {
+        let mut node = PluginNode {
+            id: 0,
+            plugin_id: self.id.clone(),
+            name: self.name.clone(),
+            library: self.library.clone(),
+            category: self.category,
+            input_channels: self.input_channels,
+            output_channels: self.output_channels,
+            runtime: self.runtime,
+            target: match self.runtime {
+                PluginRuntime::SystemInput => Some(PluginTarget::System),
+                _ => None,
+            },
+            stages: self.stages.clone(),
+            volume: 1.0,
+            muted: false,
+            enabled: true,
+            bypass: false,
+            parameters: self.parameters.clone(),
+        };
+        // Parameter defaults are applied to the saved adapter, not just to its
+        // controls. Inconsistent stage bindings are rejected by valid().
+        if let Some(parameter) = node.parameters.iter().find(|p| p.binding == PluginParameterBinding::GainDb) {
+            node.volume = 10.0_f32.powf(parameter.value / 20.0);
+        }
+        node
+    }
+}
+
+fn stage_parameter(stage: &Stage, field: &str) -> Option<f32> {
+    serde_json::to_value(stage).ok()?.as_object()?.values().next()?.get(field)?.as_f64().map(|v| v as f32)
+}
+
+fn with_stage_parameter(stage: &Stage, field: &str, value: f32) -> Result<Stage, String> {
+    let mut data = serde_json::to_value(stage).map_err(|e| e.to_string())?;
+    let scalar = data.as_object_mut().unwrap().values_mut().next().unwrap().get_mut(field)
+        .filter(|v| v.is_number()).ok_or("扩展只能绑定已存在的数值效果参数。")?;
+    *scalar = serde_json::json!(value);
+    let stage: Stage = serde_json::from_value(data).map_err(|e| e.to_string())?;
+    stage.valid().then_some(stage).ok_or_else(|| "扩展效果参数超出支持范围。".into())
+}
+
+pub fn valid_plugin_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 96
+        && id.bytes().all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -71,9 +449,62 @@ pub enum Stage {
     HighPass { hz: f32 },
     PeakEq { hz: f32, db: f32, q: f32 },
     Gain { db: f32 },
+    Mute { muted: bool },
+    ChannelBalance { left_gain_db: f32, right_gain_db: f32 },
+    GraphicEq { gains_db: [f32; 10] },
+    NoiseSuppressor { attenuation_limit_db: f32 },
+    Compressor {
+        threshold_db: f32,
+        ratio: f32,
+        attack_ms: f32,
+        release_ms: f32,
+        knee_db: f32,
+        makeup_db: f32,
+    },
+    Limiter {
+        ceiling_db: f32,
+        lookahead_ms: f32,
+        release_ms: f32,
+    },
+    NoiseGate {
+        threshold_db: f32,
+        range_db: f32,
+        attack_ms: f32,
+        hold_ms: f32,
+        release_ms: f32,
+    },
+    Delay {
+        time_ms: f32,
+        feedback: f32,
+        mix: f32,
+    },
+    Reverb {
+        room_size: f32,
+        damping: f32,
+        width: f32,
+        mix: f32,
+    },
+    Saturator {
+        threshold_db: f32,
+        drive_db: f32,
+    },
+    DeEsser {
+        frequency: f32,
+        threshold_db: f32,
+        ratio: f32,
+    },
+    Declick {
+        sensitivity: f32,
+        max_width_ms: f32,
+    },
 }
 
 impl Stage {
+    /// The extra input at `channel == effect.channels` controls gain only.
+    pub fn accepts_sidechain(&self) -> bool {
+        matches!(self, Self::Compressor { .. } | Self::NoiseGate { .. })
+    }
+
     pub fn valid(&self) -> bool {
         match *self {
             Self::HighPass { hz } => (20.0..=2_000.0).contains(&hz),
@@ -83,6 +514,84 @@ impl Stage {
                     && (0.2..=12.0).contains(&q)
             }
             Self::Gain { db } => (-48.0..=18.0).contains(&db),
+            Self::Mute { .. } => true,
+            Self::ChannelBalance { left_gain_db, right_gain_db } => {
+                [left_gain_db, right_gain_db].iter().all(|v| (-24.0..=24.0).contains(v))
+            }
+            Self::GraphicEq { gains_db } => gains_db.iter().all(|v| (-18.0..=18.0).contains(v)),
+            Self::NoiseSuppressor { attenuation_limit_db } => (0.0..=100.0).contains(&attenuation_limit_db),
+            Self::Compressor {
+                threshold_db,
+                ratio,
+                attack_ms,
+                release_ms,
+                knee_db,
+                makeup_db,
+            } => {
+                (-60.0..=0.0).contains(&threshold_db)
+                    && (1.0..=20.0).contains(&ratio)
+                    && (0.1..=100.0).contains(&attack_ms)
+                    && (10.0..=1_000.0).contains(&release_ms)
+                    && (0.0..=24.0).contains(&knee_db)
+                    && (0.0..=24.0).contains(&makeup_db)
+            }
+            Self::Limiter {
+                ceiling_db,
+                lookahead_ms,
+                release_ms,
+            } => {
+                (-12.0..=0.0).contains(&ceiling_db)
+                    && (1.0..=20.0).contains(&lookahead_ms)
+                    && (10.0..=500.0).contains(&release_ms)
+            }
+            Self::NoiseGate {
+                threshold_db,
+                range_db,
+                attack_ms,
+                hold_ms,
+                release_ms,
+            } => {
+                (-80.0..=0.0).contains(&threshold_db)
+                    && (-80.0..=0.0).contains(&range_db)
+                    && (0.1..=50.0).contains(&attack_ms)
+                    && (0.0..=500.0).contains(&hold_ms)
+                    && (10.0..=1_000.0).contains(&release_ms)
+            }
+            Self::Delay {
+                time_ms,
+                feedback,
+                mix,
+            } => {
+                (1.0..=2_000.0).contains(&time_ms)
+                    && (0.0..=0.95).contains(&feedback)
+                    && (0.0..=1.0).contains(&mix)
+            }
+            Self::Reverb {
+                room_size,
+                damping,
+                width,
+                mix,
+            } => (0.0..=1.0).contains(&room_size)
+                && (0.0..=1.0).contains(&damping)
+                && (0.0..=1.0).contains(&width)
+                && (0.0..=1.0).contains(&mix),
+            Self::Saturator {
+                threshold_db,
+                drive_db,
+            } => (-24.0..=0.0).contains(&threshold_db) && (0.0..=24.0).contains(&drive_db),
+            Self::DeEsser {
+                frequency,
+                threshold_db,
+                ratio,
+            } => {
+                (2_000.0..=16_000.0).contains(&frequency)
+                    && (-80.0..=0.0).contains(&threshold_db)
+                    && (1.0..=12.0).contains(&ratio)
+            }
+            Self::Declick {
+                sensitivity,
+                max_width_ms,
+            } => (0.0..=1.0).contains(&sensitivity) && (0.3..=5.0).contains(&max_width_ms),
         }
     }
 
@@ -91,6 +600,18 @@ impl Stage {
             Self::HighPass { .. } => "高通滤波",
             Self::PeakEq { .. } => "参数均衡",
             Self::Gain { .. } => "增益",
+            Self::Mute { .. } => "静音",
+            Self::ChannelBalance { .. } => "声道平衡",
+            Self::GraphicEq { .. } => "十段均衡",
+            Self::NoiseSuppressor { .. } => "自适应降噪",
+            Self::Compressor { .. } => "压缩器",
+            Self::Limiter { .. } => "限制器",
+            Self::NoiseGate { .. } => "噪声门",
+            Self::Delay { .. } => "延迟",
+            Self::Reverb { .. } => "混响",
+            Self::Saturator { .. } => "饱和器",
+            Self::DeEsser { .. } => "去齿音",
+            Self::Declick { .. } => "去点击",
         }
     }
 }
@@ -98,10 +619,14 @@ impl Stage {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum EffectKind {
     Builtin(Stage),
+    Analyzer(crate::analysis::Kind),
     Vst3 {
         name: String,
         key: PluginKey,
+        #[serde(default)]
+        state: crate::plugins::vst3::ParameterSnapshot,
     },
+    Hosted { name: String, key: soundrouter_hosted::PluginKey, #[serde(default)] state: soundrouter_hosted::ParameterSnapshot },
     Extension {
         id: String,
         name: String,
@@ -113,7 +638,8 @@ impl EffectKind {
     pub fn name(&self) -> &str {
         match self {
             Self::Builtin(filter) => filter.name(),
-            Self::Vst3 { name, .. } | Self::Extension { name, .. } => name,
+            Self::Analyzer(kind) => kind.name(),
+            Self::Vst3 { name, .. } | Self::Hosted { name, .. } | Self::Extension { name, .. } => name,
         }
     }
 
@@ -123,7 +649,9 @@ impl EffectKind {
         }
         match self {
             Self::Builtin(stage) => stage.valid(),
-            Self::Vst3 { name, .. } => channels <= 2 && !name.trim().is_empty(),
+            Self::Analyzer(_) => true,
+            Self::Vst3 { name, state, .. } => channels <= 2 && !name.trim().is_empty() && state.validate().is_ok(),
+            Self::Hosted {name, state, ..} => channels <= 2 && !name.trim().is_empty() && state.validate().is_ok(),
             Self::Extension { id, name, stages } => valid_extension(id, name, stages),
         }
     }
@@ -153,9 +681,22 @@ pub struct Effect {
 /// Sources and monitors sit outside the dependency graph. Only effects and the
 /// bus consume one block and produce another. Parallel channel wires count once.
 pub fn execution_order(effects: &[Effect], wires: &[Wire]) -> Option<Vec<Node>> {
-    let mut stages = Vec::with_capacity(effects.len() + 1);
+    execution_order_with_plugins(effects, &[], wires)
+}
+
+pub fn execution_order_with_plugins(effects: &[Effect], plugins: &[PluginNode], wires: &[Wire]) -> Option<Vec<Node>> {
+    let mut stages = Vec::with_capacity(effects.len() + plugins.len() + 1);
     stages.push(Node::Bus);
     stages.extend(effects.iter().map(|effect| Node::Effect(effect.id)));
+    // Input and output adapters are stream endpoints. Only processing and
+    // analyzer nodes participate in the dependency graph and can introduce a
+    // feedback cycle.
+    stages.extend(
+        plugins
+            .iter()
+            .filter(|plugin| plugin.runtime.is_processor())
+            .map(|plugin| Node::Plugin(plugin.id)),
+    );
     let mut successors = vec![Vec::new(); stages.len()];
     let mut waiting = vec![0; stages.len()];
     for wire in wires {
@@ -231,4 +772,5 @@ mod tests {
                     && wire.to.node() != Node::Effect(eq))
         );
     }
+
 }

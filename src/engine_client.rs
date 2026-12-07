@@ -64,7 +64,7 @@ pub fn serve(client: &Client, publish: bool, announce: bool) -> Result<(), Strin
             let _ = out.flush();
         }
     };
-    let result = client.serve(publish, || {
+    let result = crate::plugins::host_service::serve(|| client.serve(publish, || {
         report(&Ok(()));
         if !announce {
             eprintln!(
@@ -73,7 +73,7 @@ pub fn serve(client: &Client, publish: bool, announce: bool) -> Result<(), Strin
                 client.store.display()
             );
         }
-    });
+    }));
     if result.is_err() {
         report(&result);
     }

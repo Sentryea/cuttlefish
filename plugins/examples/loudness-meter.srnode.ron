@@ -1,0 +1,9 @@
+(
+    schema: 1,
+    id: "io.cuttlefish.example.loudness",
+    name: "节目响度",
+    category: monitors,
+    runtime: analyzer(Lufs),
+    input_channels: 2,
+    output_channels: 0,
+)

@@ -50,12 +50,16 @@ pub struct Telemetry {
 }
 
 impl Telemetry {
-    pub fn record(&mut self, scope: u64, interleaved: &[f32], width: usize, master: f32) {
+    pub fn record(&mut self, scope: u64, interleaved: &[f32], width: usize, master: f32, frames: usize) {
         if self.scope != scope || self.channels.len() != width {
             self.frames = 0;
             self.scope = scope;
             self.channels.clear();
             self.channels.resize_with(width, History::default);
+        }
+        if width == 0 {
+            self.frames += frames as u64;
+            return;
         }
         for frame in interleaved.chunks_exact(width) {
             self.frames += 1;
@@ -119,14 +123,14 @@ mod tests {
         let samples: Vec<_> = (0..BIN_FRAMES * 2)
             .flat_map(|i| [if i % 2 == 0 { 2.0 } else { -2.0 }, 0.25])
             .collect();
-        stats.record(7, &samples, 2, 0.5);
+        stats.record(7, &samples, 2, 0.5, samples.len() / 2);
         let report = stats.report();
         assert_eq!(report.frames, (BIN_FRAMES * 2) as u64);
         assert_eq!(report.channels[0].wave, [[-1.0, 1.0], [-1.0, 1.0]]);
         assert_eq!(report.channels[0].clips, report.frames);
         assert_eq!(report.channels[1].rms, 0.125);
         assert_eq!(report.channels[1].clips, 0);
-        stats.record(8, &samples[..0], 2, 0.5);
+        stats.record(8, &samples[..0], 2, 0.5, 0);
         assert_eq!(stats.report().frames, 0);
     }
 }

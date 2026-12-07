@@ -3,6 +3,10 @@ use std::fs;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+mod backup;
+mod canvas;
+mod node_extensions;
+
 struct Sandbox(PathBuf);
 impl Sandbox {
     fn new() -> Self {
@@ -19,9 +23,9 @@ impl Sandbox {
         self.0.join("Boards.ron")
     }
     fn engine(&self, running: bool) -> Controller {
-        // Never start the live first-launch routing in a test. The only configured
-        // capture UID is synthetic and cannot open a real device.
+        // A legacy-style bus with a synthetic UID that cannot open a real device.
         let mut model = Model::new();
+        model.set_out_channels(2);
         model.add_source(
             &audio::DeviceInfo {
                 id: "cuttlefish.test.missing-device".into(),
@@ -80,19 +84,9 @@ fn preview_first_launch_and_v1_migration_have_separate_write_contracts() {
     let path = dir.file();
     let mut c = Controller::preview(&path).unwrap();
     let state = c.request(json!({"op":"status"})).unwrap();
-    assert_eq!(state["profiles"][0]["enabled"], true);
-    let nodes = state["profiles"][0]["nodes"].as_array().unwrap();
-    assert!(nodes.iter().any(|n| n["source_kind"] == "passthru"));
-    assert!(nodes
-        .iter()
-        .filter(|n| n["source_kind"] == "device")
-        .all(|n| n["enabled"] == false));
-    assert!(nodes
-        .iter()
-        .filter(|n| n["kind"] == "monitor")
-        .all(|n| n["volume"]
-            .as_f64()
-            .is_some_and(|v| (v - 0.8).abs() < 0.00001)));
+    assert_eq!(state["profiles"][0]["enabled"], false);
+    assert_eq!(state["profiles"][0]["nodes"], json!([]));
+    assert_eq!(state["profiles"][0]["wires"], json!([]));
     assert!(c.runtime.is_none());
     for op in [
         "profile.start",
@@ -143,6 +137,7 @@ fn preview_first_launch_and_v1_migration_have_separate_write_contracts() {
 fn clients_edit_by_id_and_share_a_revision_and_running_slot() {
     let dir = Sandbox::new();
     let mut c = dir.engine(false);
+    edit(&mut c, json!({"op":"profile.bind","id":1,"device_id":1})).unwrap();
     let a = c.request(json!({"op":"status"})).unwrap();
     let b = c.request(json!({"op":"sync","profile_id":1})).unwrap();
     assert_eq!(a, b["state"]);
@@ -199,6 +194,128 @@ fn clients_edit_by_id_and_share_a_revision_and_running_slot() {
         reopened.request(json!({"op":"status"})).unwrap()["profiles"],
         s["profiles"]
     );
+}
+
+#[test]
+fn profile_edits_support_undo_and_redo_without_restarting_audio() {
+    let dir = Sandbox::new();
+    let mut c = dir.engine(false);
+    let original = c.request(json!({"op":"status"})).unwrap();
+    let renamed = edit(
+        &mut c,
+        json!({"op":"profile.rename","id":1,"name":"人声监听"}),
+    )
+    .unwrap();
+    assert_eq!(renamed["profiles"][0]["name"], "人声监听");
+    assert_eq!(
+        renamed["history"],
+        json!({"can_undo":true,"can_redo":false})
+    );
+
+    let undone = edit(&mut c, json!({"op":"history.undo"})).unwrap();
+    assert_eq!(undone["profiles"], original["profiles"]);
+    assert_eq!(undone["history"], json!({"can_undo":false,"can_redo":true}));
+
+    let redone = edit(&mut c, json!({"op":"history.redo"})).unwrap();
+    assert_eq!(redone["profiles"][0]["name"], "人声监听");
+    assert_eq!(redone["history"], json!({"can_undo":true,"can_redo":false}));
+}
+
+#[test]
+fn history_is_per_profile_and_never_restarts_a_stopped_route() {
+    let dir = Sandbox::new();
+    let mut c = dir.engine(true);
+    edit(&mut c, json!({"op":"profile.rename","id":1,"name":"First"})).unwrap();
+    edit(&mut c, json!({"op":"profile.stop","id":1})).unwrap();
+    let b =
+        edit(&mut c, json!({"op":"profile.create","name":"Second"})).unwrap()["active_id"].clone();
+    edit(
+        &mut c,
+        json!({"op":"profile.rename","id":b,"name":"Separate"}),
+    )
+    .unwrap();
+    let tmp = dir
+        .file()
+        .with_extension(format!("{}.tmp", std::process::id()));
+    fs::create_dir(&tmp).unwrap();
+    assert!(edit(&mut c, json!({"op":"history.undo","id":1})).is_err());
+    fs::remove_dir(&tmp).unwrap();
+    let s = edit(&mut c, json!({"op":"history.undo","id":1})).unwrap();
+    assert_eq!(s["active_id"], b);
+    assert_eq!(s["profiles"][0]["enabled"], false);
+    assert_ne!(s["profiles"][0]["name"], "First");
+    assert_eq!(s["profiles"][1]["name"], "Separate");
+    edit(
+        &mut c,
+        json!({"op":"profile.rename","id":1,"name":"Branch"}),
+    )
+    .unwrap();
+    assert!(edit(&mut c, json!({"op":"history.redo","id":1})).is_err());
+    assert_eq!(
+        edit(&mut c, json!({"op":"history.undo","id":b})).unwrap()["profiles"][1]["name"],
+        "Second"
+    );
+}
+
+#[test]
+fn reusable_patches_and_templates_do_not_own_endpoints_or_transport() {
+    let dir = Sandbox::new();
+    let mut c = dir.engine(false);
+    c.model.available_sources = vec![audio::DeviceInfo {
+        id: "fixture-in".into(),
+        name: "测试输入".into(),
+        channels: 2,
+        is_default: false,
+        sample_rate: 48000,
+    }];
+    let s = edit(
+        &mut c,
+        json!({"op":"preset.create","template":"swap","input":"fixture-in","name":"左右互换"}),
+    )
+    .unwrap();
+    let p = s["profiles"].as_array().unwrap().last().unwrap();
+    assert_eq!(
+        (p["device_id"].clone(), p["enabled"].clone()),
+        (Value::Null, json!(false))
+    );
+    for wire in p["wires"].as_array().unwrap() {
+        assert_ne!(wire["to"]["channel"], wire["from"]["channel"]);
+    }
+    assert_eq!(p["wires"].as_array().unwrap().len(), 2);
+    let voice = edit(
+        &mut c,
+        json!({"op":"preset.create","template":"voice","input":"fixture-in"}),
+    )
+    .unwrap();
+    let voice = voice["profiles"].as_array().unwrap().last().unwrap();
+    assert_eq!(
+        voice["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|n| n["kind"] == "effect")
+            .count(),
+        2
+    );
+    let id = voice["id"].clone();
+    edit(&mut c, json!({"op":"profile.bind","id":id,"device_id":1})).unwrap();
+    edit(&mut c, json!({"op":"preset.save","id":id,"name":"主播"})).unwrap();
+    drop(c);
+    let mut c = Controller::open(&dir.file(), false).unwrap();
+    assert_eq!(c.status()["presets"], json!(["主播"]));
+    let s = edit(
+        &mut c,
+        json!({"op":"preset.create","preset":"主播","name":"客席"}),
+    )
+    .unwrap();
+    let fresh = s["profiles"].as_array().unwrap().last().unwrap();
+    assert_eq!(fresh["device_id"], Value::Null);
+    assert_eq!(fresh["enabled"], false);
+    assert_eq!(fresh["wires"], voice["wires"]);
+    assert_eq!(fresh["nodes"], voice["nodes"]);
+    let deleted = edit(&mut c, json!({"op":"preset.delete","preset":"主播"})).unwrap();
+    assert_eq!(deleted["profiles"], s["profiles"]);
+    assert_eq!(deleted["presets"], json!([]));
 }
 
 #[test]
@@ -272,6 +389,17 @@ fn concurrent_config_owners_cannot_overwrite_a_newer_file() {
         Controller::preview(&path).unwrap().status()["profiles"],
         s["profiles"]
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn an_inherited_descriptor_does_not_extend_a_finished_write_transaction() {
+    let dir = Sandbox::new();
+    let guard = write_guard(&dir.file(), None).unwrap();
+    let _inherited = guard.0.try_clone().unwrap();
+    assert!(write_guard(&dir.file(), None).is_err());
+    drop(guard);
+    assert!(write_guard(&dir.file(), None).is_ok());
 }
 
 #[test]
@@ -385,4 +513,143 @@ fn plugin_scan_insert_canvas_and_snapshot_survive_rescan_and_restart() {
     assert_eq!(saved["position"], json!({"x":36.0,"y":92.0}));
     assert_eq!(saved["bypass"], true);
     assert_eq!(saved["stages"], json!([{"Gain":{"db":-2.0}}]));
+}
+
+#[test]
+fn profile_rate_is_persisted_and_cannot_change_via_edit_or_undo_while_running() {
+    let dir = Sandbox::new();
+    let mut c = dir.engine(false);
+    assert_eq!(c.status()["profiles"][0]["sample_rate"], 44100);
+    for rate in [0, 44099, 192001] {
+        assert!(edit(&mut c, json!({"op":"profile.rate","id":1,"sample_rate":rate})).is_err());
+    }
+    edit(&mut c, json!({"op":"profile.rate","id":1,"sample_rate":96000})).unwrap();
+    edit(&mut c, json!({"op":"profile.start","id":1})).unwrap();
+    assert!(edit(&mut c, json!({"op":"profile.rate","id":1,"sample_rate":48000})).is_err());
+    assert!(edit(&mut c, json!({"op":"history.undo","id":1})).is_err());
+    assert_eq!(c.model.sample_rate, 96000);
+    edit(&mut c, json!({"op":"profile.stop","id":1})).unwrap();
+    edit(&mut c, json!({"op":"history.undo","id":1})).unwrap();
+    assert_eq!(c.model.sample_rate, 44100);
+    edit(&mut c, json!({"op":"history.redo","id":1})).unwrap();
+    drop(c);
+    let c = Controller::preview(&dir.file()).unwrap();
+    assert_eq!(c.model.sample_rate, 96000);
+    assert!(!c.model.enabled);
+}
+
+#[test]
+fn shared_effect_settings_preserve_the_graph_and_undo_in_the_edited_profile() {
+    let dir = Sandbox::new();
+    let mut c = dir.engine(false);
+    let add = |c: &mut Controller, id, builtin| {
+        edit(c, json!({"op":"effect.add","id":id,"plugin_id":builtin})).unwrap();
+    };
+    add(&mut c, 1, "builtin:gain");
+    edit(&mut c, json!({"op":"node.update","id":1,"node":"effect:1","patch":{"stages":[{"Gain":{"db":-9.0}}]}})).unwrap();
+    edit(
+        &mut c,
+        json!({"op":"effect.preset.save","id":1,"node":"effect:1","name":"旁白"}),
+    )
+    .unwrap();
+    let id = edit(&mut c, json!({"op":"profile.create"})).unwrap()["active_id"]
+        .as_u64()
+        .unwrap();
+    add(&mut c, id, "builtin:gain");
+    add(&mut c, id, "builtin:limiter");
+    edit(
+        &mut c,
+        json!({"op":"node.move","id":id,"node":"effect:1","position":{"x":39,"y":70}}),
+    )
+    .unwrap();
+    edit(
+        &mut c,
+        json!({"op":"node.update","id":id,"node":"effect:1","patch":{"bypass":true}}),
+    )
+    .unwrap();
+    let before = c.model.profiles[1].clone();
+    let command = |op, node| json!({"op":op,"id":id,"node":node,"name":"旁白"});
+    assert!(edit(&mut c, command("effect.preset.apply", "effect:2")).is_err());
+    edit(&mut c, command("effect.preset.apply", "effect:1")).unwrap();
+    let mut copy = c.model.profiles[1].clone();
+    assert_eq!(copy.effects[0].kind, c.model.profiles[0].effects[0].kind);
+    copy.effects[0].kind = before.effects[0].kind.clone();
+    assert_eq!(copy, before);
+    edit(&mut c, json!({"op":"history.undo","id":id})).unwrap();
+    assert_eq!(c.model.profiles[1], before);
+    drop(c);
+    let mut c = Controller::open(&dir.file(), false).unwrap();
+    edit(&mut c, command("effect.preset.apply", "effect:1")).unwrap();
+    edit(&mut c, command("effect.preset.factory", "effect:1")).unwrap();
+    assert_eq!(before, c.model.profiles[1]);
+    edit(&mut c, command("effect.preset.delete", "effect:1")).unwrap();
+    assert!(c.saved.effect_presets.is_empty());
+}
+
+#[test]
+fn microphone_and_app_templates_route_program_and_detector_independently() {
+    use crate::profile::{EffectKind, Endpoint::*, Stage};
+    let dir = Sandbox::new();
+    let mut c = dir.engine(false);
+    let device = audio::DeviceInfo {
+        id: "fixture-io".into(),
+        name: "fixture".into(),
+        channels: 1,
+        sample_rate: 48000,
+        is_default: false,
+    };
+    c.model.available_sources = vec![device.clone()];
+    c.model.available_monitors = vec![device];
+    c.apps = vec![virtual_audio::Application {
+        id: "fixture-app".into(),
+        name: "音乐".into(),
+        icon: None,
+    }];
+    for template in [
+        "clean-mic",
+        "push-to-talk",
+        "safe-game-audio",
+        "voice-ducking",
+        "full-voice-and-ducking",
+    ] {
+        edit(&mut c,json!({"op":"preset.create","template":template,"application":"fixture-app","input":"fixture-io","output":"fixture-io"})).unwrap();
+        let p = &*c.model;
+        assert!(!p.enabled && p.device_id.is_none());
+        assert_eq!(p.monitors.len(), 1);
+        assert!(crate::profile::execution_order(&p.effects, &p.wires).is_some());
+        if template == "push-to-talk" {
+            assert_eq!(
+                p.effects[0].kind,
+                EffectKind::Builtin(Stage::Mute { muted: true })
+            );
+        }
+        if template.contains("ducking") {
+            let key = p
+                .effects
+                .iter()
+                .find(|e| matches!(e.kind, EffectKind::Builtin(Stage::Compressor { .. })))
+                .unwrap()
+                .id;
+            assert!(p.wires.iter().any(|w| w.to
+                == EffectIn {
+                    id: key,
+                    channel: 2
+                }
+                && matches!(w.from, EffectOut { channel: 0, .. })));
+            assert!(p.wires.iter().any(|w| w.from
+                == Source {
+                    device: 0,
+                    channel: 1
+                }
+                && w.to
+                    == EffectIn {
+                        id: key,
+                        channel: 1
+                    }));
+        }
+    }
+    assert_eq!(
+        Controller::preview(&dir.file()).unwrap().model.profiles,
+        c.model.profiles
+    );
 }

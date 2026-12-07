@@ -1,7 +1,7 @@
 use super::library;
 use crate::audio::{self, Shared, StreamInfo, StreamState, Target};
-use crate::model::{Profile, SourceKind, VirtualDevice};
-use crate::profile::{Endpoint, Node};
+use crate::model::{virtual_io_id, Profile, SourceKind, VirtualDevice};
+use crate::profile::{Endpoint, Node, PluginTarget};
 use crate::{runtime, virtual_audio};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -11,6 +11,9 @@ fn source_type(kind: &SourceKind) -> &'static str {
         SourceKind::Device => "device",
         SourceKind::PassThru => "passthru",
         SourceKind::Application => "application",
+        SourceKind::System => "system",
+        SourceKind::Network => "network",
+        SourceKind::File => "file",
     }
 }
 
@@ -20,6 +23,7 @@ fn node_id(p: &Profile, node: Node) -> String {
     let (id, duplicate) = match node {
         Node::Bus => return "bus".into(),
         Node::Effect(id) => return format!("effect:{id}"),
+        Node::Plugin(id) => return format!("plugin:{id}"),
         Node::Source(i) => {
             let s = &p.sources[i];
             (
@@ -47,12 +51,13 @@ fn node_id(p: &Profile, node: Node) -> String {
 
 pub(super) fn resolve_node(p: &Profile, id: &str) -> Result<Node, String> {
     if id == "bus" {
-        return Ok(Node::Bus);
+        return p.bus_present.then_some(Node::Bus).ok_or_else(|| "方案没有输出总线。".into());
     }
     (0..p.sources.len())
         .map(Node::Source)
         .chain((0..p.monitors.len()).map(Node::Monitor))
         .chain(p.effects.iter().map(|e| Node::Effect(e.id)))
+        .chain(p.plugins.iter().map(|n| Node::Plugin(n.id)))
         .find(|&node| node_id(p, node) == id)
         .ok_or_else(|| "节点不存在。".into())
 }
@@ -80,6 +85,8 @@ impl Port {
             (Node::Bus, false) => Endpoint::OutputIn { channel },
             (Node::Effect(id), true) => Endpoint::EffectOut { id, channel },
             (Node::Effect(id), false) => Endpoint::EffectIn { id, channel },
+            (Node::Plugin(id), true) => Endpoint::PluginOut { id, channel },
+            (Node::Plugin(id), false) => Endpoint::PluginIn { id, channel },
             _ => return Err("端口方向无效。".into()),
         })
     }
@@ -92,25 +99,70 @@ pub(super) fn profile(p: &Profile) -> Value {
             .find(|t| t.node == node)
             .map(|t| json!({"x":t.x,"y":t.y}))
     };
-    let mut nodes = vec![
-        json!({"id":"bus","kind":"bus","name":"主输出","channels":p.out_channels,"channel_names":p.out_names,
-        "muted":p.muted,"volume":p.volume,"position":pos(Node::Bus)}),
-    ];
-    nodes.extend(p.sources.iter().enumerate().map(|(i,s)| json!({"id":node_id(p,Node::Source(i)),"kind":"source","source_kind":source_type(&s.kind),"uid":s.id,
-        "name":s.name,"channels":s.channels,"enabled":s.enabled,"format":s.format,"volume":s.volume,"muted":s.muted,"position":pos(Node::Source(i))})));
-    nodes.extend(p.monitors.iter().enumerate().map(|(i,m)| json!({"id":node_id(p,Node::Monitor(i)),"kind":"monitor","uid":m.id,
-        "name":m.name,"channels":m.channels,"enabled":m.enabled,"format":m.format,"volume":m.volume,"muted":m.muted,"position":pos(Node::Monitor(i))})));
+    let mut nodes = Vec::new();
+    if p.bus_present {
+        nodes.push(json!({"id":"bus","kind":"bus","name":"主输出","channels":p.out_channels,"channel_names":p.out_names,
+            "muted":p.muted,"volume":p.volume,"position":pos(Node::Bus)}));
+    }
+    nodes.extend(p.sources.iter().enumerate().map(|(i,s)| {
+        let mut node = json!({"id":node_id(p,Node::Source(i)),"kind":"source","source_kind":source_type(&s.kind),"uid":s.id,
+            "name":s.name,"channels":s.channels,"enabled":s.enabled,"format":s.format,"volume":s.volume,"muted":s.muted,"position":pos(Node::Source(i))});
+        if s.kind == SourceKind::Device {
+            if let Some(id) = virtual_io_id(&s.id) { node["virtual_device_id"] = id.into(); }
+        }
+        if p.pending.contains(&Node::Source(i)) { node["pending"] = true.into(); node["uid"] = "".into(); }
+        if let Some(settings)=p.network.get(&s.id) {node["network"]=json!(settings);}
+        if s.kind == SourceKind::File {
+            if let Some(file) = p.files.get(&s.id) {
+                node["file"] = json!({"path":file.path,"paused":file.paused,"looped":file.looped,"position_ms":file.position_ms,"duration_ms":file.duration_ms,"sample_rate":file.sample_rate});
+            }
+        }
+        node
+    }));
+    nodes.extend(p.monitors.iter().enumerate().map(|(i,m)| {
+        let mut node = json!({"id":node_id(p,Node::Monitor(i)),"kind":"monitor","uid":m.id,
+            "name":m.name,"channels":m.channels,"enabled":m.enabled,"format":m.format,"volume":m.volume,"muted":m.muted,"position":pos(Node::Monitor(i))});
+        if let Some(id) = virtual_io_id(&m.id) { node["virtual_device_id"] = id.into(); }
+        if p.pending.contains(&Node::Monitor(i)) { node["pending"] = true.into(); node["uid"] = "".into(); }
+        if let Some(settings)=p.network.get(&m.id) {node["network"]=json!(settings);}
+        if let Some(recorder) = p.recorders.get(&m.id) { node["recorder"] = json!({"path":recorder.path,"wav_encoding":recorder.wav_encoding,"append":recorder.append,"sample_rate":recorder.sample_rate,"timestamped":recorder.timestamped,"policy":recorder.policy}); }
+        node
+    }));
     nodes.extend(p.effects.iter().map(|e| {
         let (kind,id,stages) = library::describe(&e.kind);
-        json!({"id":node_id(p,Node::Effect(e.id)),"kind":"effect","effect_kind":kind,"plugin_id":id,"name":e.kind.name(),
-            "channels":e.channels,"bypass":e.bypass,"stages":stages,"position":pos(Node::Effect(e.id))})
+        let mut node = json!({"id":node_id(p,Node::Effect(e.id)),"kind":"effect","effect_kind":kind,"plugin_id":id,"name":e.kind.name(),
+            "channels":e.channels,"bypass":e.bypass,"stages":stages,"position":pos(Node::Effect(e.id))});
+        if let crate::profile::EffectKind::Vst3 { state, .. } = &e.kind { node["parameters"] = json!(state.parameters); }
+        if let crate::profile::EffectKind::Hosted { state, .. } = &e.kind { node["parameters"] = json!(state.parameters); }
+        if matches!(&e.kind, crate::profile::EffectKind::Builtin(s) if s.accepts_sidechain()) { node["sidechain"] = true.into(); }
+        node
+    }));
+    nodes.extend(p.plugins.iter().map(|plugin| {
+        let mut node = json!({"id":node_id(p,Node::Plugin(plugin.id)),"kind":"plugin",
+            "plugin_id":format!("node:{}",plugin.plugin_id),"name":plugin.name,"category":plugin.category.key(),
+            "runtime":plugin.runtime.key(),"channels":plugin.channels(),"input_channels":plugin.input_channels,
+            "output_channels":plugin.output_channels,"stages":plugin.stages,"parameters":plugin.parameters,
+            "volume":plugin.volume,"muted":plugin.muted,"enabled":plugin.enabled,"bypass":plugin.bypass,
+            "position":pos(Node::Plugin(plugin.id)),"pending":!plugin.runtime.is_processor() && plugin.target.is_none(),
+            "uid":"","format":format!("{} 通道",plugin.channels())});
+        match &plugin.target {
+            Some(PluginTarget::Device { uid }) => node["uid"] = json!(uid),
+            Some(PluginTarget::Application { id }) => node["uid"] = json!(id),
+            Some(PluginTarget::Virtual { id }) => {
+                node["virtual_device_id"] = json!(id);
+                node["uid"] = json!(format!("cuttlefish:virtual:{id}"));
+            }
+            Some(PluginTarget::Network { settings }) => node["network"] = json!(settings),
+            _ => (),
+        }
+        node
     }));
     let wires: Vec<_> = p
         .wires
         .iter()
         .map(|w| json!({"from":Port::new(p,w.from),"to":Port::new(p,w.to)}))
         .collect();
-    json!({"id":p.id,"name":p.name,"enabled":p.enabled,"device_id":p.device_id,"nodes":nodes,"wires":wires})
+    json!({"id":p.id,"name":p.name,"sample_rate":p.sample_rate,"enabled":p.enabled,"device_id":p.device_id,"nodes":nodes,"wires":wires})
 }
 
 pub(super) fn telemetry(
@@ -126,31 +178,35 @@ pub(super) fn telemetry(
         .filter(|s| p.enabled && s.scope == p.id)
         .unwrap_or(&idle);
     let device = devices.iter().find(|d| Some(d.id) == p.device_id);
-    let bridge = |target: &Option<Target>| match (target, device) {
-        (
-            Some(Target::Virtual {
-                id,
-                channels,
-                format,
-            }),
-            Some(d),
-        ) => *id == d.id && *channels == d.channels && *format == d.format && d.enabled,
-        _ => false,
+    let bridge = |target: &Option<Target>, expected: Option<u64>| {
+        let Some(Target::Virtual { id, channels, format }) = target else { return false };
+        Some(*id) == expected && devices.iter().any(|d| d.id == *id && d.enabled && d.channels == *channels && d.format == *format)
+    };
+    let io_matches = |target: &Option<Target>, uid: &str| match virtual_io_id(uid) {
+        Some(id) => bridge(target, Some(id)),
+        None => matches!(target, Some(Target::Device(id)) if id == uid),
     };
     let mut streams = Vec::new();
+    let mut node_levels = Vec::new();
+    let mut levels = |node, values: &[audio::Level], width: usize| {
+        node_levels.push(json!({"node":node_id(p, node), "levels":&values[..width.min(values.len())]}));
+    };
     for (i, s) in p.sources.iter().enumerate() {
         let info = audio.sources.get(i).filter(|x| {
-            s.enabled
+            s.enabled && !p.pending.contains(&Node::Source(i))
                 && match s.kind {
-                    SourceKind::Device => {
-                        matches!(&x.target,Some(Target::Device(id)) if *id == s.id)
-                    }
+                    SourceKind::Device => io_matches(&x.target, &s.id),
                     SourceKind::Application => {
                         matches!(&x.target,Some(Target::Application(id)) if *id == s.id)
                     }
-                    SourceKind::PassThru => bridge(&x.target),
+                    SourceKind::Network => matches!(&x.target,Some(Target::Network{id,settings}) if id==&s.id && p.network.get(id)==Some(settings)),
+                    SourceKind::System => matches!(x.target, Some(Target::System)),
+                    SourceKind::File => matches!(&x.target, Some(Target::MediaInput { id, file }) if id == &s.id && p.files.get(id) == Some(file)),
+                    SourceKind::PassThru => bridge(&x.target, p.device_id),
                 }
         });
+        levels(Node::Source(i), info.filter(|s| s.state == StreamState::Running)
+            .map_or(&[], |s| s.source_levels.as_slice()), s.channels);
         streams.push(stream(
             info,
             Some(node_id(p, Node::Source(i))),
@@ -159,23 +215,57 @@ pub(super) fn telemetry(
         ));
     }
     for (i, m) in p.monitors.iter().enumerate() {
-        let info = audio
-            .monitors
-            .get(i)
-            .filter(|x| m.enabled && matches!(&x.target,Some(Target::Device(id)) if *id == m.id));
+        let recorder = p.recorders.get(&m.id);
+        let info = audio.monitors.get(i).filter(|x| m.enabled && !p.pending.contains(&Node::Monitor(i)) && match (&x.target, recorder) {
+            (Some(Target::MediaOutput { id, recorder: running }), Some(settings)) => id == &m.id && running == settings,
+            (Some(Target::Network{id,settings}),None) => id==&m.id && p.network.get(id)==Some(settings),
+            (_, None) => io_matches(&x.target, &m.id),
+            _ => false,
+        });
+        levels(Node::Monitor(i), info.filter(|s| s.state == StreamState::Running)
+            .map_or(&[], |s| s.levels.as_slice()), m.channels);
+        let last = if info.is_none() { recorder.and_then(|r| audio::media::last_take(p.id, &m.id, &r.path)) } else { None };
         streams.push(stream(
-            info,
+            info.or(last.as_ref()),
             Some(node_id(p, Node::Monitor(i))),
             &m.name,
             "monitor",
         ));
     }
+    for effect in &p.effects {
+        let reading = audio.effect_levels.iter().find(|(id, _)| *id == effect.id);
+        levels(Node::Effect(effect.id), reading.map_or(&[], |(_, v)| v.as_slice()), effect.channels);
+    }
+    let bindings = crate::plugins::nodes::bindings(p);
+    for (plugin, &(_, compiled)) in p.plugins.iter().zip(&bindings) {
+        let editor = Node::Plugin(plugin.id);
+        let target = crate::plugins::nodes::target(plugin, |id| devices.iter().find(|d| d.id == id && d.enabled)
+            .map(|d| Target::Virtual { id, channels:d.channels, format:d.format }));
+        match compiled {
+            Node::Source(index) | Node::Monitor(index) => {
+                let input = matches!(compiled, Node::Source(_));
+                let info = if input { audio.sources.get(index) } else { audio.monitors.get(index) }
+                    .filter(|info| target.is_some() && info.target == target);
+                let values = info.filter(|info| info.state == StreamState::Running)
+                    .map_or(&[][..], |info| if input { info.source_levels.as_slice() } else { info.levels.as_slice() });
+                levels(editor, values, plugin.channels());
+                streams.push(stream(info, Some(node_id(p, editor)), &plugin.name, if input { "source" } else { "monitor" }));
+            }
+            Node::Effect(id) => {
+                let reading = audio.effect_levels.iter().find(|(effect, _)| *effect == id);
+                levels(editor, reading.map_or(&[], |(_, values)| values.as_slice()), plugin.channels());
+            }
+            _ => unreachable!("compiled plugin binding"),
+        }
+    }
+    let bus_width = if p.bus_present { p.out_channels } else { 0 };
+    if p.bus_present { levels(Node::Bus, &audio.bus, bus_width); }
     if let Some(d) = device {
         streams.push(stream(
             audio
                 .monitors
-                .get(p.monitors.len())
-                .filter(|x| bridge(&x.target)),
+                .get(p.monitors.len() + p.plugins.iter().filter(|p| p.runtime.is_output()).count())
+                .filter(|x| bridge(&x.target, p.device_id)),
             None,
             &d.name,
             "virtual",
@@ -185,19 +275,69 @@ pub(super) fn telemetry(
     let channels: Vec<_> = report
         .channels
         .iter()
-        .take(p.out_channels)
+        .take(bus_width)
         .map(|c| json!({"wave":c.wave,"peak":c.peak,"rms":c.rms,"clips":c.clips}))
         .collect();
+    let effect_node = |id| p.effects.iter().find(|effect| effect.id == id && !effect.bypass)
+        .map(|effect| Node::Effect(effect.id)).or_else(|| bindings.iter().find(|(_, node)| *node == Node::Effect(id))
+            .and_then(|(id, _)| p.plugins.iter().find(|plugin| plugin.id == *id && !plugin.bypass).map(|plugin| Node::Plugin(plugin.id))));
     let errors: Vec<_> = audio
         .effect_errors
         .iter()
-        .filter(|e| {
-            p.effects
-                .iter()
-                .any(|effect| effect.id == e.id && !effect.bypass)
-        })
-        .map(|e| json!({"node":node_id(p,Node::Effect(e.id)),"error":e.error}))
+        .filter_map(|error| effect_node(error.id).map(|node| json!({"node":node_id(p,node),"error":error.error})))
         .collect();
+    let analyzers: Vec<_> = audio.analyzers.iter()
+        .filter_map(|(id, reading)| effect_node(*id).map(|node| json!({"node":node_id(p, node), "reading":reading}))).collect();
+    let runtime = snapshot.runtimes.get(&p.id).filter(|_| p.enabled);
+    let plan = p.plan(|id| devices.iter().find(|d| d.id == id && d.enabled));
+    let latency_matches = audio.latency.sample_rate == p.sample_rate
+        && audio.latency.graph.as_ref().is_some_and(|graph| graph.scope == plan.graph.scope
+            && graph.wires == plan.graph.wires && graph.effects == plan.graph.effects
+            && graph.out_channels == plan.graph.out_channels)
+        && audio.sources.iter().map(|i| &i.target).eq(plan.sources.iter())
+        && audio.monitors.iter().map(|i| &i.target).eq(plan.outputs.iter());
+    let fallback_latency;
+    let latency = if !p.enabled {
+        &idle.latency
+    } else if latency_matches {
+        &audio.latency
+    } else {
+        // Empty enabled canvases have a runtime clock but need no mixer.
+        // A newly started nonempty graph reports coverage while I/O opens.
+        let opening_stream = |target: &Option<Target>| {
+            let mut info = StreamInfo::default();
+            info.target = target.clone();
+            if let Some(Target::Virtual { id, .. }) = target {
+                if !publish || snapshot.devices.iter().any(|(device,status)| device == id && matches!(status,
+                    virtual_audio::Status::Unavailable | virtual_audio::Status::Disabled | virtual_audio::Status::Failed(_))) {
+                    info.target = None;
+                }
+            }
+            info
+        };
+        let opening = Shared {
+            sources:plan.sources.iter().map(&opening_stream).collect(),
+            monitors:plan.outputs.iter().map(opening_stream).collect(),
+            ..Default::default()
+        };
+        fallback_latency = audio::latency::estimate(&plan.graph, &opening, &[], p.sample_rate, 0.0);
+        &fallback_latency
+    };
+    let latency_node = |node| {
+        if let Some((id, _)) = bindings.iter().find(|(_, compiled)| *compiled == node) {
+            return node_id(p, Node::Plugin(*id));
+        }
+        match node {
+            Node::Monitor(index) if index >= p.monitors.len() => format!("virtual-output:{}", p.device_id.unwrap_or_default()),
+            _ => node_id(p, node),
+        }
+    };
+    let path: Vec<_> = latency.path.iter().map(|&node| latency_node(node)).collect();
+    let unknowns: Vec<_> = latency.unknowns.iter().map(|i| json!({"node":latency_node(i.node), "reason":i.reason})).collect();
+    let latency = json!({"method":"buffer-estimate", "status":latency.status,
+        "total_ms":latency.total_ms,"known_ms":latency.known_ms,"input_ms":latency.input_ms,
+        "nodes_ms":latency.nodes_ms,"output_ms":latency.output_ms,"scheduling_ms":latency.scheduling_ms,
+        "path":path,"unknowns":unknowns,"exclusions":latency.exclusions});
     let statuses: Vec<_> = devices
         .iter()
         .map(|d| {
@@ -224,9 +364,9 @@ pub(super) fn telemetry(
             json!({"id":d.id,"status":status,"error":error})
         })
         .collect();
-    json!({"profile_id":p.id,"sample_rate":audio::ENGINE_RATE as u32,"bin_frames":audio::WAVE_BIN_FRAMES,"max_bins":audio::WAVE_BINS,
-        "frames":report.frames,"channels":channels,"bus":&audio.bus[..audio.bus.len().min(p.out_channels)],"streams":streams,"effect_errors":errors,
-        "device_statuses":statuses,"adjustable_format":snapshot.adjustable_format})
+    json!({"profile_id":p.id,"sample_rate":p.sample_rate,"bin_frames":audio::WAVE_BIN_FRAMES,"max_bins":audio::WAVE_BINS,
+        "frames":report.frames,"channels":channels,"bus":&audio.bus[..audio.bus.len().min(bus_width)],"streams":streams,"node_levels":node_levels,"effect_errors":errors,"analyzers":analyzers,
+        "device_statuses":statuses,"adjustable_format":snapshot.adjustable_format,"runtime":runtime,"latency":latency})
 }
 
 fn stream(info: Option<&StreamInfo>, node: Option<String>, name: &str, direction: &str) -> Value {
@@ -237,6 +377,74 @@ fn stream(info: Option<&StreamInfo>, node: Option<String>, name: &str, direction
         StreamState::Running => "running",
         StreamState::Failed => "failed",
     };
-    json!({"node":node,"name":name,"direction":direction,"state":state,"error":i.error,"frames":i.frames,"dropouts":i.dropouts,
-        "levels":i.levels,"sample_rate":i.sample_rate,"buffer_frames":i.buffer_frames,"channels":i.channels})
+    let mut row = json!({"node":node,"name":name,"direction":direction,"state":state,"error":i.error,"frames":i.frames,"dropouts":i.dropouts,
+        "levels":i.levels,"sample_rate":i.sample_rate,"buffer_frames":i.buffer_frames,"channels":i.channels,"latency":i.latency});
+    if let Some(media) = &i.media { row["media"] = json!(media); }
+    row
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::profile::{PluginCategory, Stage};
+
+    #[test]
+    fn enabled_empty_canvas_serializes_its_clock_without_opening_an_audio_engine() {
+        let mut model = crate::model::Model::new();
+        model.set_running(true);
+        let mut snapshot = runtime::Snapshot::default();
+        snapshot.runtimes.insert(model.id,runtime::ProfileRuntime {started_at_ms:1_800_000_000_000,elapsed_ms:1234});
+        let value = telemetry(&model,&model.devices,&snapshot,false);
+        assert_eq!(value["runtime"],json!({"started_at_ms":1_800_000_000_000u64,"elapsed_ms":1234}));
+        assert_eq!(value["latency"]["status"],"no-path");
+        assert!(value["latency"]["total_ms"].is_null());
+        model.set_running(false);
+        let value = telemetry(&model,&model.devices,&snapshot,false);
+        assert!(value["runtime"].is_null());
+        assert_eq!(value["latency"]["status"],"idle");
+    }
+
+    #[test]
+    fn latency_uses_editor_plugin_ids_and_discards_positional_reports_after_a_graph_edit() {
+        let (_, definitions, errors) = crate::plugins::extension::scan_all(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("plugins/examples"));
+        assert!(errors.is_empty());
+        let get = |category| definitions.iter().find(|p|p.category == category).unwrap().instantiate();
+        let mut model = crate::model::Model::new();
+        let input = model.add_plugin_node(get(PluginCategory::Inputs)).unwrap();
+        let output = model.add_plugin_node(get(PluginCategory::Outputs)).unwrap();
+        let fx = model.add_plugin_node(get(PluginCategory::Effects)).unwrap();
+        model.sample_rate = 48_000;
+        model.plugins[0].target = Some(PluginTarget::Device {uid:"input-fixture".into()});
+        model.plugins[1].target = Some(PluginTarget::Device {uid:"output-fixture".into()});
+        model.plugins[2].stages = vec![Stage::Limiter {ceiling_db:0.,lookahead_ms:5.,release_ms:50.}];
+        assert!(model.connect(Endpoint::PluginOut {id:input,channel:0},Endpoint::PluginIn {id:fx,channel:0}));
+        assert!(model.connect(Endpoint::PluginOut {id:fx,channel:0},Endpoint::PluginIn {id:output,channel:0}));
+        model.set_running(true);
+        let plan = model.plan(|_|None);
+        let info = |target| {
+            let mut info = StreamInfo::default();
+            info.state = StreamState::Running;
+            info.target = target;
+            info.channels = Some(2);
+            info.latency = Some(audio::latency::StreamBuffer {callback_ms:1.,ring_ms:2.,..Default::default()});
+            info
+        };
+        let mut shared = Shared {scope:model.id,
+            sources:plan.sources.iter().cloned().map(&info).collect(),
+            monitors:plan.outputs.iter().cloned().map(info).collect(),..Default::default()};
+        let effect = plan.graph.effects[0].id;
+        shared.latency = audio::latency::estimate(&plan.graph,&shared,
+            &[audio::latency::EffectLatency {id:effect,frames:Some(240),unknown:Some("plugin-latency-unreported")}],48_000,0.);
+        let mut snapshot = runtime::Snapshot::default();
+        snapshot.profiles.insert(model.id,shared);
+        let value = telemetry(&model,&model.devices,&snapshot,false);
+        assert_eq!(value["latency"]["path"],json!([format!("plugin:{input}"),format!("plugin:{fx}"),format!("plugin:{output}")]));
+        assert_eq!(value["latency"]["unknowns"],json!([{"node":format!("plugin:{fx}"),"reason":"plugin-latency-unreported"}]));
+        model.plugins.clear();
+        model.wires.clear();
+        let value = telemetry(&model,&model.devices,&snapshot,false);
+        assert_eq!(value["latency"]["status"],"no-path");
+        assert_eq!(value["latency"]["path"],json!([]));
+    }
 }

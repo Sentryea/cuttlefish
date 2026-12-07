@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use virtual_audio::{Status, SyncReport};
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -170,8 +170,32 @@ struct Configuration {
 #[derive(Clone, Default)]
 pub struct Snapshot {
     pub profiles: BTreeMap<u64, audio::Shared>,
+    pub runtimes: BTreeMap<u64, ProfileRuntime>,
     pub devices: Vec<(u64, Status)>,
     pub adjustable_format: bool,
+}
+
+/// One enabled lifetime, independent of device and mixer reconstruction.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct ProfileRuntime {
+    pub started_at_ms: u64,
+    pub elapsed_ms: u64,
+}
+
+struct Started {
+    wall_ms: u64,
+    monotonic: Instant,
+}
+
+fn configure_clocks(clocks: &mut BTreeMap<u64, Started>, next: &Configuration) {
+    clocks.retain(|id, _| next.profiles.iter().any(|p| p.id == *id && p.enabled));
+    for profile in next.profiles.iter().filter(|p| p.enabled) {
+        clocks.entry(profile.id).or_insert_with(|| Started {
+            wall_ms: SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default()
+                .as_millis().min(u128::from(u64::MAX)) as u64,
+            monotonic: Instant::now(),
+        });
+    }
 }
 
 enum Command {
@@ -180,6 +204,7 @@ enum Command {
 }
 
 struct Running {
+    rate: u32,
     engine: audio::Engine,
     plan: audio::Plan,
 }
@@ -256,15 +281,23 @@ fn run(inbox: Receiver<Command>, shared: Arc<Mutex<Snapshot>>, publish: bool) {
     let mut driver = publish.then(Driver::new);
     let mut desired = Configuration::default();
     let mut engines: BTreeMap<RunKey, Running> = BTreeMap::new();
+    let mut clocks = BTreeMap::new();
     'running: loop {
         match inbox.recv_timeout(Duration::from_millis(33)) {
-            Ok(Command::Configure(next)) => desired = next,
+            Ok(Command::Configure(next)) => {
+                configure_clocks(&mut clocks, &next);
+                desired = next;
+            }
             Ok(Command::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
             Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
         while let Ok(command) = inbox.try_recv() {
             match command {
-                Command::Configure(next) => desired = next,
+                Command::Configure(next) => {
+                    // Do not coalesce away a stop/start between two audio ticks.
+                    configure_clocks(&mut clocks, &next);
+                    desired = next;
+                }
                 Command::Stop => break 'running,
             }
         }
@@ -278,21 +311,20 @@ fn run(inbox: Receiver<Command>, shared: Arc<Mutex<Snapshot>>, publish: bool) {
                 .any(|p| p.enabled && RunKey::of(p) == *key)
         });
         for profile in desired.profiles.iter().filter(|p| p.enabled) {
-            let device = driver.as_ref().and_then(|d| {
-                desired
-                    .devices
-                    .iter()
-                    .find(|v| Some(v.id) == profile.device_id && d.active_format_matches(v))
+            let plan = profile.plan(|id| {
+                let d = driver.as_ref()?;
+                desired.devices.iter().find(|v| v.id == id && d.active_format_matches(v))
             });
-            let plan = profile.plan(device);
             let key = RunKey::of(profile);
             if plan.sources.iter().all(Option::is_none) && plan.outputs.iter().all(Option::is_none)
             {
                 engines.remove(&key);
                 continue;
             }
+            if engines.get(&key).is_some_and(|r| r.rate != profile.sample_rate) { engines.remove(&key); }
             let running = engines.entry(key).or_insert_with(|| Running {
-                engine: audio::Engine::new(),
+                engine: audio::Engine::at_rate(profile.sample_rate),
+                rate: profile.sample_rate,
                 plan: audio::Plan::default(),
             });
             if running.plan != plan {
@@ -301,6 +333,10 @@ fn run(inbox: Receiver<Command>, shared: Arc<Mutex<Snapshot>>, publish: bool) {
             }
         }
         let state = Snapshot {
+            runtimes: clocks.iter().map(|(&id, started)| (id, ProfileRuntime {
+                started_at_ms: started.wall_ms,
+                elapsed_ms: started.monotonic.elapsed().as_millis().min(u128::from(u64::MAX)) as u64,
+            })).collect(),
             profiles: engines
                 .values()
                 .map(|r| (r.plan.graph.scope, r.engine.snapshot()))
@@ -349,6 +385,63 @@ mod tests {
             );
             thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    #[test]
+    fn empty_profiles_have_a_clock_that_survives_edits_and_rate_reconfiguration() {
+        let mut model = model::Model::new();
+        let id = model.id;
+        let mut runtime = Service::new(false);
+        model.set_running(true);
+        runtime.configure(&model);
+        until(|| runtime.snapshot().runtimes.contains_key(&id));
+        let start = runtime.snapshot().runtimes[&id].started_at_ms;
+        assert!(start > 1_700_000_000_000);
+        assert!(runtime.snapshot().profiles.is_empty(), "an empty canvas opens no stream");
+        until(|| runtime.snapshot().runtimes[&id].elapsed_ms >= 30);
+        let elapsed = runtime.snapshot().runtimes[&id].elapsed_ms;
+        model.name = "Renamed while running".into();
+        model.sample_rate = 96_000;
+        runtime.configure(&model);
+        until(|| runtime.snapshot().runtimes[&id].elapsed_ms > elapsed);
+        assert_eq!(runtime.snapshot().runtimes[&id].started_at_ms, start);
+
+        // Exercise two queued configurations without waiting for the stop tick.
+        model.set_running(false);
+        runtime.configure(&model);
+        model.set_running(true);
+        runtime.configure(&model);
+        until(|| runtime.snapshot().runtimes[&id].started_at_ms > start);
+        model.set_running(false);
+        runtime.configure(&model);
+        until(|| !runtime.snapshot().runtimes.contains_key(&id));
+    }
+
+    #[test]
+    fn device_exclusive_profiles_each_own_their_enabled_lifetime() {
+        let mut model = model::Model::new();
+        model.bind_device(Some(1));
+        model.set_running(true);
+        let first = model.id;
+        let mut clocks = BTreeMap::new();
+        let config = |model: &model::Model| Configuration { profiles:model.profiles.clone(), devices:model.devices.clone() };
+        configure_clocks(&mut clocks, &config(&model));
+        clocks.get_mut(&first).unwrap().wall_ms = 1;
+        clocks.get_mut(&first).unwrap().monotonic = Instant::now() - Duration::from_secs(100);
+        assert!(model.add_profile(false));
+        model.bind_device(Some(1));
+        model.set_running(true);
+        let second = model.id;
+        configure_clocks(&mut clocks, &config(&model));
+        assert_eq!(clocks.len(), 1);
+        assert!(clocks.contains_key(&second));
+        model.select_profile(0);
+        model.set_running(true);
+        configure_clocks(&mut clocks, &config(&model));
+        assert_eq!(clocks.len(), 1);
+        assert!(clocks[&first].wall_ms > 1);
+        assert!(clocks[&first].monotonic.elapsed() < Duration::from_secs(1));
+        assert!(!clocks.contains_key(&second));
     }
 
     #[test]

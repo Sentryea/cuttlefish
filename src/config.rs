@@ -17,6 +17,10 @@ pub struct Boards {
     virtual_devices: Vec<VirtualDevice>,
     #[serde(default)]
     plugin_paths: Vec<PathBuf>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) presets: Vec<Profile>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) effect_presets: Vec<crate::control::effect_presets::EffectPreset>,
     active_id: u64,
     next_id: u64,
 }
@@ -48,6 +52,8 @@ impl Boards {
             profiles: model.profiles.clone(),
             virtual_devices: model.devices.clone(),
             plugin_paths: model.plugin_paths.clone(),
+            presets: Vec::new(),
+            effect_presets: Vec::new(),
             active_id: model.id,
             next_id: model.next_id,
         }
@@ -69,6 +75,7 @@ impl Boards {
                 .iter_mut()
                 .map(|profile| {
                     profile.device_id = Some(profile.id);
+                    profile.bus_present = true;
                     VirtualDevice {
                         id: profile.id,
                         name: profile.name.clone(),
@@ -100,17 +107,38 @@ impl Boards {
         Self::parse(&data).map(Some)
     }
 
-    fn parse(data: &str) -> Result<Self, String> {
+    pub(crate) fn parse(data: &str) -> Result<Self, String> {
         let boards: Self = ron::from_str(data).map_err(|error| error.to_string())?;
-        if !boards.valid() {
-            return Err("存档版本不受支持，或接线与设备配置无效。".to_owned());
-        }
+        boards.validate()?;
         Ok(boards)
     }
 
+    pub(crate) fn validate(&self) -> Result<(), String> {
+        if !self.valid() {
+            return Err("存档版本不受支持，或接线与设备配置无效。".to_owned());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn to_ron(&self) -> Result<String, String> {
+        ron::ser::to_string_pretty(self, ron::ser::PrettyConfig::default())
+            .map_err(|error| error.to_string())
+    }
+
+    /// Restoring a patch must never arm a recorder, including recorders in presets.
+    pub(crate) fn stop_for_restore(&mut self) {
+        for profile in self.profiles.iter_mut().chain(&mut self.presets) {
+            profile.enabled = false;
+            for monitor in &mut profile.monitors {
+                if profile.recorders.contains_key(&monitor.id) {
+                    monitor.enabled = false;
+                }
+            }
+        }
+    }
+
     pub fn save(&self, path: &Path) -> Result<(), String> {
-        let text = ron::ser::to_string_pretty(self, ron::ser::PrettyConfig::default())
-            .map_err(|error| error.to_string())?;
+        let text = self.to_ron()?;
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
         }
@@ -156,59 +184,78 @@ impl Boards {
         ids.clear();
         names.clear();
         let mut running_devices = HashSet::new();
-        let gain = |value: f32| (0.0..=1.0).contains(&value);
-        self.profiles
-            .iter()
-            .any(|profile| profile.id == self.active_id)
+        let mut preset_names = HashSet::new();
+        self.presets.len() <= MAX_PROFILES
+            && crate::control::effect_presets::valid(&self.effect_presets)
+            && self.presets.iter().all(|p| {
+                !p.enabled
+                    && p.device_id.is_none()
+                    && model::checked_name(&p.name).is_ok()
+                    && preset_names.insert(&p.name)
+                    && p.plugins.iter().all(|plugin| id_valid(plugin.id))
+                    && valid_graph(p)
+            })
+            && self.profiles.iter().any(|p| p.id == self.active_id)
             && self.profiles.iter().all(|profile| {
-                let mut effects = HashSet::new();
-                let mut placements = HashSet::new();
                 id_valid(profile.id)
                     && ids.insert(profile.id)
                     && model::checked_name(&profile.name).is_ok()
                     && names.insert(&profile.name)
-                    && gain(profile.volume)
-                    && (1..=MAX_CHANNELS).contains(&profile.out_channels)
-                    && profile.out_names.len() == profile.out_channels
+                    && profile.plugins.iter().all(|plugin| id_valid(plugin.id))
+                    && valid_graph(profile)
                     && profile.device_id.is_none_or(|id| {
                         self.virtual_devices
                             .iter()
                             .any(|d| d.id == id && d.channels == profile.out_channels)
                             && (!profile.enabled || running_devices.insert(id))
                     })
-                    && profile.sources.iter().all(|source| {
-                        source.channels > 0
-                            && gain(source.volume)
-                            && (source.kind != model::SourceKind::PassThru
-                                || source.channels == profile.out_channels)
-                    })
-                    && profile
-                        .monitors
-                        .iter()
-                        .all(|monitor| monitor.channels > 0 && gain(monitor.volume))
-                    && profile.effects.len() <= MAX_EFFECTS
-                    && profile.effects.iter().all(|effect| {
-                        effect.id != 0
-                            && effects.insert(effect.id)
-                            && effect.kind.valid_width(effect.channels)
-                    })
-                    && profile.placements.iter().all(|p| {
-                        profile.contains_node(p.node)
-                            && placements.insert(p.node)
-                            && p.x.is_finite()
-                            && p.y.is_finite()
-                    })
-                    && profile.wires.iter().enumerate().all(|(i, wire)| {
-                        wire.from.sends()
-                            && !wire.to.sends()
-                            && wire.from.node() != wire.to.node()
-                            && profile.valid_endpoint(wire.from)
-                            && profile.valid_endpoint(wire.to)
-                            && !profile.wires[..i].contains(wire)
-                    })
-                    && profile::execution_order(&profile.effects, &profile.wires).is_some()
             })
     }
+}
+
+fn valid_graph(profile: &Profile) -> bool {
+    let mut effects = HashSet::new();
+    let mut plugins = HashSet::new();
+    let mut placements = HashSet::new();
+    let mut pending = HashSet::new();
+    let gain = model::valid_gain;
+    model::valid_rate(profile.sample_rate) && profile.valid_media() && profile.check_bus_io().is_ok()
+        && (profile.bus_present || profile.device_id.is_none())
+        && profile.pending.iter().all(|&node| profile.device_slot(node).is_some() && pending.insert(node))
+        && gain(profile.volume)
+        && (1..=MAX_CHANNELS).contains(&profile.out_channels)
+        && profile.out_names.len() == profile.out_channels
+        && profile.sources.iter().all(|source| {
+            source.channels > 0
+                && gain(source.volume)
+                && (source.kind != model::SourceKind::PassThru
+                    || source.channels == profile.out_channels)
+        })
+        && profile
+            .monitors
+            .iter()
+            .all(|monitor| monitor.channels > 0 && gain(monitor.volume))
+        && profile.effects.len() <= MAX_EFFECTS
+        && profile.effects.iter().all(|effect| {
+            effect.id != 0 && effects.insert(effect.id) && effect.kind.valid_width(effect.channels)
+        })
+        && profile.plugins.len() <= profile::MAX_NODE_PLUGINS
+        && profile.plugins.iter().all(|plugin| plugin.valid() && plugins.insert(plugin.id))
+        && profile.placements.iter().all(|p| {
+            profile.contains_node(p.node)
+                && placements.insert(p.node)
+                && p.x.is_finite()
+                && p.y.is_finite()
+        })
+        && profile.wires.iter().enumerate().all(|(i, wire)| {
+            wire.from.sends()
+                && !wire.to.sends()
+                && wire.from.node() != wire.to.node()
+                && profile.valid_endpoint(wire.from)
+                && profile.valid_endpoint(wire.to)
+                && !profile.wires[..i].contains(wire)
+        })
+        && profile::execution_order_with_plugins(&profile.effects, &profile.plugins, &profile.wires).is_some()
 }
 
 pub fn backup_legacy(path: &Path) -> io::Result<PathBuf> {

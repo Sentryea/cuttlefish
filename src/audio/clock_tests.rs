@@ -8,6 +8,7 @@ fn input_slot(rate: f64, channels: usize) -> Slot {
         rt: Some(Handle {
             channels,
             sample_rate: rate as u32,
+            network_buffer: None,
             buf: Arc::new(Mutex::new(Elastic::new(
                 channels,
                 rate / f64::from(ENGINE_RATE),
@@ -17,6 +18,28 @@ fn input_slot(rate: f64, channels: usize) -> Slot {
         }),
         ..Slot::default()
     }
+}
+
+#[test]
+fn latency_budget_uses_the_live_ring_target_and_counts_sinc_lookahead_once() {
+    let mut input = Elastic::new(2,48_000.0 / f64::from(ENGINE_RATE),48_000.0);
+    assert!(input.latency().is_none(),"an unobserved callback has no invented size");
+    input.observe_callback(512,Side::Source);
+    let independent = input.latency().unwrap();
+    assert!((independent.callback_ms - 512.0 / 48.0).abs() < 1e-9);
+    assert!((independent.ring_ms - 1025.0 / 48.0).abs() < 1e-9);
+    input.wake_mixer = Some(thread::current());
+    let clocked = input.latency().unwrap();
+    assert!((clocked.ring_ms - 129.0 / 48.0).abs() < 1e-9);
+    assert_eq!(clocked.ring_ms,clocked.lookahead_ms);
+    assert_eq!(clocked.callback_ms,independent.callback_ms);
+
+    let mut output = Elastic::new(2,1.0,48_000.0);
+    output.observe_callback(512,Side::Monitor);
+    output.peer = PeerBlock::Writes(512.0);
+    let budget = output.latency().unwrap();
+    assert!((budget.ring_ms - 1281.0 / 48.0).abs() < 1e-9);
+    assert!((budget.lookahead_ms - 129.0 / 48.0).abs() < 1e-9);
 }
 
 #[test]

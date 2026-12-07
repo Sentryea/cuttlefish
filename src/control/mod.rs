@@ -1,14 +1,18 @@
 //! One configuration owner for local clients. Mutations reach the mixer only after
 //! their complete candidate configuration has been committed to Boards.ron.
 
+mod backup;
 mod edit;
+pub(crate) mod effect_presets;
+mod history;
 mod library;
+mod presets;
 #[cfg(test)]
 mod tests;
 mod view;
 
 use crate::config::{self, Boards};
-use crate::model::{Model, START_MONITOR_VOLUME};
+use crate::model::{virtual_io_id, DeviceSlot, Model};
 use crate::{audio, runtime, virtual_audio};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -24,6 +28,8 @@ pub struct Controller {
     runtime: Option<runtime::Service>,
     library: library::Library,
     apps: Vec<virtual_audio::Application>,
+    history: history::History,
+    backups: backup::Backups,
 }
 
 impl Controller {
@@ -42,22 +48,15 @@ impl Controller {
         model.available_sources = audio::input_devices();
         model.available_monitors = audio::output_devices();
         let mut revision = original.as_ref().map_or(0, Boards::revision);
-        let needs_save = if let Some(boards) = &original {
-            boards.clone().apply(&mut model)
-        } else {
-            if let Some(input) = model.available_sources.first().cloned() {
-                model.add_source(&input, false);
-            }
-            model.add_passthru();
-            if let Some(output) = model.available_monitors.first().cloned() {
-                model.add_monitor(&output, START_MONITOR_VOLUME, true);
-            }
-            true
-        };
+        let needs_save = original.as_ref().is_none_or(|boards| boards.clone().apply(&mut model));
         if needs_save && !preview {
             revision = next_revision(revision)?;
         }
-        let saved = Boards::from_model_with_revision(&model, revision);
+        let mut saved = Boards::from_model_with_revision(&model, revision);
+        if let Some(existing) = &original {
+            saved.presets.clone_from(&existing.presets);
+            saved.effect_presets.clone_from(&existing.effect_presets);
+        }
         if needs_save && !preview {
             let _guard = write_guard(path, original.as_ref())?;
             if original.is_some() {
@@ -74,6 +73,7 @@ impl Controller {
             path.parent().unwrap_or(Path::new(".")).join("Extensions"),
             &model.plugin_paths,
         );
+        let backups = backup::Backups::open(path)?;
         Ok(Self {
             path: path.into(),
             model,
@@ -83,6 +83,8 @@ impl Controller {
             runtime,
             library,
             apps: vec![],
+            history: history::History::default(),
+            backups,
         })
     }
 
@@ -96,6 +98,8 @@ impl Controller {
         let revision = self.saved.revision();
         match op {
             "status" => return Ok(self.status()),
+            "backup.status" => return Ok(self.backups.status()),
+            "backup.inspect" => return self.backups.inspect(field(&request, "path")?),
             "sync" => {
                 let id = optional::<u64>(&request, "profile_id")?.unwrap_or(self.model.id);
                 let profile = self
@@ -115,13 +119,15 @@ impl Controller {
                     "telemetry":view::telemetry(profile,&self.model.devices,&snapshot,self.publish)}),
                 );
             }
+            #[cfg(windows)]
+            "device.cable" => return Ok(json!({"pair": virtual_audio::cable_pair()?})),
             "io.list" => {
                 self.model.available_sources = audio::input_devices();
                 self.model.available_monitors = audio::output_devices();
                 self.apps = virtual_audio::applications();
                 return Ok(
-                    json!({"inputs":self.model.available_sources,"outputs":self.model.available_monitors,
-                    "applications":self.apps.iter().map(|a| json!({"id":a.id,"name":a.name})).collect::<Vec<_>>()}),
+                    json!({"inputs":self.model.available_sources,"outputs":self.model.available_monitors,"virtual_devices":self.devices(),
+                    "system_capture":virtual_audio::system_capture_available(),"media":audio::media::capabilities(),"applications":self.apps.iter().map(|a| json!({"id":a.id,"name":a.name,"icon":a.icon})).collect::<Vec<_>>()}),
                 );
             }
             "plugins.list" => {
@@ -130,6 +136,49 @@ impl Controller {
             }
             _ if self.preview => return Err("截图预览为只读模式。".into()),
             _ if self.stopping() => return Err("引擎已停止。".into()),
+            "backup.configure" => {
+                return self.backups.configure(
+                    field(&request, "directory")?,
+                    field(&request, "automatic")?,
+                    field(&request, "keep")?,
+                );
+            }
+            "backup.create" => {
+                let path = self.backups.create(&self.saved, backup::Kind::Manual)?;
+                return Ok(json!({"path":path,"status":self.backups.status()}));
+            }
+            "backup.restore" => return self.restore_backup(&request),
+            "device.volume" => {
+                let p=self.model.profiles.iter().find(|p|Some(p.id)==request["id"].as_u64()).ok_or("方案不存在。")?;
+                let node = view::resolve_node(p,field(&request,"node")?)?;
+                if p.pending.contains(&node) { return Err("请先选择实体设备。".into()); }
+                let (uid,input) = match (node, p.device_slot(node)) {
+                    (crate::profile::Node::Source(i), Some(DeviceSlot::Input)) => (&p.sources[i].id,true),
+                    (crate::profile::Node::Monitor(i), Some(DeviceSlot::Output)) => (&p.monitors[i].id,false),
+                    (crate::profile::Node::Plugin(id), Some(slot @ (DeviceSlot::Input | DeviceSlot::Output))) => {
+                        let plugin = p.plugins.iter().find(|plugin| plugin.id == id).unwrap();
+                        match &plugin.target {
+                            Some(crate::profile::PluginTarget::Device { uid }) => (uid, matches!(slot, DeviceSlot::Input)),
+                            Some(crate::profile::PluginTarget::Virtual { .. }) => return Err("虚拟设备请使用节点增益。".into()),
+                            _ => return Err("请先选择实体设备。".into()),
+                        }
+                    }
+                    _ => return Err("请选择实体设备。".into()),
+                };
+                if virtual_io_id(uid).is_some() { return Err("虚拟设备请使用节点增益。".into()); }
+                let value = optional::<f32>(&request,"volume")?;
+                if value.is_some_and(|v| !(0.0..=1.0).contains(&v)) { return Err("系统设备音量必须在 0–1 之间。".into()); }
+                return Ok(match virtual_audio::device_volume(uid,input,value)? { Some((v,w))=>json!({"value":v,"writable":w}), None=>json!({"value":null,"writable":false}) });
+            }
+            "effect.parameters" => {
+                let id: u64 = field(&request, "id")?;
+                let p = self.model.profiles.iter().find(|p| p.id == id).ok_or("方案不存在。")?;
+                let effect = presets::effect(p, &request)?;
+                match &effect.kind {
+                    crate::profile::EffectKind::Vst3 { .. } | crate::profile::EffectKind::Hosted {..} => return self.library.parameters(&effect.kind, effect.channels, p.sample_rate),
+                    _ => return Err("请选择原生插件节点。".into()),
+                }
+            }
             "plugins.scan" | "plugins.probe" => {
                 self.library.poll(&self.model.plugin_paths);
                 if op == "plugins.scan" {
@@ -154,21 +203,40 @@ impl Controller {
             ));
         }
         let mut next = self.model.clone();
-        if quit {
+        let mut presets = self.saved.presets.clone();
+        let mut effect_presets = self.saved.effect_presets.clone();
+        if matches!(op, "history.undo" | "history.redo") {
+            let id = optional(&request, "id")?.unwrap_or(self.model.id);
+            self.history.restore(op, id, &mut next)?;
+        } else if matches!(op, "preset.save" | "preset.delete" | "preset.create") {
+            presets::edit(&mut presets, &mut next, op, &request, &self.apps)?;
+        } else if op.starts_with("effect.preset.") {
+            self.library.poll(&self.model.plugin_paths);
+            effect_presets::edit(&mut effect_presets, &mut next, op, &request, &self.library)?;
+        } else if quit {
             for p in &mut next.profiles {
                 p.enabled = false;
             }
         } else {
-            if op == "effect.add" {
+            if matches!(op, "effect.add" | "plugin.add") {
                 self.library.poll(&self.model.plugin_paths);
             }
             edit::apply(&mut next, op, &request, &self.library, &self.apps)?;
         }
+        for profile in &next.profiles { profile.check_bus_io()?; }
         let mut boards = Boards::from_model_with_revision(&next, revision);
-        if boards != self.saved || quit {
+        boards.presets = presets;
+        boards.effect_presets = effect_presets;
+        boards.validate()?;
+        let changed = boards != self.saved;
+        if changed || quit {
             let _guard = write_guard(&self.path, Some(&self.saved))?;
             boards.set_revision(next_revision(revision)?);
+            if changed {
+                self.backups.automatic(&self.saved);
+            }
             save(&self.path, &boards)?;
+            self.history.committed(op, &self.model, &next);
             let rescan = self.model.plugin_paths != next.plugin_paths;
             self.model = next;
             self.saved = boards;
@@ -185,10 +253,55 @@ impl Controller {
         Ok(self.status())
     }
 
+    fn restore_backup(&mut self, request: &Value) -> Result<Value, String> {
+        let expected: u64 = field(request, "expected_revision")?;
+        let revision = self.saved.revision();
+        if expected != revision {
+            return Err(format!(
+                "修订号冲突：请求为 {expected}，引擎为 {revision}。请刷新后重试。"
+            ));
+        }
+        let mut boards = self.backups.candidate(field(request, "token")?)?;
+        boards.stop_for_restore();
+        boards.set_revision(next_revision(revision)?);
+        boards.validate()?;
+        let mut next = self.model.clone();
+        boards.clone().apply(&mut next);
+        next.selection = None;
+        let _guard = write_guard(&self.path, Some(&self.saved))?;
+        let safety = self.backups.create(&self.saved, backup::Kind::Safety)?;
+        self.backups.automatic(&self.saved);
+        save(&self.path, &boards)?;
+        self.model = next;
+        self.saved = boards;
+        self.history = history::History::default();
+        if let Some(runtime) = &mut self.runtime {
+            runtime.configure(&self.model);
+        }
+        self.library = library::Library::new(
+            self.path.parent().unwrap_or(Path::new(".")).join("Extensions"),
+            &self.model.plugin_paths,
+        );
+        self.backups.clear_candidate();
+        let mut status = self.status();
+        status["safety_backup"] = json!(safety);
+        Ok(status)
+    }
+
     fn status(&self) -> Value {
         json!({"revision":self.saved.revision(),"pid":std::process::id(),"active_id":self.model.id,
-            "profiles":self.model.profiles.iter().map(view::profile).collect::<Vec<_>>(),"devices":self.model.devices,
-            "publish":self.publish,"config_path":self.path.to_string_lossy(),"plugin_paths":self.model.plugin_paths,"extensions_dir":self.library.extensions_dir.to_string_lossy()})
+            "profiles":self.model.profiles.iter().map(view::profile).collect::<Vec<_>>(),"devices":self.devices(),
+            "publish":self.publish,"config_path":self.path.to_string_lossy(),"plugin_paths":self.model.plugin_paths,"extensions_dir":self.library.extensions_dir.to_string_lossy(),
+            "history":self.history.status(self.model.id), "presets":self.saved.presets.iter().map(|p| &p.name).collect::<Vec<_>>(),
+            "effect_presets":effect_presets::list(&self.saved.effect_presets)})
+    }
+
+    fn devices(&self) -> Vec<Value> {
+        self.model.devices.iter().map(|device| {
+            let mut item = json!(device);
+            if cfg!(any(target_os = "macos", target_os = "linux")) { item["io_uid"] = device.io_uid().into(); }
+            item
+        }).collect()
     }
 }
 
@@ -211,7 +324,17 @@ fn save(path: &Path, boards: &Boards) -> Result<(), String> {
 
 // Lock a stable sibling, not the file replaced by atomic rename. The OS releases
 // this lock on process death; an old empty lock file never blocks recovery.
-fn write_guard(path: &Path, expected: Option<&Boards>) -> Result<File, String> {
+struct WriteGuard(File);
+
+impl Drop for WriteGuard {
+    fn drop(&mut self) {
+        // A codec subprocess can briefly inherit the descriptor between fork and exec.
+        // Release the transaction's lock even if another reference is still open.
+        let _ = self.0.unlock();
+    }
+}
+
+fn write_guard(path: &Path, expected: Option<&Boards>) -> Result<WriteGuard, String> {
     if let Some(dir) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(dir)
             .map_err(|e| format!("无法创建存档目录 {}：{e}", dir.display()))?;
@@ -227,13 +350,14 @@ fn write_guard(path: &Path, expected: Option<&Boards>) -> Result<File, String> {
         .map_err(|e| format!("无法锁定存档 {}：{e}", path.display()))?;
     lock.try_lock()
         .map_err(|e| format!("无法取得存档写入锁 {}：{e}", path.display()))?;
+    let guard = WriteGuard(lock);
     if read(path)?.as_ref() != expected {
         return Err(format!(
             "存档 {} 已被其他写入者更改，请重新载入。",
             path.display()
         ));
     }
-    Ok(lock)
+    Ok(guard)
 }
 
 fn field<'a, T: Deserialize<'a>>(obj: &'a Value, key: &str) -> Result<T, String> {

@@ -1,4 +1,5 @@
 //! One executable: double-click to open the desktop or invoke a headless command.
+mod analysis;
 mod audio;
 mod config;
 mod control;
@@ -54,6 +55,18 @@ fn run(args: impl IntoIterator<Item = OsString>) -> Result<(), String> {
                     _ => &mut probe,
                 } = Some(PathBuf::from(path));
             }
+            "--list-au" | "--probe-clap" | "--probe-hosted" => {
+                let host = soundrouter_hosted::Host::new()?;
+                let data = match text {
+                    "--list-au" => json!(host.audio_units()?),
+                    "--probe-clap" => json!(host.probe_clap(&PathBuf::from(args.next().ok_or("缺少 CLAP 路径。")?))?),
+                    _ => { let key = args.next().and_then(|s|s.into_string().ok()).ok_or("缺少插件类别。")?;
+                        let key=serde_json::from_str(&key).map_err(|e|e.to_string())?;
+                        let width=args.next().and_then(|s|s.to_str()?.parse().ok()).ok_or("缺少插件通道数。")?;
+                        let rate:u32=args.next().and_then(|s|s.to_str()?.parse().ok()).ok_or("缺少插件采样率。")?;
+                        json!(host.probe_parameters_at(&key,width,rate,rate as usize / 4)?) },
+                }; println!("cuttlefish-probe:{data}"); return Ok(());
+            }
             "--no-virtual-devices" => publish = false,
             "--json" => as_json = true,
             "--announce" => announce = true,
@@ -76,8 +89,12 @@ fn run(args: impl IntoIterator<Item = OsString>) -> Result<(), String> {
         }
     }
     if let Some(path) = probe {
-        let result = plugins::vst3::probe_classes(&path)?;
-        println!("cuttlefish-vst3:{}", json!(result));
+        let result = match words.as_slice() {
+            [] => json!(plugins::vst3::probe_classes(&path)?),
+            [cid] => json!(plugins::vst3::probe_parameters(&plugins::vst3::PluginKey::from_cid(path, cid)?)?),
+            _ => return Err("VST3 探测只接受一个类别 CID。".into()),
+        };
+        println!("cuttlefish-probe:{result}");
         return Ok(());
     }
     let store = match file {
