@@ -1,40 +1,106 @@
-import { useEffect, useState } from 'react'
-import { AppWindow, AudioLines, Check, Headphones, Mic, Plus, RefreshCw, SlidersHorizontal, Waypoints } from 'lucide-react'
-import { Dialog, Notice } from './controls'
-import { messageOf, request, type Commit, type Edit } from './engine'
+import { pluginName } from './displayNames'
+import { t } from './i18n'
+import { useRef, useState, type PointerEvent } from 'react'
+import { Activity, AppWindow, ArrowLeft, AudioLines, Check, ChevronRight, CircleDot, FileAudio, Headphones, Mic, MonitorSpeaker, Plus, Radio, RefreshCw, Search, SlidersHorizontal, type LucideIcon } from 'lucide-react'
+import { Notice } from './controls'
+import { type Commit, type Edit } from './engine'
 import { newNode } from './Inspector'
+import { NetworkAdd } from './NetworkNodes'
+import { MediaAdd } from './MediaAdd'
 import { useLibrary } from './library'
-import type { IODevices, Profile } from './protocol'
+import { nodeCategories } from './graph'
+import type { IODevices, Position, Profile } from './protocol'
 
-export function AddNode({ profile, commit, disabled, close, added }: { profile: Profile; commit: Commit; disabled: boolean; close: () => void; added: (id: string) => void }) {
-  const [tab, setTab] = useState<'source' | 'app' | 'monitor' | 'effect'>('source')
-  const [io, setIO] = useState<IODevices | null>(null)
-  const [attempt, refresh] = useState(0)
-  const [error, setError] = useState('')
-  const [loading, setLoading] = useState(true)
-  const plugins = useLibrary(tab === 'effect')
-  useEffect(() => {
-    let active = true
-    setLoading(true)
-    void request({ op: 'io.list' }).then(v => { if (active) { setIO(v); setError('') } }).catch(e => { if (active) setError(messageOf(e)) }).finally(() => { if (active) setLoading(false) })
-    return () => { active = false }
-  }, [attempt])
+const groups = [
+  { key: 'inputs', label: '输入', en: 'Inputs', icon: Mic }, { key: 'outputs', label: '输出', en: 'Outputs', icon: Headphones },
+  { key: 'monitors', label: '监测', en: 'Monitors', icon: Activity }, { key: 'network', label: '网络', en: 'Network', icon: Radio },
+  { key: 'effects', label: '效果', en: 'Effects', icon: SlidersHorizontal },
+] as const
+type Group = typeof groups[number]['key']
+type Setup = 'file' | 'record' | 'receive' | 'send'
+export type AddEdit = Extract<Edit, { op: 'bus.add' | 'monitor.add' | 'source.add' | 'effect.add' | 'plugin.add' | 'recorder.add' | 'network.add' }>
+type Entry = { group: Group; label: string; detail: string; icon: LucideIcon; edit?: AddEdit; setup?: Setup; exists?: boolean; unavailable?: boolean; search?: string }
+const formats = { builtin: '内建效果', vst3: 'VST3', analyzer: '音频分析', extension: '效果扩展', clap: 'CLAP', au: 'Audio Unit' }
+
+export function AddNode({ profile, io, loading, error, refresh, commit, disabled, collapsed, contentId, dropPosition, added }: {
+  profile: Profile; io: IODevices | null; loading: boolean; error: string; refresh: () => void; commit: Commit; disabled: boolean
+  collapsed: boolean; contentId: string
+  dropPosition: (point: Position) => Position | undefined; added: (id: string, reveal: boolean) => void
+}) {
+  const [filter, setFilter] = useState('')
+  const [setup, setSetup] = useState<{ type: Setup; name: string; position?: Position } | null>(null)
+  const [ghost, setGhost] = useState<{ name: string; point: Position } | null>(null)
+  const sections = useRef<Partial<Record<Group, HTMLElement | null>>>({})
+  const gesture = useRef<{ id: number; start: Position; moved: boolean } | null>(null)
+  const suppressClick = useRef(false)
+  const plugins = useLibrary(true)
   const id = profile.id
-  const add = async (edit: Edit) => { const state = await commit(edit); if (state) { const n = newNode(profile, state); if (n) added(n.id); close() } }
-  const row = (key: string, name: string, detail: string, Icon: typeof Mic, edit: Edit, exists = false, blocked = false) => <button key={key} className="pick-row" disabled={disabled || exists || blocked} onClick={() => void add(edit)}><Icon size={16} /><span><strong>{name}</strong><small>{detail}</small></span>{exists ? <Check size={15} /> : <Plus size={15} />}</button>
-  const tabs = [['source','音频输入'], ['app','应用音频'], ['effect','效果'], ['monitor','实体监听']] as const
-  return <Dialog title="添加节点" close={close}><div className="dialog-tools"><div className="segmented">{tabs.map(([v,label]) => <button key={v} aria-pressed={tab === v} className={v === tab ? 'active' : ''} onClick={() => setTab(v)}>{label}</button>)}</div>
-    <button className="icon-button" title="刷新可用节点" aria-label="刷新可用节点" disabled={tab === 'effect' ? plugins.busy : loading} onClick={() => tab === 'effect' ? void plugins.load('plugins.scan') : refresh(n => n + 1)}><RefreshCw size={15} /></button></div>
-    {error && tab !== 'effect' && <Notice message={error} />}{plugins.error && tab === 'effect' && <Notice message={plugins.error} />}
-    <div className="pick-list">
-      {tab === 'source' && <>{row('pass', 'Pass-Thru', profile.device_id === null ? '请先在方案设置中绑定虚拟设备' : '虚拟设备播放', Waypoints, { op: 'source.add', id, source_kind: 'passthru' }, profile.nodes.some(n => n.kind === 'source' && n.source_kind === 'passthru'), profile.device_id === null)}
-        {io?.inputs.map(d => row(d.id, d.name, `${d.channels} 通道 · ${d.sample_rate / 1000} kHz`, Mic, { op: 'source.add', id, source_kind: 'device', uid: d.id }, profile.nodes.some(n => n.kind === 'source' && n.source_kind === 'device' && n.uid === d.id)))}</>}
-      {tab === 'app' && io?.applications.map(a => row(a.id, a.name, '应用音频', AppWindow, { op: 'source.add', id, source_kind: 'application', uid: a.id }, profile.nodes.some(n => n.kind === 'source' && n.source_kind === 'application' && n.uid === a.id)))}
-      {tab === 'monitor' && io?.outputs.map(d => row(d.id, d.name, `${d.channels} 通道 · ${d.sample_rate / 1000} kHz`, Headphones, { op: 'monitor.add', id, uid: d.id }, profile.nodes.some(n => n.kind === 'monitor' && n.uid === d.id)))}
-      {tab === 'effect' && plugins.library?.entries.filter(p => p.can_insert).map(p => row(p.id, p.name, p.kind === 'builtin' ? '内建效果' : p.kind === 'vst3' ? 'VST3' : '效果扩展', p.kind === 'builtin' ? SlidersHorizontal : AudioLines, { op: 'effect.add', id, plugin_id: p.id, insert_before_bus: true }, false, profile.nodes.filter(n => n.kind === 'effect').length >= 32))}
-      {tab === 'effect' && !plugins.library?.entries.some(p => p.can_insert) && <p>{plugins.busy ? '正在读取效果…' : '没有可插入的效果。'}</p>}
-      {tab !== 'effect' && loading && <p>正在读取音频端点…</p>}
-      {tab === 'app' && io && !io.applications.length && <p>没有正在播放的应用。应用音频需要 macOS 14.4 或更新版本。</p>}
-      {tab === 'monitor' && io && !io.outputs.length && <p>没有连接的播放设备。</p>}
-    </div><div className="dialog-actions"><button className="button" onClick={close}>关闭</button></div></Dialog>
+  const effectLimit = profile.nodes.filter(n => n.kind === 'effect').length >= 32
+  const pluginLimit = profile.nodes.filter(n => n.kind === 'plugin').length >= 64
+  const entries: Entry[] = [
+    { group: 'inputs', label: t("音频输入"), detail: t("麦克风、声卡或虚拟设备"), icon: Mic, search: 'microphone mic input virtual Pass-Thru 虚拟设备输入', edit: { op: 'source.add', id, source_kind: 'device' } },
+    { group: 'inputs', label: t("系统音频"), detail: io && !io.system_capture ? t("此平台暂不支持系统捕获") : t("捕获系统播放的声音"), icon: MonitorSpeaker, search: 'system audio', edit: { op: 'source.add', id, source_kind: 'system' }, unavailable: !io?.system_capture, exists: profile.nodes.some(n => n.kind === 'source' && n.source_kind === 'system') },
+    { group: 'inputs', label: t("应用音频"), detail: t("只接收所选应用"), icon: AppWindow, search: 'application', edit: { op: 'source.add', id, source_kind: 'application' } },
+    { group: 'inputs', label: t("音频文件"), detail: t("从本机文件播放"), icon: FileAudio, search: 'WAV FLAC MP3 file', setup: 'file' },
+    { group: 'outputs', label: t("音频输出"), detail: t("扬声器、耳机或虚拟设备"), icon: Headphones, search: 'speaker headphones virtual output 虚拟设备输出', edit: { op: 'monitor.add', id } },
+    { group: 'outputs', label: t("录音文件"), detail: t("将接入的通道写入文件"), icon: CircleDot, search: 'recorder', setup: 'record' },
+    { group: 'outputs', label: t("混音总线"), detail: t("汇合通道，调节总增益"), icon: AudioLines, search: 'bus master 输出总线', edit: { op: 'bus.add', id }, exists: profile.nodes.some(n => n.kind === 'bus') },
+    { group: 'network', label: t("网络接收"), detail: t("UDP 输入 · PCM / Opus"), icon: Radio, setup: 'receive' },
+    { group: 'network', label: t("网络发送"), detail: t("UDP 输出 · PCM / Opus"), icon: Radio, setup: 'send' },
+    ...(plugins.library?.entries.filter(p => p.can_insert).map((p): Entry => p.kind === 'node'
+      ? { group: p.category, label: pluginName(p), detail: t("{value}节点扩展", { value: t(nodeCategories[p.category]) }), search: `${p.id} ${p.runtime}`, icon: groups.find(g => g.key === p.category)!.icon, edit: { op: 'plugin.add', id, plugin_id: p.id }, unavailable: pluginLimit }
+      : { group: p.kind === 'analyzer' ? 'monitors' : 'effects', label: pluginName(p), detail: t(formats[p.kind]), search: p.id, icon: p.kind === 'analyzer' ? Activity : SlidersHorizontal, edit: { op: 'effect.add', id, plugin_id: p.id, insert_before_bus: false }, unavailable: effectLimit }) ?? []),
+  ]
+  const term = filter.trim().toLowerCase()
+  const visible = groups.map(group => ({ ...group, label: t(group.label), items: entries.filter(e => e.group === group.key && [group.label, t(group.label), group.en, e.label, e.detail, e.search].join(' ').toLowerCase().includes(term)) })).filter(g => g.items.length)
+  async function add(edit: AddEdit, position?: Position) {
+    const result = await commit({ ...edit, position })
+    if (result) { const node = newNode(profile, result); if (node) added(node.id, !position); setSetup(null) }
+  }
+  function activate(entry: Entry, position?: Position) {
+    if (entry.edit) void add(entry.edit, position)
+    else if (entry.setup) setSetup({ type: entry.setup, name: entry.label, position })
+  }
+  function pointerDown(e: PointerEvent<HTMLButtonElement>) {
+    if (e.button !== 0 || !e.isPrimary) return
+    gesture.current = { id: e.pointerId, start: { x: e.clientX, y: e.clientY }, moved: false }
+    suppressClick.current = false
+    e.currentTarget.setPointerCapture(e.pointerId)
+  }
+  function pointerMove(e: PointerEvent<HTMLButtonElement>, name: string) {
+    const g = gesture.current
+    if (!g || g.id !== e.pointerId) return
+    const point = { x: e.clientX, y: e.clientY }
+    if (Math.hypot(point.x - g.start.x, point.y - g.start.y) > 6) g.moved = true
+    if (g.moved) setGhost({ name, point })
+  }
+  function pointerUp(e: PointerEvent<HTMLButtonElement>, entry: Entry) {
+    const g = gesture.current
+    if (!g || g.id !== e.pointerId) return
+    if (g.moved) {
+      suppressClick.current = true
+      const position = dropPosition({ x: e.clientX, y: e.clientY })
+      if (position) activate(entry, position)
+    }
+    gesture.current = null; setGhost(null)
+  }
+  return <aside className="node-catalog" data-collapsed={collapsed} aria-label={t("节点目录")}>
+    <div className="catalog-viewport"><div id={contentId} className="catalog-body" inert={collapsed} aria-hidden={collapsed}>
+    <div className="catalog-heading">{setup && <button className="icon-button" title={t("返回节点库")} aria-label={t("返回节点库")} onClick={() => setSetup(null)}><ArrowLeft size={16} /></button>}<strong>{setup ? entries.find(e => e.setup === setup.type)?.label ?? setup.name : t('节点库')}</strong>
+      {!setup && <button className="icon-button" aria-label={t("刷新可用节点")} title={t("刷新设备与插件")} disabled={loading || plugins.busy} onClick={() => { refresh(); void plugins.load('plugins.scan') }}><RefreshCw size={14} /></button>}</div>
+    <div className="catalog-form" hidden={!setup}>{setup && (setup.type === 'receive' || setup.type === 'send'
+      ? <NetworkAdd direction={setup.type} id={id} disabled={disabled} add={edit => add(edit, setup.position)} />
+      : <MediaAdd mode={setup.type === 'file' ? 'input' : 'output'} profile={profile} capabilities={io?.media} disabled={disabled} add={edit => add(edit, setup.position)} />)}</div>
+    {!setup && <><label className="catalog-search"><Search size={14} /><input type="search" aria-label={t("搜索节点")} placeholder={t("搜索节点…")} value={filter} onChange={e => setFilter(e.target.value)} /></label>
+      <nav className="catalog-jumps" aria-label={t("节点分类")}>{groups.map(({key, label, en, icon: Icon}) => <button key={key} data-group={key} disabled={!visible.some(g => g.key === key)} aria-label={t("跳至{label}", { label: t(label) })} title={t(label) === en ? en : `${t(label)} · ${en}`} onClick={() => sections.current[key]?.scrollIntoView({ block: 'start' })}><Icon size={15} /><span>{t(label)}</span></button>)}</nav>
+      <div className="catalog-scroll">{error && <Notice message={error} />}{plugins.error && <Notice message={plugins.error} />}
+        {visible.map(({key, label, en, items}) => <section key={key} className="catalog-group" data-group={key} ref={el => { sections.current[key] = el }}><h3>{t(label)}{t(label) !== en && <span>{en}</span>}</h3>{items.map(entry => <button key={entry.edit?.op === 'effect.add' || entry.edit?.op === 'plugin.add' ? entry.edit.plugin_id : entry.label} className="catalog-row" disabled={disabled || entry.exists || entry.unavailable} aria-label={t("添加{label}", { label: entry.label })} title={entry.exists ? t("画布中已有此节点") : entry.detail}
+          onPointerDown={pointerDown} onPointerMove={e => pointerMove(e, entry.label)} onPointerUp={e => pointerUp(e, entry)} onPointerCancel={() => { gesture.current = null; setGhost(null) }}
+          onClick={e => { if (!suppressClick.current || e.detail === 0) activate(entry); suppressClick.current = false }}>
+          <entry.icon size={16} /><span><strong>{entry.label}</strong><small>{entry.detail}</small></span>{entry.exists ? <Check size={13} /> : entry.setup ? <ChevronRight size={13} /> : <Plus size={13} />}</button>)}</section>)}
+        {!visible.length && <p className="catalog-note">{t("没有匹配的节点")}</p>}{plugins.busy && !plugins.library && <p className="catalog-note">{t("正在读取节点…")}</p>}
+      </div><div className="catalog-foot">{t("点击添加，或拖到画布")}</div></>}
+    </div></div>
+    {ghost && <div className="catalog-ghost" aria-hidden="true" style={{ left: ghost.point.x + 12, top: ghost.point.y + 12 }}><Plus size={14} />{ghost.name}</div>}
+  </aside>
 }

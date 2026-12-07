@@ -4,6 +4,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { desktop, messageOf, request } from './engine'
 import type { Status } from './protocol'
 import { isMac, screenshot } from './platform'
+import { flushPreferences } from './preferences'
 
 const frame = () => new Promise<void>(resolve => requestAnimationFrame(() => resolve()))
 
@@ -29,7 +30,7 @@ export function useDesktop(loadError: string, report: (error: string) => void) {
 
   async function stop(snapshot: Status) {
     setStopping(true)
-    try { await invoke('quit_app', { revision: snapshot.revision }) }
+    try { await flushPreferences(); await invoke('quit_app', { revision: snapshot.revision }) }
     catch (error) {
       setQuitError(messageOf(error))
       // The list and the revision the user confirms must always come from the same read.
@@ -47,7 +48,7 @@ export function useDesktop(loadError: string, report: (error: string) => void) {
       if (snapshot.profiles.some(profile => profile.enabled)) setQuit(snapshot)
       else await stop(snapshot)
     } catch (error) {
-      try { await invoke('quit_disconnected') }
+      try { await flushPreferences(); await invoke('quit_disconnected') }
       catch (disconnectError) { report(`${messageOf(error)} · ${messageOf(disconnectError)}`) }
     }
     finally { requesting.current = false }

@@ -1,3 +1,4 @@
+import { t } from './i18n'
 import { Channel, invoke, isTauri } from '@tauri-apps/api/core'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { EditRequest, EngineRequest, Profile, ResultFor, Status, Sync, Telemetry } from './protocol'
@@ -12,7 +13,7 @@ type WithoutRevision<T> = T extends unknown ? Omit<T, 'expected_revision'> : nev
 export type Edit = WithoutRevision<EditRequest> | { op: 'profile.start' | 'profile.stop'; id: number }
 export type Commit = (edit: Edit, revision?: number) => Promise<Status | null>
 export const activeProfile = (state: Status) => state.profiles.find(p => p.id === state.active_id)!
-export const busOf = (profile: Profile) => profile.nodes.find(n => n.kind === 'bus')!
+export const busOf = (profile: Profile) => profile.nodes.find(n => n.kind === 'bus')
 
 export function useEngine() {
   const [state, setState] = useState<Status | null>(null)
@@ -33,7 +34,7 @@ export function useEngine() {
     setState(next)
   }, [])
   useEffect(() => {
-    if (!desktop) { setDisconnected('打开 cuttlefish 桌面应用即可连接本机引擎。'); return }
+    if (!desktop) { setDisconnected(t("打开 cuttlefish 桌面应用即可连接本机引擎。")); return }
     let active = true
     let subscription: number | undefined
     const ticket = generation.current
@@ -47,7 +48,7 @@ export function useEngine() {
       const before = current.current
       if (before && (sync.revision < before.revision || (sync.state && sync.state.pid !== before.pid))) return
       if (sync.state) accept(sync.state)
-      if (!current.current) { failed('引擎没有返回方案状态。'); return }
+      if (!current.current) { failed(t("引擎没有返回方案状态。")); return }
       if (sync.revision === current.current.revision && sync.telemetry.profile_id === current.current.active_id) setTelemetry(sync.telemetry)
       setDisconnected(''); setConnecting(false)
     }

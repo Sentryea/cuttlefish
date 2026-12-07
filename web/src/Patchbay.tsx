@@ -1,30 +1,53 @@
+import { nodeName } from './displayNames'
+import { t, useLanguage } from './i18n'
+import { Analyzer, type Reading } from './Analyzer'
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
-import { Background, BaseEdge, getBezierPath, Handle, Panel, Position, ReactFlow, useNodesInitialized, useReactFlow, type Connection, type Edge, type EdgeProps, type Node, type NodeProps, type Viewport } from '@xyflow/react'
-import { AppWindow, AudioLines, CircleAlert, Headphones, Maximize, Mic, Minus, Plus, SlidersHorizontal, VolumeX, Waypoints } from 'lucide-react'
-import type { CanvasNode, Level, Profile, Telemetry } from './protocol'
-import { CHANNEL, HEADER, NODE_WIDTH, channelName, ink, layout, nodeHeight, role, wireKey, type Selected } from './graph'
+import { Background, BaseEdge, getBezierPath, Handle, Panel, Position, ReactFlow, useNodesInitialized, useReactFlow, useStore, useUpdateNodeInternals, type Connection, type Edge, type EdgeProps, type Node, type NodeProps, type Viewport } from '@xyflow/react'
+import { AppWindow, AudioLines, ChevronDown, Disc3, FileAudio, Headphones, MonitorSpeaker, Activity, Radio, Maximize, Mic, Minus, Plus, SlidersHorizontal, Trash2, Waypoints } from 'lucide-react'
+import type { CanvasNode, IODevices, Level, Position as Point, Profile, Status, Telemetry } from './protocol'
+import { NODE_WIDTH, channelName, ink, inputChannels, isAnalyzer, isProcessor, layout, outputChannels, role, wireKey, type Selected } from './graph'
 import type { Commit } from './engine'
+import { NodeControls, type NodeContext } from './NodeControls'
+import { NodeLevels } from './NodeLevels'
+import { NodeInfo } from './NodeInfo'
 import '@xyflow/react/dist/style.css'
 
-type TileData = { tile: CanvasNode; levels?: Level[]; used: Set<string>; failure?: string }
+type TileData = { tile: CanvasNode; reading?: Reading; levels?: Level[]; used: Set<string>; failure?: string; context: NodeContext }
 type PatchNode = Node<TileData, 'patch'>
-const Tile = memo(function Tile({ data: { tile, levels, used, failure }, selected }: NodeProps<PatchNode>) {
-  const Icon = tile.kind === 'bus' ? AudioLines : tile.kind === 'effect' ? SlidersHorizontal : tile.kind === 'monitor' ? Headphones : tile.source_kind === 'application' ? AppWindow : tile.source_kind === 'passthru' ? Waypoints : Mic
-  const off = tile.kind !== 'effect' && (tile.muted || ('enabled' in tile && !tile.enabled))
-  const stateIcon = failure ? <CircleAlert size={13} className="warning" /> : off ? <VolumeX size={13} /> : null
+const Tile = memo(function Tile({ data: { tile, levels, used, failure, reading, context }, selected }: NodeProps<PatchNode>) {
+  const [expanded, setExpanded] = useState(true)
+  const updateInternals = useUpdateNodeInternals()
+  const inputs = inputChannels(tile), outputs = outputChannels(tile)
+  useLayoutEffect(() => { updateInternals(tile.id) }, [tile.id, inputs, outputs, updateInternals])
+  const Icon = tileIcon(tile)
+  const appIcon = (tile.kind === 'source' && tile.source_kind === 'application' || tile.kind === 'plugin' && tile.runtime === 'application_input') && context.io?.applications.find(a => a.id === tile.uid)?.icon
+  const off = !isProcessor(tile) && 'muted' in tile && (tile.muted || ('enabled' in tile && !tile.enabled))
+  const pendingLabel = tile.kind === 'plugin' && (tile.runtime === 'network_receive' || tile.runtime === 'network_send') ? t("待配置网络") : tile.kind === 'plugin' && tile.runtime === 'application_input' ? t("待选择应用") : t("待选择设备")
   return <div className={`router-node ${selected ? 'selected' : ''} ${off ? 'muted-node' : ''}`} style={{ '--node-color': ink(tile), width: NODE_WIDTH } as CSSProperties}>
-    <div className="tile-caption"><Icon size={14} /><span>{role(tile)}</span>{tile.kind === 'effect' && (tile.bypass || failure) ? <small>旁通</small> : stateIcon}</div>
-    <div className="tile-title" title={tile.name}>{tile.name}</div>
-    <div className="channel-bank">{Array.from({ length: tile.channels }, (_, ch) => <div className="node-channel" key={ch}>
-      <span>{channelName(tile, ch)}</span>{levels?.[ch] && <span className="mini-meter"><i style={{ width: `${Math.min(1, Math.max(0, 1 + Math.log10(levels[ch].peak) / 3)) * 100}%`, background: levels[ch].clip > 0.1 ? 'var(--red)' : ink(tile) }} /></span>}
-    </div>)}</div>
-    {Array.from({ length: tile.channels }, (_, ch) => <Ports key={ch} tile={tile} channel={ch} used={used} />)}
+    <div className="tile-heading"><div className="tile-caption">{appIcon ? <img width={15} height={15} src={appIcon} alt="" /> : <Icon size={14} />}<span>{role(tile)}</span><NodeInfo node={tile} context={context} used={used} failure={failure} /><button className="icon-button node-remove nodrag nopan" aria-label={t("移除{name}", { name: nodeName(tile) })} title={t("移除节点")} disabled={context.disabled} onClick={() => void context.commit({ op: 'node.remove', id: context.profile.id, node: tile.id })}><Trash2 size={13} /></button></div>
+    <div className="tile-title"><span title={nodeName(tile)}>{nodeName(tile)}</span><button className="icon-button node-fold nodrag nopan" aria-label={expanded ? t("折叠{name}参数", { name: nodeName(tile) }) : t("展开{name}参数", { name: nodeName(tile) })} title={expanded ? t("折叠参数") : t("展开参数")} aria-expanded={expanded} onClick={() => setExpanded(!expanded)}><ChevronDown size={14} /></button></div></div>
+    <NodeLevels node={tile} levels={levels} rms={reading?.kind === 'level' ? reading.rms : undefined} running={context.profile.enabled && !('enabled' in tile && !tile.enabled) && !('pending' in tile && tile.pending)}
+      idleLabel={!context.profile.enabled ? t("已停止") : 'pending' in tile && tile.pending ? pendingLabel : t("已停用")} missingLabel={failure ? t("读取失败") : t("等待读数")}
+      ports={ch => <Ports tile={tile} channel={ch} used={used} />} />
+    {isAnalyzer(tile) && reading && reading.kind !== 'level' && <div className="node-instrument"><Analyzer reading={reading} /></div>}
+    <div className="node-parameters" data-expanded={expanded} inert={!expanded} aria-hidden={!expanded} onTransitionEnd={e => { if (e.target === e.currentTarget) updateInternals(tile.id) }}><div className="node-parameters-inner"><NodeControls {...context} node={tile} /></div></div>
   </div>
 })
+function tileIcon(tile: CanvasNode) {
+  if (tile.kind === 'bus') return AudioLines
+  if (tile.kind === 'effect') return tile.effect_kind === 'analyzer' ? Activity : SlidersHorizontal
+  if (tile.kind === 'plugin') return { device_input: tile.virtual_device_id === undefined ? Mic : Waypoints, device_output: tile.virtual_device_id === undefined ? Headphones : Waypoints, application_input: AppWindow, system_input: MonitorSpeaker, network_receive: Radio, network_send: Radio, stages: SlidersHorizontal, analyzer: Activity }[tile.runtime]
+  if (tile.virtual_device_id !== undefined) return Waypoints
+  if (tile.kind === 'monitor') return tile.recorder ? Disc3 : tile.network ? Radio : Headphones
+  return { network: Radio, file: FileAudio, system: MonitorSpeaker, application: AppWindow, passthru: Waypoints, device: Mic }[tile.source_kind]
+}
 function Ports({ tile, channel, used }: { tile: CanvasNode; channel: number; used: Set<string> }) {
-  const style = { top: HEADER + CHANNEL * (channel + 0.5) - 1 }
-  return <>{tile.kind !== 'source' && <Handle type="target" position={Position.Left} id={`i${channel}`} title={`${tile.name} · 输入 ${channel + 1}`} className={used.has(`i${channel}`) ? 'port wired' : 'port'} style={style} />}
-    {tile.kind !== 'monitor' && <Handle type="source" position={Position.Right} id={`o${channel}`} title={`${tile.name} · 输出 ${channel + 1}`} className={used.has(`o${channel}`) ? 'port wired' : 'port'} style={style} />}</>
+  const sidechain = tile.kind === 'effect' && tile.sidechain && channel === tile.channels
+  const name = channelName(tile, channel)
+  const input = `${nodeName(tile)} · ${name} · ${sidechain ? t("侧链输入，控制增益") : t("输入")}`
+  const output = t("{name} · {name2} · 输出", { name: nodeName(tile), name2: name })
+  return <>{channel < inputChannels(tile) && <Handle type="target" position={Position.Left} id={`i${channel}`} title={input} aria-label={input} className={used.has(`i${channel}`) ? 'port wired' : 'port'} style={{ top:'50%', left:-1 }} />}
+    {channel < outputChannels(tile) && !sidechain && <Handle type="source" position={Position.Right} id={`o${channel}`} title={output} aria-label={output} className={used.has(`o${channel}`) ? 'port wired' : 'port'} style={{ top:'50%', right:-1 }} />}</>
 }
 const nodeTypes = { patch: Tile }
 const PatchWire = memo(function PatchWire({ selected, style, interactionWidth, ...points }: EdgeProps) {
@@ -33,20 +56,21 @@ const PatchWire = memo(function PatchWire({ selected, style, interactionWidth, .
     {selected && <path className="wire-trace" d={path} pathLength={1} aria-hidden="true" />}</>
 })
 const edgeTypes = { patch: PatchWire }
-const fitOptions = { padding: 0.12, maxZoom: 1.16, minZoom: 0.1 }
-export interface CanvasFocus { fit(): void; reveal(id: string): void }
+const fitOptions = { padding: { top: '72px', bottom: '52px', x: '28px' }, maxZoom: 1.16, minZoom: 0.1 } as const
+export interface CanvasFocus { fit(): void; reveal(id: string): void; dropPosition(point: Point): Point | undefined }
 interface Props {
-  profile: Profile; telemetry: Telemetry | null; selected: Selected; select: (next: Selected) => void; disabled: boolean; commit: Commit;
+  state: Status; io: IODevices | null; profile: Profile; telemetry: Telemetry | null; selected: Selected; select: (next: Selected) => void; disabled: boolean; commit: Commit;
   initialView?: Viewport; remember: (v: Viewport) => void; controls: React.RefObject<CanvasFocus | null>; reduced: boolean; revision: number
   onPreviewFit?: () => void; onPreviewError: (error: unknown) => void
 }
-export function Patchbay({ profile, telemetry, selected, select, disabled, commit, initialView, remember, controls, reduced, revision, onPreviewFit, onPreviewError }: Props) {
+export function Patchbay({ state, io, profile, telemetry, selected, select, disabled, commit, initialView, remember, controls, reduced, revision, onPreviewFit, onPreviewError }: Props) {
+  const { locale } = useLanguage()
   const [drag, setDrag] = useState<{ id: string; x: number; y: number } | null>(null)
   const [dimensions, setDimensions] = useState(new Map<string, { width: number; height: number }>())
   const [zoom, setZoom] = useState(initialView?.zoom ?? 1)
   const gestureRevision = useRef<number | undefined>(undefined)
   const host = useRef<HTMLDivElement>(null)
-  const positions = useMemo(() => layout(profile), [profile])
+  const positions = useMemo(() => layout(profile, dimensions), [profile, dimensions])
   const route = useMemo(() => {
     const ports = new Map(profile.nodes.map(n => [n.id, new Set<string>()]))
     const tiles = new Map(profile.nodes.map(n => [n.id, n]))
@@ -54,15 +78,15 @@ export function Patchbay({ profile, telemetry, selected, select, disabled, commi
       const source = tiles.get(w.from.node)!, target = tiles.get(w.to.node)!
       ports.get(w.from.node)!.add(`o${w.from.channel}`); ports.get(w.to.node)!.add(`i${w.to.channel}`)
       return { id: wireKey(w), type: 'patch', source: w.from.node, target: w.to.node, sourceHandle: `o${w.from.channel}`, targetHandle: `i${w.to.channel}`, interactionWidth: 18,
-        ariaLabel: `${source.name} ${channelName(source, w.from.channel)} → ${target.name} ${channelName(target, w.to.channel)}`,
+        ariaLabel: `${nodeName(source)} ${channelName(source, w.from.channel)} → ${nodeName(target)} ${channelName(target, w.to.channel)}`,
         selected: selected?.kind === 'wire' && selected.id === wireKey(w), style: { stroke: ink(source), strokeWidth: 2 } }
     })
     return { ports, edges }
-  }, [profile, selected])
+  }, [profile, selected, locale])
   const nodes: PatchNode[] = profile.nodes.map(tile => ({
     id: tile.id, type: 'patch', position: drag?.id === tile.id ? { x: drag.x, y: drag.y } : positions.get(tile.id)!, selected: selected?.kind === 'node' && selected.id === tile.id,
-    width: NODE_WIDTH, height: nodeHeight(tile), measured: dimensions.get(tile.id), ariaLabel: `${role(tile)}：${tile.name}`, data: { tile, used: route.ports.get(tile.id)!,
-      levels: tile.kind === 'bus' ? telemetry?.bus : telemetry?.streams.find(s => s.node === tile.id)?.levels,
+    width: NODE_WIDTH, dragHandle: '.tile-heading', measured: dimensions.get(tile.id), ariaLabel: `${role(tile)}：${nodeName(tile)}`, data: { tile, context: { profile, state, telemetry, io, commit, disabled, selectNode: id => select({ kind: 'node', id }) }, reading: telemetry?.analyzers?.find(s => s.node === tile.id)?.reading, used: route.ports.get(tile.id)!,
+      levels: telemetry?.node_levels?.find(s => s.node === tile.id)?.levels,
       failure: telemetry?.effect_errors.find(e => e.node === tile.id)?.error || telemetry?.streams.find(s => s.node === tile.id)?.error },
   }))
   function connect(c: Connection) {
@@ -84,6 +108,7 @@ export function Patchbay({ profile, telemetry, selected, select, disabled, commi
     onConnectStart={() => { gestureRevision.current = revision }} onClickConnectStart={() => { gestureRevision.current = revision }}
     onConnect={connect} onEdgeClick={(_, e) => select({ kind: 'wire', id: e.id })} onPaneClick={() => select(null)}
     onKeyDown={e => {
+      if (e.target instanceof Element && e.target.closest('input,textarea,button,summary,dialog,[role=listbox],[contenteditable=true]')) return
       if (e.target instanceof HTMLElement || e.target instanceof SVGElement) {
         if (e.key === 'Enter' || e.key === ' ') {
           const item = e.target.closest('.react-flow__node,.react-flow__edge'); const id = item?.getAttribute('data-id')
@@ -92,42 +117,52 @@ export function Patchbay({ profile, telemetry, selected, select, disabled, commi
       }
       if (e.key === 'Escape') { select(null); return }
       if (e.target instanceof HTMLInputElement || disabled || (e.key !== 'Backspace' && e.key !== 'Delete')) return
-      if (selected?.kind === 'node' && profile.nodes.find(n => n.id === selected.id)?.kind !== 'bus') { e.preventDefault(); void commit({ op: 'node.remove', id: profile.id, node: selected.id }) }
+      if (selected?.kind === 'node') { e.preventDefault(); void commit({ op: 'node.remove', id: profile.id, node: selected.id }) }
       if (selected?.kind === 'wire') { const w = profile.wires.find(w => wireKey(w) === selected.id); if (w) { e.preventDefault(); void commit({ op: 'wire.disconnect', id: profile.id, ...w }) } }
     }}
     nodesDraggable={!disabled} nodesConnectable={!disabled} connectOnClick selectNodesOnDrag={false} multiSelectionKeyCode={null} nodesFocusable edgesFocusable deleteKeyCode={null}
     selectionKeyCode={null} disableKeyboardA11y zoomOnDoubleClick={false} proOptions={{ hideAttribution: true }}>
     <Background gap={18} size={1} color="var(--grid)" />
-    <CanvasView zoom={zoom} controls={controls} reduced={reduced} selected={selected} host={host} onPreviewFit={onPreviewFit} onPreviewError={onPreviewError} />
+    {!profile.nodes.length && <div className="canvas-empty"><Waypoints size={26} /><strong>{t("空白画布")}</strong><p>{t("从右侧拖入第一个节点")}</p></div>}
+    <CanvasView empty={!profile.nodes.length} zoom={zoom} controls={controls} reduced={reduced} host={host} onPreviewFit={onPreviewFit} onPreviewError={onPreviewError} />
   </ReactFlow>
 }
-function CanvasView({ zoom, controls, reduced, selected, host, onPreviewFit, onPreviewError }: Pick<Props, 'controls' | 'reduced' | 'selected' | 'onPreviewFit' | 'onPreviewError'> & { zoom: number; host: React.RefObject<HTMLDivElement | null> }) {
+function CanvasView({ empty, zoom, controls, reduced, host, onPreviewFit, onPreviewError }: Pick<Props, 'controls' | 'reduced' | 'onPreviewFit' | 'onPreviewError'> & { empty: boolean; zoom: number; host: React.RefObject<HTMLDivElement | null> }) {
   const flow = useReactFlow()
   const measured = useNodesInitialized()
   const motion = reduced ? 0 : 150
+  const [revealId, reveal] = useState<string | null>(null)
+  const revealHeight = useStore(s => revealId ? s.nodeLookup.get(revealId)?.measured.height : undefined)
   useLayoutEffect(() => {
     controls.current = {
       fit: () => { void flow.fitView({ ...fitOptions, duration: motion }) },
-      reveal: id => { const n = flow.getNode(id); if (n) void flow.fitView({ nodes: [n], maxZoom: Math.max(1, flow.getZoom()), padding: 0.25, duration: motion }) },
+      reveal,
+      dropPosition: point => {
+        const target = document.elementFromPoint(point.x, point.y)
+        if (target && host.current?.contains(target) && !target.closest('.react-flow__panel')) return flow.screenToFlowPosition(point)
+      },
     }
     return () => { controls.current = null }
-  }, [flow, motion, controls])
-  const nodeId = selected?.kind === 'node' ? selected.id : null
+  }, [flow, motion, controls, host])
   useLayoutEffect(() => {
-    if (!nodeId || !measured || !host.current) return
-    // Opening the inspector narrows the graph. Pan only as far as the selected tile needs.
-    const n = flow.getNodesBounds([nodeId]), v = flow.getViewport()
-    const adjust = (start: number, size: number, limit: number) => size > limit - 32 || start < 16 ? 16 - start : Math.min(0, limit - 16 - start - size)
-    const dx = adjust(n.x * v.zoom + v.x, n.width * v.zoom, host.current.clientWidth)
-    const dy = adjust(n.y * v.zoom + v.y, n.height * v.zoom, host.current.clientHeight)
-    if (dx || dy) void flow.setViewport({ ...v, x: v.x + dx, y: v.y + dy })
-  }, [flow, measured, host, nodeId])
+    if (!revealId || !revealHeight || !flow.viewportInitialized || !host.current) return
+    const n = flow.getNode(revealId)
+    if (!n) return
+    const v = flow.getViewport(), canvas = host.current
+    // Move just far enough to expose the new tile. Subsequent parameter edits preserve the viewport.
+    const keep = (start: number, size: number, limit: number, inset: number) => Math.max(inset - start, Math.min(0, limit - 16 - start - size))
+    const dx = keep(n.position.x * v.zoom + v.x, NODE_WIDTH * v.zoom, canvas.clientWidth, 16)
+    const dy = keep(n.position.y * v.zoom + v.y, revealHeight * v.zoom, canvas.clientHeight, 62)
+    if (dx || dy) void flow.setViewport({ ...v, x: v.x + dx, y: v.y + dy }, { duration: motion })
+    reveal(null)
+  }, [revealId, revealHeight, flow, host, motion])
   useEffect(() => {
-    if (!measured || !flow.viewportInitialized || !onPreviewFit) return
+    if ((!measured && !empty) || !flow.viewportInitialized || !onPreviewFit) return
+    if (empty) { onPreviewFit(); return }
     let active = true
-    void flow.fitView(fitOptions).then(ok => { if (active) { if (ok) onPreviewFit(); else onPreviewError('无法将方案适配到截图画布。') } }, onPreviewError)
+    void flow.fitView(fitOptions).then(ok => { if (active) { if (ok) onPreviewFit(); else onPreviewError(t("无法将方案适配到截图画布。")) } }, onPreviewError)
     return () => { active = false }
-  }, [flow, measured, onPreviewFit, onPreviewError])
-  return <Panel position="bottom-left"><div className="view-controls"><button title="缩小" aria-label="缩小" onClick={() => void flow.zoomOut({ duration: motion })}><Minus size={14} /></button><output>{Math.round(zoom * 100)}%</output>
-    <button aria-label="放大" title="放大" onClick={() => void flow.zoomIn({ duration: motion })}><Plus size={14} /></button><button title="适合窗口" aria-label="适合窗口" onClick={() => controls.current?.fit()}><Maximize size={14} /></button></div></Panel>
+  }, [flow, measured, empty, onPreviewFit, onPreviewError])
+  return <Panel position="bottom-left"><div className="view-controls"><button title={t("缩小")} aria-label={t("缩小")} onClick={() => void flow.zoomOut({ duration: motion })}><Minus size={14} /></button><output>{Math.round(zoom * 100)}%</output>
+    <button aria-label={t("放大")} title={t("放大")} onClick={() => void flow.zoomIn({ duration: motion })}><Plus size={14} /></button><button title={t("适合窗口")} aria-label={t("适合窗口")} onClick={() => controls.current?.fit()}><Maximize size={14} /></button></div></Panel>
 }

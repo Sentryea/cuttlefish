@@ -1,0 +1,1 @@
+.recording-settings > form { max-height:290px; overflow:auto; overscroll-behavior:contain; padding-right:4px; scrollbar-width:thin; scrollbar-color:var(--line) transparent; }

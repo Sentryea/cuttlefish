@@ -1,0 +1,25 @@
+.router-node .channel-bank { padding:4px 0 0; }
+.router-node .node-channel { position:relative; height:var(--channel-height); padding:0 14px; gap:0; }
+.channel-meter { position:relative; width:100%; height:8px; overflow:hidden; border-radius:2px; background:var(--line); }
+.channel-meter-bed,.channel-meter-fill { position:absolute; inset:0; background:linear-gradient(to right,var(--meter-green) 0 70%,var(--meter-yellow) 70% 90%,var(--meter-orange) 90% 95%,var(--meter-red) 95% 100%); }
+.channel-meter-bed { opacity:.17; }
+.channel-meter-threshold { position:absolute; inset:0; opacity:.65; background:linear-gradient(to right,transparent 69.75%,var(--card) 69.75% 70.25%,transparent 70.25% 89.75%,var(--card) 89.75% 90.25%,transparent 90.25% 94.75%,var(--card) 94.75% 95.25%,transparent 95.25%); }
+.channel-meter-zero { position:absolute; inset:0 0 0 auto; width:2px; background:var(--meter-red); opacity:.3; }
+.channel-meter-zero[data-clipped=true] { opacity:1; }
+.channel-meter-hold { position:absolute; inset-block:0; width:2px; transform:translateX(-100%); background:var(--fg); }
+.channel-meter-hold[data-level=warm] { background:var(--meter-yellow); }
+.channel-meter-hold[data-level=hot] { background:var(--meter-orange); }
+.channel-meter-hold:is([data-level=danger],[data-level=clip]) { background:var(--meter-red); }
+.channel-meter:is([data-level=idle],[data-level=unavailable]) .channel-meter-bed,
+.channel-meter:is([data-level=idle],[data-level=unavailable]) .channel-meter-threshold,
+.channel-meter:is([data-level=idle],[data-level=unavailable]) .channel-meter-zero { visibility:hidden; }
+.channel-meter[data-level=unavailable] { background:repeating-linear-gradient(to right,var(--line) 0 4px,var(--sub) 4px 7px); }
+.node-channel[data-sidechain=true] .channel-meter { height:6px; }
+.channel-meter-summary { display:flex; justify-content:space-between; gap:8px; margin:2px 14px 8px; color:var(--muted); font-size:calc(11px * var(--text-scale)); line-height:16px; font-variant-numeric:tabular-nums; }
+.channel-meter-readout { white-space:nowrap; }
+.channel-meter-summary[data-level=warm] .channel-meter-state { color:var(--amber); }
+.channel-meter-summary[data-level=hot] .channel-meter-state { color:var(--meter-orange); }
+.channel-meter-summary:is([data-level=danger],[data-level=clip]) .channel-meter-state { color:var(--red); font-weight:600; }
+.gain-control .field-row > label { flex:1; }
+.gain-control .gain-error { display:block; color:var(--red); margin-top:3px; font-size:calc(11.5px * var(--text-scale)); }
+.gain-control input[aria-invalid=true] { border-color:var(--red); }

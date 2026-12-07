@@ -1,0 +1,17 @@
+.recording-shortcuts { margin-top:28px; }
+.recording-shortcuts h2 { margin-bottom:6px; }
+.recording-shortcuts-description,.recording-shortcuts-availability { color:var(--muted); font-size:calc(13px * var(--text-scale)); line-height:1.5; }
+.recording-shortcuts-description { margin-bottom:13px; max-width:70ch; }
+.recording-shortcuts-availability { margin:0 0 12px; }
+.recording-shortcut-row { gap:16px; flex-wrap:wrap; }
+.recording-shortcut-row .row-title { min-width:180px; }
+.recording-shortcut-actions,.recording-shortcut-editor { display:flex; align-items:center; gap:7px; flex-wrap:wrap; }
+.recording-shortcut-value { min-width:145px; justify-content:center; }
+.recording-shortcut-keys { display:inline-flex; flex-wrap:wrap; align-items:center; justify-content:center; gap:4px; }
+.recording-shortcut-keys kbd { display:inline-block; min-width:21px; padding:1px 5px; border:1px solid var(--line); border-radius:4px; background:var(--sub); font:inherit; font-size:calc(12px * var(--text-scale)); line-height:1.5; font-variant-numeric:tabular-nums; }
+.recording-shortcut-capture { display:flex; align-items:center; justify-content:center; gap:7px; min-width:170px; min-height:34px; padding:4px 9px; border:1px solid var(--accent); border-radius:6px; background:var(--card); color:var(--fg); }
+.recording-shortcut-capture:focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
+.recording-shortcut-hint { margin:9px 0 0; color:var(--secondary); font-size:calc(12px * var(--text-scale)); }
+.recording-shortcuts-error { display:flex; align-items:center; flex-wrap:wrap; gap:8px; margin-top:10px; }
+.recording-shortcuts-error .notice { margin:0; flex:1 1 260px; }
+@media (max-width:700px) { .recording-shortcut-row { align-items:flex-start; gap:10px; } .recording-shortcut-row .row-title { flex-basis:100%; } }
