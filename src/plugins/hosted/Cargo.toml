@@ -1,0 +1,31 @@
+[package]
+name = "soundrouter-hosted"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+path = "lib.rs"
+
+[dependencies]
+clack-host = "=0.2.0"
+clack-extensions = { version = "=0.2.0", features = ["clack-host", "audio-ports", "params", "thread-check", "latency"] }
+serde = { version = "1", features = ["derive"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+
+[build-dependencies]
+cc = "1"
+
+[dev-dependencies]
+ron = "0.12"
+
+[workspace]
+members = ["tests/fixture"]
+resolver = "2"
+
+[[test]]
+name = "native"
+path = "tests/native.rs"
+harness = false

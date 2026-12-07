@@ -1,0 +1,12 @@
+[package]
+name = "hosted-clap-fixture"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+path = "gain.rs"
+crate-type = ["cdylib"]
+
+[dependencies]
+clap-sys = "=0.5.0"
