@@ -4,20 +4,20 @@
 
 | 平台 | 当前范围 | 下一步和发布门槛 |
 | --- | --- | --- |
-| macOS | Core Audio 输入、监听和应用捕获。HAL 虚拟输入输出。原生 VST3 DSP。 | 在 Apple 芯片和 Intel 上完成系统驱动兼容、端点格式和重连、控制中心、睡眠唤醒与权限验收。分发包需签名和公证。 |
-| Linux | 共用界面、路由、统计、扩展与 VST3 扫描纳入构建矩阵。 | 优先验证 PipeWire。通过原生音频图创建带稳定应用属性的 source/sink，对接 channel map 与 graph quantum，检测实际生效格式。用 WirePlumber 验证重连与自动切换，再支持原生架构对应的 VST3 主机。 |
-| Windows | 共用界面、路由、统计、扩展与 VST3 扫描纳入构建矩阵。 | 先完成 WASAPI 端点和明确的环回来源，再选有签名与恢复路径的系统虚拟音频设备方案。验证更新、卸载、设备默认值与应用重连，再分别交付 x64 和 arm64。 |
+| macOS | Core Audio 实体 I/O、14.4+ 系统与应用 CATap、应用图标、HAL 虚拟端点和系统设备音量。VST3、CLAP、AUv2 DSP 与参数保存。 | 本机 arm64 已验收；Intel、睡眠唤醒和系统权限仍需对应实机覆盖。公开分发需 Developer ID 签名与公证。 |
+| Linux | PipeWire 系统／应用捕获、可命名虚拟双向端点、热重连；CLAP 与 VST3 原生宿主。实体 I/O 由 CPAL 提供。 | PipeWire 适配层通过命令替身测试，VST3 在 Linux arm64 容器加载 ELF 并处理真实样本。仍需 PipeWire/WirePlumber 桌面会话验证实际量子、串音、系统音量和图标。 |
+| Windows | WASAPI 系统混音、build 20348+ 进程树回环、设备音量、已安装固定 VB-CABLE 检测；CLAP 与 VST3 宿主。 | x64 MSVC target check 通过；需 Windows 实机验证捕获隔离、插件 DLL 运行和设备恢复。应用不安装 VB-CABLE，不创建任意名称的 Windows 虚拟设备。 |
 
 ## 实施顺序
 
-1. 用三平台构建矩阵护住存档、效果与路由的共用部分。系统设备各自进行可选择的实机试验。
-2. 先落地 Linux PipeWire 虚拟设备，对照 macOS 同一组双向、串音、有效格式和延迟条件。
-3. 确定 Windows 驱动签名与安装渠道后再交付系统端点。应用捕获和插件宿主分别验证，避免将不同系统的限制写成统一的设置值。
-4. 完善宿主的状态保存、参数/编辑器、延迟补偿和运行隔离，每项能力以实际可用的音频布局和代表性插件作为发布条件。
+1. CI 配置覆盖三平台桌面构建、共用引擎、媒体与原生插件 fixture；本轮本机通过项见[验收记录](VERIFICATION.md)。
+2. 在 Linux 桌面会话完成 [PipeWire 验收](subsystems/pipewire.md#复验)，核对双向、串音、有效格式和延迟；不能用容器中的插件 DSP 验证替代系统音频验收。
+3. 在 Windows 实机执行[捕获隔离测试](../native/windows/README.md#验证)。固定 VB-CABLE 由用户依照供应商许可安装，应用使用现有端点。
+4. 原生插件编辑器、私有状态、延迟补偿和崩溃隔离分别推进；当前宿主保存公开参数，原生插件进程崩溃会影响同一引擎的方案。
 
 ## 在目标系统上构建
 
-三个平台共享 `src/` 和 `web/`。系统目录、原生调用和相应的测试归 `native/<平台>/`；系统端点归 `driver/<平台>/`；发布入口归 `build/<平台>/`。命令在目标系统执行，产物放在 `dist/<版本>/<平台>/`。
+三个平台共享 `src/` 和 `web/`。系统目录、原生调用和相应的测试归 `native/<平台>/`；系统端点归 `driver/<平台>/`；发布入口归 `build/<平台>/`。在目标系统执行对应命令，产物位于 `dist/0.1.0000/<平台>/`。
 
 | 平台 | 从仓库根目录运行 | 输出和运行环境 |
 | --- | --- | --- |
@@ -27,4 +27,8 @@
 
 无界面环境可直接运行 `cargo build --release --locked --no-default-features`。Windows、Linux 的构建入口生产本机可执行文件；虚拟驱动安装和平台签名分别在各自的发布门槛验收。
 
-macOS 打包后，运行 `bash build/macos/verify.sh` 对照 CLI、应用、安装收据与驱动的版本，检查实际载荷的签名和安装路径。该检查不安装驱动。
+`node build/release-version.mjs` 核对 npm 包和锁文件的版本，并输出产品编号 `0.1.0000`。Cargo、Tauri 的包元数据和 npm 使用等价的 SemVer `0.1.0`。Linux、Windows 打包时还核对 CLI 的 `--version`，Windows 额外核对可执行文件的 `ProductVersion`。
+
+`tauri.conf.json` 不写 `version`：Tauri 会用它覆盖 Windows 资源里的产品编号，四位补丁号只能来自 `ProductVersion`。
+
+macOS 打包后，运行 `bash build/macos/verify.sh` 对照 CLI、应用、安装收据与驱动的产品编号，并检查应用和驱动各自的构建号、签名及 HAL 安装路径。校验直接读取安装包载荷。

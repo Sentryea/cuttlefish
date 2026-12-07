@@ -18,10 +18,54 @@ cuttlefish watch
 
 ### 存档决定连接到哪个引擎
 
-桌面和 CLI 使用同一份 `--config` 即连接同一引擎。Unix 使用用户私有目录内的 socket，Windows 使用本地命名管道。引擎先锁定存档对应的运行位置，再读取存档或打开音频。macOS 上，同一用户的引擎只允许一个发布 HAL 清单；测试副本须同时指定独立存档及 `--no-virtual-devices`。
+桌面和 CLI 使用同一份 `--config` 即连接同一引擎。Unix 使用用户私有目录内的 socket，Windows 使用本地命名管道。启动器在持有启动锁后再次尝试连接，多个同时打开的客户端共用一个存档写入者。引擎先锁定存档对应的运行位置，再读取存档或打开音频。macOS 和 Linux 上，同一用户的引擎只允许一个发布系统端点；测试副本须同时指定独立存档及 `--no-virtual-devices`。
 
 从 SoundRouter 换到 cuttlefish 时，先用旧版的 ⌘Q 或 `engine stop` 停止旧引擎，然后打开新版。二者沿用同一个本地连接和锁命名空间；单纯关窗不会换掉正在工作的音频引擎。
 
 [`ipc.rs`](../../src/ipc.rs) 管理本机命名、锁、请求应答和订阅。[`Controller`](../../src/control/mod.rs) 对图和设备操作执行验证，先原子保存，再把新配置交给运行时。编辑应附上生成此编辑时的 `expected_revision`；冲突时读取新状态，重新判断操作。外部改写不被静默覆盖。协议端口的声道从 0 开始。
 
-订阅首帧带完整 `state`；其后配置未变时 `state` 为 `null`，`telemetry` 仍包含当前方案的波形包络、电平与流信息。客户端掉线不停止音频。重连的第一帧重新提供状态和 PID。截图使用只读模型，不连接运行中的引擎，不打开流或写存档。
+`source.add`（`device` 或 `application`）和 `monitor.add` 可以省略 `uid`，先放置待选节点。用 `device.select` 传入 `id`、`node` 和 `uid` 更换设备。系统设备使用 `io.list` 的 `inputs[].id` 或 `outputs[].id`。macOS 和 Linux 的 cuttlefish 端点使用 `virtual_devices[].io_uid`，同一 UID 可用于输入和输出。变更后从返回状态读取节点 ID。`bus.add` 添加可选混音总线。创建节点时可带 `position: {x, y}`，一次撤销即可移除拖入的节点。
+
+订阅首帧带完整 `state`；其后配置未变时 `state` 为 `null`，`telemetry` 仍包含当前方案的波形包络、电平与流信息。`telemetry.node_levels` 按画布节点 ID 返回逐通道数字峰值。客户端掉线不停止音频。重连的第一帧重新提供状态和 PID。截图使用只读模型，不连接运行中的引擎，不打开流或写存档。
+
+方案采样率通过 `profile.rate` 保存，运行中须先停止。媒体、网络、效果预设和插件参数同样走修订号协议；字段以 [protocol.ts](../../web/src/protocol.ts) 为准，使用例见[媒体](media.md)、[网络](network.md)和[插件](plugins.md)。`effect.parameters` 和插件扫描是异步读取，返回 `busy` 时继续轮询对应读取操作。`device.volume` 读写系统设备音量，独立于存档中的节点增益；只有显式带 `volume` 才写入系统。
+
+`plugins.list` 还返回 `kind: "node"` 的五类声明式节点。用 `plugin.add` 加入方案，以返回的 `plugin:<实例 ID>` 进行接线、`plugin.parameter` 编辑、设备选择及节点移动或删除。参数绑定实际增益或效果字段，保存后才应用到音频；节点定义随方案保存，恢复不依赖扫描目录。协议和清单示例见[节点扩展](plugins.md#在五类节点库中注册节点)。
+
+### 方案运行时间与延迟预算
+
+`sync.telemetry.runtime` 在方案运行时返回 `{started_at_ms, elapsed_ms}`，停止时为 `null`。起点为 Unix epoch 毫秒，时长来自单调时钟。生命周期按方案 ID 与 `enabled` 维护：空图也计时，图编辑、增益变化和设备重开保留起点；停止再启动或引擎重启创建新起点。计时属于运行进程，不写入接线存档。
+
+`sync.telemetry.latency` 的 `method` 固定为 `buffer-estimate`。它沿实际声道的输入→处理节点→输出计算软件缓冲预算，并行路径取最长，侧链不计入主信号路径。设备回调周期取当前流已观测的最大帧数；ring 使用实时目标深度，其中已含 sinc 前瞻，不重复相加。处理节点使用固定算法样本延迟或原生插件当前声明，网络节点加入已知 jitter 缓冲和编码前瞻；定时混音另计调度预算。
+
+| 字段 | 含义 |
+| --- | --- |
+| `status` | `idle` 停止；`no-path` 没有输入到输出的通路；`warming-up` 等待流或回调；`partial` 存在缺失项；`estimated` 已取得全部软件预算。 |
+| `total_ms` | 仅 `estimated` 时提供完整软件预算，其他状态为 `null`。 |
+| `known_ms` | 已知小计最长路径的预算。`idle`／`no-path` 为 `null`。 |
+| `input_ms / nodes_ms / output_ms / scheduling_ms` | 同一条路径的输入、节点、输出和调度分项，和为 `known_ms`。 |
+| `path` | 该路径的稳定节点 ID；声明式节点映射为 `plugin:<ID>`，旧方案隐含虚拟输出为 `virtual-output:<设备ID>`。 |
+| `unknowns` | 所有连通输出路径缺失的 `{node, reason}`，包括较短支路，防止漏报潜在更长的通路。 |
+| `exclusions` | 此估算以外的硬件及系统队列、网络传输及远端设备、文件编解码及磁盘、效果尾音及频率相关相位。 |
+
+`partial` 时界面显示「已知小计 + ?」，不将它当作整链路读数。真实设备内部延迟与实际往返时间仍用回环测量。图编辑的中间帧会校验报告对应的图与采样率，避免把旧的流索引映射到新节点。实现和覆盖见 [`audio/latency.rs`](../../src/audio/latency.rs) 与 [`runtime.rs`](../../src/runtime.rs)。
+
+### 配置备份与文件夹交换
+
+设置页和 CLI 通过 [`control/backup.rs`](../../src/control/backup.rs) 创建本地单文件 JSON 备份。默认目录为当前存档旁的 `Backups/`；用户可选绝对目录，包括 iCloud、Syncthing 管理的文件夹。目录中的文件只供列出和手动预览、恢复，引擎不会自动载入或应用外部文件。
+
+JSON envelope 使用 `format: "cuttlefish.config-backup"`、`version: 1`，包含 UTC ISO 8601 `created_at`、构建时产品编号 `product_version`、`kind`（`manual`、`automatic`、`safety`）、完整的 `boards_ron` 和 `checksum`。校验值是 UTF-8 RON 内容的 `crc32:xxxxxxxx`。`excluded` 明示不包含插件二进制、音频文件、外观及系统快捷键；方案、虚拟设备、方案预设、效果预设、插件路径和媒体路径均保留。跨机复制后，缺失的设备、插件或音频文件仍需在目标机器重新选择。
+
+| 请求 | 返回与行为 |
+| --- | --- |
+| `{"op":"backup.status"}` | `{directory,default_directory,automatic,keep,items,error}`。`items` 为 `{name,path,created_at,bytes}` 数组，按创建时间从新到旧，仅列出文件名、格式和内容校验均匹配本模块的普通备份文件。`error` 正常时为 `null`。 |
+| `{"op":"backup.configure","directory":null,"automatic":true,"keep":20}` | 返回同一备份状态。`directory` 为绝对路径或 `null`（默认目录），`keep` 为 5–100。先通过实际写入探针，再原子保存旁置的 `backup-settings.json`；验证或保存失败则保留原设置。 |
+| `{"op":"backup.create"}` | `{path,status}`；通过排他新建和唯一文件名保存当前已提交配置，保留已有文件。 |
+| `{"op":"backup.inspect","path":"/absolute/path/backup.json"}` | `{token,created_at,product_version,profiles:[{name,nodes}],devices,presets,effect_presets,plugin_paths}`。完整校验 16 MiB 以内的 UTF-8 JSON envelope 或旧版 `Boards.ron`，沿用设备、图和 V1 迁移规则。原始 RON 的时间和产品编号为 `null`。`nodes` 包含总线（如有）、输入、输出、效果及声明式节点扩展。 |
+| `{"op":"backup.restore","token":1,"expected_revision":42}` | 返回普通 `Status`，顶层增加 `safety_backup` 路径。先校验修订号和存档写锁，成功备份当前配置后保存候选，再更新模型、运行时与插件索引并清空撤销历史。修订号使用当前值加一。 |
+
+除 `backup.restore` 外，这些操作均不改变 Boards 修订号。只读截图实例可查询状态和预览文件，不能修改设置、创建或恢复备份。每次成功预览只保留一个解析后的内存候选，更新预览会替换旧 token，失败预览也会使旧 token 失效。恢复读取该候选，源文件在预览后被修改、移走或删除不影响恢复；成功恢复会消耗 token。恢复失败可沿用该 token 重试。恢复后的全部方案停止，方案及预设内的录音输出节点关闭；虚拟设备 ID、设备 UID 和图结构保留。安全备份不受自动开关影响，失败会阻止恢复；保存失败保留原配置与音频运行状态。
+
+自动备份默认为开启、保留 20 份。引擎按操作系统本地日历日，在每日首次有效配置更改前备份当时的已提交配置；备份的创建时间与文件名仍使用 UTC。首次建立存档、无效请求、无变化编辑及修订冲突不产生自动备份。成功日期随设置持久化，重启或更换备份目录不会在同日重复创建；备份已写入而设置保存失败时，也会从本模块生成的备份按本地日期找回标记。失败在当前进程当日不重复尝试，编辑仍按原保存契约继续，原因由 `backup.status.error` 返回；编辑本身保存失败时仍返回该编辑错误。自动保留策略仅删除超过 `keep` 的有效自动备份，手动和恢复前安全备份长期保留，其他文件与符号链接不参与清理。
+
+业务回归使用独立 Sandbox，不发布系统端点：`cargo test --locked --no-default-features control::tests::backup`。保存事务与历史回归使用 `cargo test --locked --no-default-features control::tests`。

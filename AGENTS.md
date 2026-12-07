@@ -8,11 +8,11 @@ cuttlefish 是本机音频接线台：Rust 引擎持有音频流，Tauri 2 桌�
 - `src/main.rs` 分派桌面、CLI 和 `engine serve`。`src/ipc.rs` 负责本机连接及引擎所有权；`src/desktop.rs` 和 `native/macos/` 管窗口和退出。
 - `src/profile.rs` 定义信号图；`src/model.rs`、`src/config.rs` 管方案、虚拟端点和存档。`src/runtime.rs` 在引擎进程持有混音器和设备同步，`src/audio.rs`、`src/audio/` 管理 I/O、效果和统计。`src/plugins/` 是宿主和扩展实现，`plugins/examples/` 提供可导入示例。
 - `native/{macos,windows,linux}` 放平台适配与测试；`driver/<平台>` 放系统虚拟端点，`build/<平台>` 放构建和打包脚本。保留旧版的 HAL UID、安装位置、bundle ID、引擎锁及存档读取规则。
-- 版本从 `0.1.0` 开始：常规功能和修复递增补丁位，破坏性重构递增次版本，整个体系大重构才递增主版本。Cargo 是发布版本源；同步 `web` 包和锁文件。分发到 `dist/<版本>/<平台>/`，不提交本机构建产物。
+- 本轮及后续改动沿用产品编号 `0.1.0000`，仅在用户明确要求时升版。四位补丁显示号取自根 `Cargo.toml` 的 `package.metadata.tauri-winres.ProductVersion`。Cargo、npm 和对应锁文件使用等价的 SemVer `0.1.0`。HAL 构建号独立管理。三平台分发到 Git 忽略的 `dist/0.1.0000/<平台>/`。
 - 更改职责、数据或兼容规则时，更新所属的子系统参考。平台计划和当前验收证据见 [平台路线](docs/platforms.md) 与 [验收记录](docs/VERIFICATION.md)。
 
 ## 构建与验收
 
-- 根目录运行 `cargo test --locked`；前端运行 `npm ci --prefix web`、`npm run build --prefix web`。只构建引擎和 CLI 用 `cargo build --locked --no-default-features`。修改 HAL 或桥接时，运行 `bash driver/macos/test.sh` 或 `bash native/macos/check.sh`。验证 VST3 宿主用 `bash native/macos/tests/vst3/run.sh`。
+- Rust 最低版本为 1.98。根目录运行 `cargo test --locked`；前端运行 `npm ci --prefix web`、`npm run build --prefix web`。只构建引擎和 CLI 用 `cargo build --locked --no-default-features`。媒体回归需要 ffmpeg/ffprobe。修改 HAL 或桥接时，运行 `bash driver/macos/test.sh` 或 `bash native/macos/check.sh`。VST3 原生 fixture 用 `cargo test --locked --manifest-path native/tests/vst3/Cargo.toml --test native`；macOS 还保留 `bash native/macos/tests/vst3/run.sh`。CLAP/AU 用 `cargo test --locked --manifest-path src/plugins/hosted/Cargo.toml --test native`。
 - `bash build/macos/build.sh` 生成嵌入前端资源的应用和驱动安装包。改窗口时用打包应用验收：CLI 与桌面能互相看到变更，红钮关窗不停音，黄色按钮最小化与 Dock 恢复后仍能打开标签和检查器；⌘Q 取消后继续监听，确认后保存为停止、释放设备并退出。
 - `--config` 可以指定备份存档。多个实例共用同一份 HAL 清单，备用实例使用 `--no-virtual-devices`。使用独立的非默认端点做音频回读，记录实际采样率、缓冲和声道。
