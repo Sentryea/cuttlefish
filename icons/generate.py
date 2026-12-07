@@ -14,12 +14,14 @@ ROOT = Path(__file__).resolve().parent
 def plate(small):
     name = 'cuttlefish-small.svg' if small else 'cuttlefish.svg'
     mark = (ROOT / name).read_text()
+    # The window artwork keeps white-on-black semantics so it can be inverted
+    # by the light theme. Packaged system icons use the opposite optical
+    # treatment: black artwork on a white tile.
+    mark = mark.replace('#ffffff', '__BLACK__').replace('#000000', '#ffffff').replace('__BLACK__', '#000000')
     # Keep the macOS tile's optical margin. At toolbar sizes the animal uses more of the tile.
-    x, y, scale = (82, 123, 860 / 32) if small else (134, 173, 756 / 128)
+    x, y, scale = (82, 123, 860 / 32) if small else (134, 173, 756 / 130)
     return f'''<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
-      <defs><linearGradient id="paper" x2="0" y2="1"><stop stop-color="#fff9e9"/><stop offset="1" stop-color="#ebe7d8"/></linearGradient></defs>
-      <rect x="92" y="98" width="840" height="840" rx="191" fill="#162e31" opacity=".16"/>
-      <rect x="92" y="88" width="840" height="840" rx="191" fill="url(#paper)"/>
+      <rect x="92" y="88" width="840" height="840" rx="191" fill="#ffffff"/>
       <g transform="translate({x} {y}) scale({scale})">{mark}</g>
     </svg>'''
 
