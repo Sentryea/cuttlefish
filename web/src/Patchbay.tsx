@@ -3,19 +3,21 @@ import { t, useLanguage } from './i18n'
 import { Analyzer, type Reading } from './Analyzer'
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
 import { Background, BaseEdge, getBezierPath, Handle, Panel, Position, ReactFlow, useNodesInitialized, useReactFlow, useStore, useUpdateNodeInternals, type Connection, type Edge, type EdgeProps, type Node, type NodeProps, type Viewport } from '@xyflow/react'
-import { AppWindow, AudioLines, ChevronDown, Disc3, FileAudio, Headphones, MonitorSpeaker, Activity, Radio, Maximize, Mic, Minus, Plus, SlidersHorizontal, Trash2, Waypoints } from 'lucide-react'
+import { AppWindow, AudioLines, ChevronDown, ChevronUp, Disc3, FileAudio, Headphones, MonitorSpeaker, Activity, Radio, Maximize, Mic, Minus, Plus, Redo2, RotateCcw, Settings2, SlidersHorizontal, Trash2, Undo2, Unplug, Volume2, VolumeX, Waypoints } from 'lucide-react'
 import type { CanvasNode, IODevices, Level, Position as Point, Profile, Status, Telemetry } from './protocol'
 import { NODE_WIDTH, channelName, ink, inputChannels, isAnalyzer, isProcessor, layout, outputChannels, role, wireKey, type Selected } from './graph'
 import type { Commit } from './engine'
 import { NodeControls, type NodeContext } from './NodeControls'
 import { NodeLevels } from './NodeLevels'
 import { NodeInfo } from './NodeInfo'
+import { useContextActions, type ContextAction } from './AppContextMenu'
 import '@xyflow/react/dist/style.css'
 
 type TileData = { tile: CanvasNode; reading?: Reading; levels?: Level[]; used: Set<string>; failure?: string; context: NodeContext }
 type PatchNode = Node<TileData, 'patch'>
 const Tile = memo(function Tile({ data: { tile, levels, used, failure, reading, context }, selected }: NodeProps<PatchNode>) {
   const [expanded, setExpanded] = useState(true)
+  const element = useRef<HTMLDivElement>(null)
   const updateInternals = useUpdateNodeInternals()
   const inputs = inputChannels(tile), outputs = outputChannels(tile)
   useLayoutEffect(() => { updateInternals(tile.id) }, [tile.id, inputs, outputs, updateInternals])
@@ -23,7 +25,15 @@ const Tile = memo(function Tile({ data: { tile, levels, used, failure, reading, 
   const appIcon = (tile.kind === 'source' && tile.source_kind === 'application' || tile.kind === 'plugin' && tile.runtime === 'application_input') && context.io?.applications.find(a => a.id === tile.uid)?.icon
   const off = !isProcessor(tile) && 'muted' in tile && (tile.muted || ('enabled' in tile && !tile.enabled))
   const pendingLabel = tile.kind === 'plugin' && (tile.runtime === 'network_receive' || tile.runtime === 'network_send') ? t("待配置网络") : tile.kind === 'plugin' && tile.runtime === 'application_input' ? t("待选择应用") : t("待选择设备")
-  return <div className={`router-node ${selected ? 'selected' : ''} ${off ? 'muted-node' : ''}`} style={{ '--node-color': ink(tile), width: NODE_WIDTH } as CSSProperties}>
+  useContextActions(target => {
+    if (!element.current?.contains(target)) return null
+    const actions: ContextAction[] = [{ label: expanded ? t('折叠参数') : t('展开参数'), icon: expanded ? <ChevronUp /> : <ChevronDown />, onSelect: () => setExpanded(!expanded) }]
+    if ('muted' in tile) actions.push({ label: tile.muted ? t('取消静音') : t('静音'), icon: tile.muted ? <Volume2 /> : <VolumeX />, disabled: context.disabled, onSelect: () => context.commit({ op: 'node.update', id: context.profile.id, node: tile.id, patch: { muted: !tile.muted } }, context.state.revision) })
+    if ('volume' in tile) actions.push({ label: t('恢复 0 dB'), icon: <RotateCcw />, disabled: context.disabled || tile.volume === 1, onSelect: () => context.commit({ op: 'node.update', id: context.profile.id, node: tile.id, patch: { volume: 1 } }, context.state.revision) })
+    actions.push({ separator: true }, { label: t('移除节点'), icon: <Trash2 />, danger: true, disabled: context.disabled, onSelect: () => context.commit({ op: 'node.remove', id: context.profile.id, node: tile.id }, context.state.revision) })
+    return actions
+  })
+  return <div ref={element} className={`router-node ${selected ? 'selected' : ''} ${off ? 'muted-node' : ''}`} style={{ '--node-color': ink(tile), width: NODE_WIDTH } as CSSProperties}>
     <div className="tile-heading"><div className="tile-caption">{appIcon ? <img width={15} height={15} src={appIcon} alt="" /> : <Icon size={14} />}<span>{role(tile)}</span><NodeInfo node={tile} context={context} used={used} failure={failure} /><button className="icon-button node-remove nodrag nopan" aria-label={t("移除{name}", { name: nodeName(tile) })} title={t("移除节点")} disabled={context.disabled} onClick={() => void context.commit({ op: 'node.remove', id: context.profile.id, node: tile.id })}><Trash2 size={13} /></button></div>
     <div className="tile-title"><span title={nodeName(tile)}>{nodeName(tile)}</span><button className="icon-button node-fold nodrag nopan" aria-label={expanded ? t("折叠{name}参数", { name: nodeName(tile) }) : t("展开{name}参数", { name: nodeName(tile) })} title={expanded ? t("折叠参数") : t("展开参数")} aria-expanded={expanded} onClick={() => setExpanded(!expanded)}><ChevronDown size={14} /></button></div></div>
     <NodeLevels node={tile} levels={levels} rms={reading?.kind === 'level' ? reading.rms : undefined} running={context.profile.enabled && !('enabled' in tile && !tile.enabled) && !('pending' in tile && tile.pending)}
@@ -94,6 +104,25 @@ export function Patchbay({ state, io, profile, telemetry, selected, select, disa
     const wire = { from: { node: c.source, channel: Number(c.sourceHandle.slice(1)) }, to: { node: c.target, channel: Number(c.targetHandle.slice(1)) } }
     void commit({ op: 'wire.connect', id: profile.id, ...wire }, gestureRevision.current).then(next => { if (next) select({ kind: 'wire', id: wireKey(wire) }) })
   }
+  useContextActions((target, point) => {
+    if (!host.current?.contains(target) || target.closest('.router-node')) return null
+    const edge = target.closest('.react-flow__edge')?.getAttribute('data-id')
+    const wire = edge && profile.wires.find(w => wireKey(w) === edge)
+    if (wire) return [{ label: t('断开接线'), icon: <Unplug />, disabled, danger: true, onSelect: () => commit({ op: 'wire.disconnect', id: profile.id, ...wire }, revision) }]
+    if (target.closest('.react-flow__panel')) return null
+    const position = controls.current?.dropPosition(point)
+    return [
+      { label: t('音频输入'), icon: <Mic />, disabled: disabled || !position, onSelect: () => commit({ op: 'source.add', id: profile.id, source_kind: 'device', position }, revision) },
+      { label: t('音频输出'), icon: <Headphones />, disabled: disabled || !position, onSelect: () => commit({ op: 'monitor.add', id: profile.id, position }, revision) },
+      { separator: true },
+      { label: t('撤销'), icon: <Undo2 />, disabled: disabled || !state.history?.can_undo, onSelect: () => commit({ op: 'history.undo', id: profile.id }, revision) },
+      { label: t('重做'), icon: <Redo2 />, disabled: disabled || !state.history?.can_redo, onSelect: () => commit({ op: 'history.redo', id: profile.id }, revision) },
+      { separator: true },
+      { label: t('适合窗口'), icon: <Maximize />, onSelect: () => controls.current?.fit() },
+      { label: t('自动布局'), icon: <Waypoints />, disabled, onSelect: () => commit({ op: 'canvas.reset', id: profile.id }, revision).then(next => { if (next) requestAnimationFrame(() => controls.current?.fit()) }) },
+      { label: t('方案设置'), icon: <Settings2 />, onSelect: () => select({ kind: 'profile' }) },
+    ]
+  })
   return <ReactFlow<PatchNode> ref={host} nodes={nodes} edges={route.edges} nodeTypes={nodeTypes} edgeTypes={edgeTypes} fitView={!initialView && !onPreviewFit} defaultViewport={initialView}
     fitViewOptions={fitOptions} minZoom={0.1} maxZoom={2}
     onMoveEnd={(_, view) => { remember(view); setZoom(view.zoom) }} onNodeClick={(_, n) => select({ kind: 'node', id: n.id })}

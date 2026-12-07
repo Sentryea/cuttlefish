@@ -6,6 +6,8 @@ import { listen } from '@tauri-apps/api/event'
 import { Activity, AudioLines, Box, Boxes, ChevronDown, ChevronRight, ChevronUp, CircuitBoard, Component, PanelLeft, PanelTop, Puzzle, Radio, Settings, Waypoints } from 'lucide-react'
 import { useAppearance } from './appearance'
 import { initializePreferences } from './preferences'
+import { AppContextMenu } from './AppContextMenu'
+import { clipboard } from './clipboard'
 import { Dialog, EditError, Notice } from './controls'
 import { activeProfile, desktop, useEngine } from './engine'
 import { useDesktop } from './desktop'
@@ -92,7 +94,7 @@ export default function App() {
   }
   const shellStyle = { '--side': `${sideWidth}px` } as CSSProperties
   const selectPlugin = (kind: PluginKind) => { setPluginKind(kind); nav('plugins') }
-  return <div ref={shell} className={`shell ${side ? 'side-layout' : 'top-layout'} ${isMac ? 'mac' : ''} ${lifecycle.preview ? 'preview' : ''}`} data-page={page} style={shellStyle}>
+  return <AppContextMenu onSettings={() => { setPage('settings'); setSettingsExpanded(true) }} report={e.setIssue} clipboard={clipboard}><div ref={shell} className={`shell ${side ? 'side-layout' : 'top-layout'} ${isMac ? 'mac' : ''} ${lifecycle.preview ? 'preview' : ''}`} data-page={page} style={shellStyle}>
     <div className="sidebar-surface" aria-hidden="true" />
     <div className="brand-bar" data-tauri-drag-region><button data-layout-motion="layout-toggle" className="icon-button" aria-label={t("切换导航布局")} title={side ? t("使用顶部导航") : t("使用侧栏导航")} onClick={() => appearance.change({ layout: side ? 'top' : 'side' })}>{side ? <PanelLeft size={16} /> : <PanelTop size={16} />}</button><div data-layout-motion="brand" className="brand" data-tauri-drag-region><Cuttlefish mode={mode} peak={peak} /><strong>cuttlefish</strong></div></div>
     <nav className="navigation" data-tauri-drag-region aria-label={t("主导航")}>{pages.map(([id,label,Icon]) => {
@@ -120,7 +122,7 @@ export default function App() {
       <div className="dialog-actions">{lifecycle.quitError && <button className="button first" disabled={lifecycle.stopping} onClick={() => { lifecycle.cancel(); void e.reconnect() }}>{t("重新连接")}</button>}
         <button className="button" disabled={lifecycle.stopping} autoFocus onClick={lifecycle.cancel}>{t("取消")}</button><button className="button danger" disabled={lifecycle.stopping || !lifecycle.canConfirm} onClick={lifecycle.confirm}>{lifecycle.stopping ? t("正在释放设备…") : t("停止并退出")}</button></div>
     </Dialog>}
-  </div>
+  </div></AppContextMenu>
 }
 const pluginIcons = { vst3: Box, clap: Component, au: AudioLines, extension: Puzzle }
 function PluginSections({ side, kind, selected, select }: { side: boolean; kind: PluginKind; selected: boolean; select: (kind: PluginKind) => void }) {

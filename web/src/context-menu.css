@@ -1,0 +1,29 @@
+.app-context-positioner { z-index:1000; outline:none; }
+.app-context-menu {
+  width:max-content; min-width:min(208px,calc(100vw - 16px)); max-width:min(360px,calc(100vw - 16px));
+  max-height:min(var(--available-height),calc(100dvh - 16px)); overflow:auto; overscroll-behavior:contain;
+  padding:5px; border:1px solid var(--line); border-radius:8px; outline:none;
+  background:var(--card); color:var(--fg); box-shadow:var(--shadow);
+  font:inherit; font-size:calc(13px * var(--text-scale)); line-height:1.35;
+  transform-origin:var(--transform-origin); transition:opacity .1s var(--ease),transform .1s var(--ease);
+  -webkit-user-select:none; user-select:none;
+}
+.app-context-menu[data-starting-style],.app-context-menu[data-ending-style] { opacity:0; transform:scale(.98); }
+.app-context-item {
+  display:flex; align-items:center; gap:9px; min-height:30px; padding:6px 8px;
+  border-radius:5px; outline:none; cursor:default;
+}
+.app-context-icon { flex:none; display:flex; align-items:center; justify-content:center; width:16px; color:var(--muted); }
+.app-context-icon svg { width:15px; height:15px; stroke-width:1.75; }
+.app-context-label { flex:1; min-width:0; overflow-wrap:anywhere; }
+.app-context-shortcut { flex:none; padding-left:18px; font-size:calc(11px * var(--text-scale)); color:var(--muted); white-space:nowrap; }
+.app-context-item[data-highlighted] { background:var(--selected-hover); color:var(--fg); }
+.app-context-item[data-highlighted] .app-context-icon { color:var(--accent-ink); }
+.app-context-item[data-disabled] { color:var(--muted); opacity:.5; }
+.app-context-danger,.app-context-danger .app-context-icon { color:var(--red); }
+.app-context-danger[data-highlighted] { background:color-mix(in srgb,var(--red) 10%,var(--card)); color:var(--red); }
+.app-context-danger[data-highlighted] .app-context-icon { color:var(--red); }
+.app-context-separator { height:1px; margin:4px 3px; background:var(--hair); }
+:root[data-contrast=true] .app-context-menu { border-color:var(--secondary); }
+:root[data-reduced=true] .app-context-menu { transition:none; }
+@media (prefers-reduced-motion:reduce) { .app-context-menu { transition:none; } }
