@@ -2,8 +2,7 @@
 # Inspect the shipped binaries and installer without changing the system HAL.
 set -euo pipefail
 project=$(cd "$(dirname "$0")/../.." && pwd)
-version=$(cargo pkgid --locked --manifest-path "$project/Cargo.toml")
-version=${version##*#}; version=${version##*@}
+version=$(node "$project/build/release-version.mjs")
 out=${1:-"$project/dist/$version/macos"}
 app="$out/cuttlefish.app"
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/cuttlefish-package-check.XXXXXX")
@@ -21,7 +20,8 @@ expect 'driver identity' "$(info "$driver" CFBundleIdentifier)" io.soundrouter.d
 expect 'installer identity' "$(attr identifier)" io.soundrouter.virtualaudio
 expect 'installer version' "$(attr version)" "$version"
 expect 'install location' "$(attr install-location)" /Library/Audio/Plug-Ins/HAL
-expect 'web version' "$(node -p 'require(process.argv[1]).version' "$project/web/package.json")" "$version"
+expect 'app build number' "$(info "$app" CFBundleVersion)" "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$project/build/macos/Info.plist")"
+expect 'HAL build number' "$(info "$driver" CFBundleVersion)" "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$project/driver/macos/Info.plist")"
 for bundle in "$app" "$driver"; do
     expect 'bundle version' "$(info "$bundle" CFBundleShortVersionString)" "$version"
     expect 'bundle executable' "$(info "$bundle" CFBundleExecutable)" cuttlefish

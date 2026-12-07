@@ -2,8 +2,7 @@
 set -euo pipefail
 
 project=$(cd "$(dirname "$0")/../.." && pwd)
-version=$(cargo pkgid --locked --manifest-path "$project/Cargo.toml")
-version=${version##*#}; version=${version##*@}
+version=$(node "$project/build/release-version.mjs")
 output=${1:-"$project/dist/$version/macos"}
 mkdir -p "$output"
 output=$(cd "$output" && pwd)

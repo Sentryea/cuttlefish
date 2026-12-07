@@ -32,8 +32,8 @@ trap 'if [[ $keep_stage == 0 ]]; then find "$stage" -depth -delete; fi' EXIT
 bundle="$stage/SoundRouter.driver"
 mkdir -p "$bundle/Contents/MacOS"
 install -m 644 "$source_dir/Info.plist" "$bundle/Contents/Info.plist"
-version=$(cargo pkgid --locked --manifest-path "$source_dir/../../Cargo.toml")
-version=${version##*#}; version=${version##*@}
+version=$(cargo metadata --locked --no-deps --format-version=1 --manifest-path "$source_dir/../../Cargo.toml" |
+    plutil -extract packages.0.metadata.tauri-winres.ProductVersion raw -o - -)
 /usr/libexec/PlistBuddy -c "Add :CFBundleShortVersionString string $version" "$bundle/Contents/Info.plist"
 xcrun --sdk macosx clang++ -std=c++17 -arch "$arch" -mmacosx-version-min=11.0 \
     -bundle -O2 -fvisibility=hidden -Wall -Wextra -Werror \

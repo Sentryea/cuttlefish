@@ -2,36 +2,57 @@
 name = "cuttlefish"
 version = "0.1.0"
 edition = "2021"
+rust-version = "1.98"
 description = "A desktop patchbay for live audio routing, effects, and monitoring."
+
+[package.metadata.tauri-winres]
+# Shared by the CLI, platform packages, and the Windows version resource.
+ProductVersion = "0.1.0000"
 
 [features]
 default = ["desktop"]
-desktop = ["dep:tauri", "dep:tauri-build", "dep:base64"]
+desktop = ["dep:tauri", "dep:tauri-build", "dep:base64", "dep:tauri-plugin-global-shortcut", "dep:tauri-plugin-clipboard-manager", "dep:rfd"]
 bundled-ui = ["desktop", "tauri/custom-protocol"]
 
 [dependencies]
 tauri = { version = "2", optional = true }
+tauri-plugin-global-shortcut = { version = "2.4", optional = true }
+tauri-plugin-clipboard-manager = { version = "2.5", optional = true }
+rfd = { version = "0.15.4", optional = true, default-features = false, features = ["gtk3"] }
 base64 = { version = "0.22", optional = true }
 interprocess = "2.4"
 cpal = "0.18.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+dirs = "7"
 ron = "0.12"
 json-five = "0.3.1"
+ebur128 = "0.1"
+realfft = "3.5"
+opus1 = "0.3"
+soundrouter-hosted = { path = "src/plugins/hosted" }
+vst3 = "0.3"
+
+[target.'cfg(any(target_os = "linux", target_os = "windows"))'.dependencies]
+libloading = "0.8.9"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 widestring = "1"
+windows-core = "0.62.2"
+windows-version = "0.1.7"
+windows = { version = "0.62.2", features = ["Win32_Foundation", "Win32_Media_Audio_Endpoints", "Win32_Security", "Win32_System_Com_StructuredStorage", "Win32_System_Threading", "Win32_System_Variant"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 core-foundation = "0.10"
 objc2 = "0.6"
-vst3 = "0.3"
 
 [build-dependencies]
 cc = "1"
+toml = { version = "1", default-features = false, features = ["parse", "serde"] }
 tauri-build = { version = "2", optional = true, default-features = false, features = ["config-json"] }
 
 [profile.dev]

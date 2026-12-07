@@ -66,7 +66,7 @@ fn run(args: impl IntoIterator<Item = OsString>) -> Result<(), String> {
                 return Ok(());
             }
             "--version" | "-V" => {
-                println!("cuttlefish {}", env!("CARGO_PKG_VERSION"));
+                println!("cuttlefish {}", env!("CUTTLEFISH_PRODUCT_VERSION"));
                 return Ok(());
             }
             _ if text.starts_with('-') => {

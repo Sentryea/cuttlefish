@@ -1,4 +1,24 @@
+fn set_product_version() {
+    println!("cargo:rerun-if-changed=Cargo.toml");
+    let manifest: toml::Table = toml::from_str(include_str!("Cargo.toml")).unwrap();
+    let product = manifest["package"]["metadata"]["tauri-winres"]["ProductVersion"]
+        .as_str()
+        .expect("ProductVersion must be a string");
+    let (series, patch) = product.rsplit_once('.').expect("expected major.minor.pppp");
+    assert!(
+        patch.len() == 4 && patch.bytes().all(|b| b.is_ascii_digit()),
+        "expected a four-digit product patch"
+    );
+    assert_eq!(
+        format!("{series}.{}", patch.parse::<u16>().unwrap()),
+        env!("CARGO_PKG_VERSION"),
+        "ProductVersion and package.version must match"
+    );
+    println!("cargo:rustc-env=CUTTLEFISH_PRODUCT_VERSION={product}");
+}
+
 fn main() {
+    set_product_version();
     println!("cargo:rerun-if-changed=tauri.conf.json");
     println!("cargo:rerun-if-changed=capabilities");
     if std::env::var_os("CARGO_FEATURE_BUNDLED_UI").is_some() {

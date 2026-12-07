@@ -10,8 +10,10 @@ try {
     if ($LASTEXITCODE) { exit $LASTEXITCODE }
     $target = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { 'target' }
     $binary = Join-Path $target 'release/cuttlefish.exe'
-    $version = (& $binary --version) -replace '^cuttlefish ', ''
+    $version = node build/release-version.mjs $binary
     if ($LASTEXITCODE) { exit $LASTEXITCODE }
+    $productVersion = (Get-Item -LiteralPath $binary).VersionInfo.ProductVersion
+    if ($productVersion -cne $version) { throw "Expected Windows ProductVersion $version, got $productVersion" }
     $output = New-Item -ItemType Directory -Force -Path "dist/$version/windows"
     Copy-Item -LiteralPath $binary -Destination $output.FullName
     Write-Output (Join-Path $output.FullName 'cuttlefish.exe')

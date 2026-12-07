@@ -8,11 +8,11 @@
     <key>CFBundleIdentifier</key><string>io.soundrouter.app</string>
     <key>CFBundleName</key><string>cuttlefish</string>
     <key>CFBundlePackageType</key><string>APPL</string>
-    <key>CFBundleVersion</key><string>5</string>
+    <key>CFBundleVersion</key><string>8</string>
     <key>CFBundleIconFile</key><string>cuttlefish.icns</string>
     <key>LSApplicationCategoryType</key><string>public.app-category.utilities</string>
     <key>NSHighResolutionCapable</key><true/>
     <key>NSMicrophoneUsageDescription</key><string>cuttlefish uses the input devices you add to an audio profile.</string>
-    <key>NSAudioCaptureUsageDescription</key><string>cuttlefish captures audio from the apps you select in a profile.</string>
+    <key>NSAudioCaptureUsageDescription</key><string>cuttlefish captures the selected application or the system mix when you enable that input in a profile.</string>
 </dict>
 </plist>
