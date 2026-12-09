@@ -11,7 +11,7 @@ ProductVersion = "0.1.0000"
 
 [features]
 default = ["desktop"]
-desktop = ["dep:tauri", "dep:tauri-build", "dep:base64", "dep:tauri-plugin-global-shortcut", "dep:tauri-plugin-clipboard-manager", "dep:rfd"]
+desktop = ["dep:tauri", "dep:tauri-build", "dep:base64", "dep:tauri-plugin-global-shortcut", "dep:tauri-plugin-clipboard-manager", "dep:rfd", "dep:sha2", "windows/Win32_UI_Shell", "windows/Win32_UI_WindowsAndMessaging", "windows/Win32_Security_WinTrust", "windows/Win32_Security_Cryptography_Catalog", "windows/Win32_System_SystemInformation"]
 bundled-ui = ["desktop", "tauri/custom-protocol"]
 
 [dependencies]
@@ -42,6 +42,7 @@ libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 cuttlefish-uac2 = { path = "native/windows/uac2" }
+sha2 = { version = "0.10", optional = true }
 widestring = "1"
 windows-core = "0.62.2"
 windows-version = "0.1.7"

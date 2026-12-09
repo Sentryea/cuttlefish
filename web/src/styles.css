@@ -209,6 +209,12 @@ h1,h2,h3,p { margin:0; } h1 { font-size:calc(24px * var(--text-scale)); font-wei
 .row-title { min-width:0; flex:1; } .row-title strong,.row-title small { display:block; overflow-wrap:anywhere; } .row-title strong { font-size:calc(14px * var(--text-scale)); font-weight:550; } .row-title small { color:var(--muted); font-size:calc(12px * var(--text-scale)); margin-top:2px; }
 .device-status { margin-right:4px; } .empty-state { min-height:132px; display:flex; gap:9px; align-items:center; justify-content:center; flex-direction:column; color:var(--muted); } .empty-state strong { font-weight:500; }
 .device-item + .device-item { border-top:1px solid var(--hair); }
+.driver-management { margin-bottom:20px; }
+.driver-management > .group-row { flex-wrap:wrap; }
+.driver-management .row-title { flex:1 1 12em; }
+.driver-actions { margin-left:auto; display:flex; align-items:center; gap:7px; }
+.driver-detail { padding:8px 15px; border-top:1px solid var(--hair); background:var(--sub); color:var(--secondary); font-size:calc(12px * var(--text-scale)); overflow-wrap:anywhere; }
+.driver-detail p { margin:2px 0; }
 .device-item[data-expanded=true] > .group-row { background:var(--sub); }
 .device-disclosure { display:grid; grid-template-rows:0fr; opacity:0; transition:grid-template-rows .2s var(--ease),opacity .16s var(--ease); }
 .device-item[data-expanded=true] .device-disclosure { grid-template-rows:1fr; opacity:1; } .device-disclosure-inner { min-height:0; overflow:hidden; }

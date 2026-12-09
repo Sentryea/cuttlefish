@@ -5,6 +5,7 @@ import { AudioLines, ChevronUp, Pencil, Plus, Trash2 } from 'lucide-react'
 import { DeviceBadge, Dialog, isMac, Toggle } from './controls'
 import { ChoiceSelect } from './ChoiceSelect'
 import type { Commit } from './engine'
+import { DriverManager } from './DriverManager'
 import { isWindows } from './platform'
 import type { Status, Telemetry, VirtualDevice } from './protocol'
 
@@ -35,7 +36,7 @@ export function Devices({ state, telemetry, commit, disabled }: { state: Status;
     const reveal = window.setTimeout(() => nameInput.current?.closest('.device-item')?.scrollIntoView({ block: 'nearest', behavior: reduced ? 'instant' : 'smooth' }), reduced ? 0 : 200)
     return () => clearTimeout(reveal)
   }, [expanded, edit?.id])
-  return <section className="standard-page">
+  return <section className="standard-page"><DriverManager publish={state.publish} disabled={disabled} runtime={telemetry?.driver_status} usbBackend={state.windows_virtual_backend === 'uac2'} />
     <div className="page-title"><span className="list-summary">{t('{count} 台设备', { count: state.devices.length })}</span><button className="button primary" disabled={disabled || state.devices.length >= 16} onClick={() => void create()}><Plus size={15} />{t("新建虚拟设备")}</button></div>
     <div className="group-list">{!state.devices.length && <div className="empty-state"><AudioLines size={22} /><p>{t("还没有虚拟设备。")}</p></div>}{state.devices.map(d => {
       const status = telemetry?.device_statuses.find(s => s.id === d.id)

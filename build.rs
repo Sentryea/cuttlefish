@@ -19,6 +19,18 @@ fn set_product_version() {
 
 fn main() {
     set_product_version();
+    if std::env::var_os("CARGO_FEATURE_DESKTOP").is_some()
+        && std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows")
+    {
+        println!("cargo:rerun-if-env-changed=CUTTLEFISH_WINDOWS_SETUP");
+        let expected = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join("driver-setup.bin");
+        let bytes = std::env::var_os("CUTTLEFISH_WINDOWS_SETUP").map(|source| {
+            let source = std::path::PathBuf::from(source);
+            println!("cargo:rerun-if-changed={}", source.display());
+            std::fs::read(source).expect("could not read the packaged Windows driver installer")
+        }).unwrap_or_default();
+        std::fs::write(expected, bytes).expect("could not pin the packaged Windows driver installer");
+    }
     println!("cargo:rerun-if-changed=tauri.conf.json");
     println!("cargo:rerun-if-changed=capabilities");
     if std::env::var_os("CARGO_FEATURE_BUNDLED_UI").is_some() {

@@ -1,5 +1,5 @@
 param(
-    [Parameter(Mandatory)][ValidateSet('Audio','Before','After')][string]$Phase,
+    [Parameter(Mandatory)][ValidateSet('Audio','Before','After','Publishing')][string]$Phase,
     [string]$TestBinary,
     [ValidatePattern('^[a-zA-Z0-9_-]+$')][string]$Run = 'bindings',
     [switch]$Serial
@@ -19,6 +19,7 @@ $boot = (Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToUniversalTime()
 $stamp = Join-Path $env:CUTTLEFISH_UAC2_QA_DIR 'boot.txt'
 $test = switch ($Phase) {
     'Audio' { 'windows_virtual_devices_crossed_wasapi_and_lifecycle' }
+    'Publishing' { 'windows_uac2_shared_bus_page_lifecycle' }
     default { 'windows_uac2_reboot_binding' }
 }
 $tag = "$Run-$Phase-$(Get-Date -Format yyyyMMdd-HHmmss)"

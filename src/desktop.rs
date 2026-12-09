@@ -14,6 +14,7 @@ use tauri_plugin_clipboard_manager::ClipboardExt;
 mod shortcuts;
 mod settings;
 mod language;
+mod driver_setup;
 
 enum Connection {
     Remote {
@@ -313,6 +314,8 @@ pub fn run(store: &Path, publish: bool, shot: Option<PathBuf>) -> Result<(), Str
             unsubscribe_engine,
             reconnect_engine,
             frontend_ready,
+            driver_setup::driver_setup_status,
+            driver_setup::manage_driver,
             open_extensions,
             save_screenshot,
             capture_screenshot,
