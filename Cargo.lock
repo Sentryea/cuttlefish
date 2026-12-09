@@ -687,6 +687,7 @@ dependencies = [
  "chrono",
  "core-foundation",
  "cpal",
+ "cuttlefish-uac2",
  "dirs",
  "ebur128",
  "interprocess",
@@ -711,6 +712,14 @@ dependencies = [
  "windows",
  "windows-core",
  "windows-version",
+]
+
+[[package]]
+name = "cuttlefish-uac2"
+version = "0.1.0"
+dependencies = [
+ "getrandom 0.3.4",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]

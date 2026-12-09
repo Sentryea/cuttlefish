@@ -35,8 +35,50 @@ use std::{
     time::Duration,
 };
 
-pub use driver::{BridgeAccess, Publisher};
+pub use driver::BridgeAccess;
 pub use process::applications;
+
+pub enum Publisher {
+    PortCls(driver::Publisher),
+    Uac2(driver::uac2::Publisher),
+}
+
+impl Publisher {
+    pub fn new(access: BridgeAccess) -> Self {
+        Self::select(access, Self::configured_backend())
+    }
+
+    pub fn configured_backend() -> &'static str {
+        static BACKEND: OnceLock<&'static str> = OnceLock::new();
+        BACKEND.get_or_init(|| Self::backend_name(std::env::var_os("CUTTLEFISH_WINDOWS_BACKEND").as_deref()))
+    }
+
+    fn backend_name(value: Option<&std::ffi::OsStr>) -> &'static str {
+        if value == Some(std::ffi::OsStr::new("uac2")) { "uac2" } else { "portcls" }
+    }
+
+    fn select(access: BridgeAccess, backend: &str) -> Self {
+        if backend == "uac2" {
+            Self::Uac2(driver::uac2::Publisher::new(access))
+        } else {
+            Self::PortCls(driver::Publisher::new(access))
+        }
+    }
+
+    pub fn sync_report(&mut self, devices: &[super::Device]) -> super::SyncReport {
+        match self {
+            Self::PortCls(driver) => driver.sync_report(devices),
+            Self::Uac2(driver) => driver.sync_report(devices),
+        }
+    }
+
+    pub fn shutdown(&mut self) {
+        match self {
+            Self::PortCls(driver) => driver.shutdown(),
+            Self::Uac2(driver) => driver.shutdown(),
+        }
+    }
+}
 
 /// Balance successful COM initialization on the calling thread. An existing STA can enumerate endpoints too.
 struct Apartment(bool, PhantomData<Rc<()>>);
@@ -67,7 +109,8 @@ fn enumerator() -> ::windows::core::Result<audio::IMMDeviceEnumerator> {
 /// The software endpoint's parent is the audio adapter. Use its hardware ID,
 /// since the endpoint name can be edited and is not an identity.
 pub fn owns_endpoint(id: &DeviceId) -> bool {
-    id.host() == cpal::HostId::Wasapi && owns_endpoint_id(id.id())
+    id.host() == cpal::HostId::Wasapi
+        && (owns_endpoint_id(id.id()) || driver::uac2::owns_endpoint(id.id()))
 }
 
 fn owns_endpoint_id(id: &str) -> bool {

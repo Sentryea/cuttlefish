@@ -318,6 +318,108 @@ fn crossed_audio(c: &mut Controller, a: &Pair, b: &Pair) -> bool {
     a_passed && b_passed
 }
 
+fn measure_callback_delay(render: &DeviceId, record: &DeviceId) {
+    use std::sync::{atomic::{AtomicBool, Ordering}, Arc};
+
+    let armed = Arc::new(AtomicBool::new(false));
+    let trigger = armed.clone();
+    let (sent, emission) = mpsc::sync_channel(1);
+    let (reader, received) = capture(record);
+    let writer = open_stream(render, |device, timeout| {
+        device.build_output_stream(
+            test_config(render, device.default_output_config()?),
+            move |samples: &mut [f32], _| {
+                samples.fill(0.);
+                if trigger.swap(false, Ordering::AcqRel) {
+                    let _ = sent.try_send(Instant::now());
+                    for frame in samples.chunks_exact_mut(2).take(96) {
+                        frame[0] = 0.15;
+                    }
+                }
+            },
+            |error| eprintln!("latency render: {error}"),
+            Some(timeout),
+        )
+    });
+    reader.play().unwrap();
+    writer.play().unwrap();
+    let mut delays = Vec::new();
+    for _ in 0..3 {
+        thread::sleep(Duration::from_millis(500));
+        received.try_iter().for_each(drop);
+        armed.store(true, Ordering::Release);
+        let start = emission.recv_timeout(TIMEOUT).unwrap();
+        loop {
+            let block = received.recv_timeout(TIMEOUT.saturating_sub(start.elapsed())).expect("no captured latency pulse");
+            match block {
+                Ok(samples) if samples.chunks_exact(2).any(|frame| frame[0].abs() > 0.015) => break,
+                Ok(_) => {}
+                Err(error) if error.kind() == cpal::ErrorKind::Xrun => {}
+                Err(error) => panic!("latency capture: {error}"),
+            }
+            assert!(start.elapsed() < TIMEOUT, "latency pulse never reached capture");
+        }
+        delays.push(start.elapsed().as_secs_f64() * 1000.);
+    }
+    println!("Render callback to capture reader (includes both WASAPI buffers and scheduling), ms: {delays:?}");
+}
+
+#[test]
+#[ignore = "run the Before and After phases on either side of a Secure Boot guest restart"]
+fn windows_uac2_reboot_binding() {
+    use std::{fs, path::PathBuf};
+
+    assert_eq!(std::env::var("CUTTLEFISH_WINDOWS_BACKEND").as_deref(), Ok("uac2"));
+    let dir = PathBuf::from(std::env::var_os("CUTTLEFISH_UAC2_QA_DIR").unwrap());
+    let file = dir.join("Boards.ron");
+    let record = dir.join("bindings.json");
+    let phase = std::env::var("CUTTLEFISH_UAC2_QA_PHASE").unwrap();
+    let binding = |pair: &Pair| json!([pair.render.to_string(), pair.capture.to_string()]);
+    if phase == "Before" {
+        fs::create_dir(&dir).unwrap();
+        let mut c = Controller::open(&file, false).unwrap();
+        let id = c.status()["devices"][0]["id"].as_u64().unwrap();
+        edit(&mut c, json!({"op":"device.update","id":id,"patch":{"name":A,"enabled":true}})).unwrap();
+        let saved = edit(&mut c, json!({"op":"device.create","patch":{"name":B,"enabled":false}})).unwrap();
+        let devices = &saved["devices"];
+        let source = add(&mut c, json!({"op":"source.add","source_kind":"device","uid":devices[0]["io_uid"]}));
+        let monitor = add(&mut c, json!({"op":"monitor.add","uid":devices[1]["io_uid"]}));
+        wire(&mut c, &source, 0, &monitor, 0);
+        drop(c);
+        let before = inventory();
+        let mut c = Controller::open(&file, true).unwrap();
+        ready(&mut c, &["ready", "disabled"]);
+        let first = new_pair(A, &before);
+        let before = inventory();
+        edit(&mut c, json!({"op":"device.update","id":devices[1]["id"],"patch":{"enabled":true}})).unwrap();
+        ready(&mut c, &["ready", "ready"]);
+        let second = new_pair(B, &before);
+        let state = c.status();
+        let evidence = json!({"pairs":[binding(&first),binding(&second)], "devices":state["devices"],
+            "wires":first_profile(&state)["wires"]});
+        println!("before restart: {evidence}");
+        fs::write(&record, evidence.to_string()).unwrap();
+    } else {
+        assert_eq!(phase, "After");
+        let expected: Value = serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
+        let mut c = Controller::open(&file, true).unwrap();
+        ready(&mut c, &["ready", "ready"]);
+        let state = c.status();
+        assert_eq!(state["devices"], expected["devices"]);
+        assert_eq!(first_profile(&state)["wires"], expected["wires"]);
+        let pairs: Vec<_> = expected["pairs"].as_array().unwrap().iter().map(|ids| Pair {
+            render: ids[0].as_str().unwrap().parse().unwrap(),
+            capture: ids[1].as_str().unwrap().parse().unwrap(),
+        }).collect();
+        for pair in &pairs { assert_present(pair); }
+        edit(&mut c, json!({"op":"device.update","id":expected["devices"][0]["id"],"patch":{"enabled":false}})).unwrap();
+        ready(&mut c, &["disabled", "ready"]);
+        absent(&pairs[0]);
+        assert_present(&pairs[1]);
+        println!("after restart: saved logical IDs, routes and both WASAPI pairs matched");
+    }
+}
+
 #[test]
 #[ignore = "requires a disposable Windows x64 guest with the cuttlefish PortCls driver loaded"]
 fn windows_virtual_devices_bridge_probe() {
@@ -482,6 +584,9 @@ fn windows_virtual_devices_crossed_wasapi_and_lifecycle() {
     }
     edit(&mut c, json!({"op":"profile.start","id":1})).unwrap();
     let initial_audio = crossed_audio(&mut c, &a, &b);
+    if initial_audio && std::env::var("CUTTLEFISH_WINDOWS_BACKEND").as_deref() == Ok("uac2") {
+        measure_callback_delay(&a.render, &b.capture);
+    }
     let state = edit(
         &mut c,
         json!({"op":"device.update","id":id_a,"patch":{"name":RENAMED}}),

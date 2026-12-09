@@ -25,6 +25,8 @@ mod endpoints;
 #[cfg(test)]
 #[path = "driver_tests.rs"]
 mod tests;
+#[path = "uac2_backend.rs"]
+pub(super) mod uac2;
 
 pub(super) use bridge::Stream;
 

@@ -287,9 +287,13 @@ impl Controller {
     }
 
     fn status(&self) -> Value {
+        #[cfg(windows)]
+        let windows_backend = self.publish.then(virtual_audio::Publisher::configured_backend);
+        #[cfg(not(windows))]
+        let windows_backend = None::<&str>;
         json!({"revision":self.saved.revision(),"pid":std::process::id(),"active_id":self.model.id,
             "profiles":self.model.profiles.iter().map(view::profile).collect::<Vec<_>>(),"devices":self.devices(),
-            "publish":self.publish,"config_path":self.path.to_string_lossy(),"plugin_paths":self.model.plugin_paths,"extensions_dir":self.library.extensions_dir.to_string_lossy(),
+            "publish":self.publish,"windows_virtual_backend":windows_backend,"config_path":self.path.to_string_lossy(),"plugin_paths":self.model.plugin_paths,"extensions_dir":self.library.extensions_dir.to_string_lossy(),
             "history":self.history.status(self.model.id), "presets":self.saved.presets.iter().map(|p| &p.name).collect::<Vec<_>>(),
             "effect_presets":effect_presets::list(&self.saved.effect_presets)})
     }

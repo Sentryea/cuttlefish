@@ -37,6 +37,7 @@ export interface VirtualDevice { id: number; name: string; enabled: boolean; cha
 export interface Status {
   revision: number; pid: number; active_id: number; profiles: Profile[]; devices: VirtualDevice[]
   publish: boolean; config_path: string; plugin_paths: string[]; extensions_dir: string
+  windows_virtual_backend?: 'portcls' | 'uac2' | null
   presets?: string[]
   effect_presets?: { plugin_id: string; name: string }[]
   history?: { can_undo: boolean; can_redo: boolean }

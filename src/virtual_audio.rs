@@ -97,6 +97,9 @@ pub fn sync_report(_: &[Device]) -> SyncReport {
 #[cfg(target_os = "windows")]
 #[path = "../native/windows/virtual_audio.rs"]
 mod wasapi;
+#[cfg(windows)]
+#[path = "../native/windows/uac2_transport.rs"]
+pub(crate) mod usbip;
 #[cfg(target_os = "windows")]
 pub use wasapi::{
     applications, device_volume, owns_endpoint,
