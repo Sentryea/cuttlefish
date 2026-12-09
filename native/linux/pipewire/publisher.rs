@@ -156,13 +156,24 @@ pub struct Publisher {
 }
 
 impl Publisher {
+    pub fn tools_available() -> bool {
+        ["pw-dump", "pw-loopback", "pw-cat", "pw-link"].into_iter().all(installed)
+    }
+
+    pub fn sync_configured(&mut self, devices: &[Device], enabled: Result<bool, String>) -> SyncReport {
+        if matches!(enabled, Ok(true)) { return self.sync_report(devices); }
+        self.held.clear();
+        SyncReport {
+            status: enabled.err().map_or(Status::Disabled, Status::Failed),
+            errors: Vec::new(),
+            adjustable_format: false,
+        }
+    }
+
     pub fn sync_report(&mut self, devices: &[Device]) -> SyncReport {
         self.held
             .retain(|id, _| devices.iter().any(|d| d.id == *id));
-        if !["pw-dump", "pw-loopback", "pw-cat", "pw-link"]
-            .into_iter()
-            .all(installed)
-        {
+        if !Self::tools_available() {
             return SyncReport {
                 status: Status::Unavailable,
                 errors: Vec::new(),

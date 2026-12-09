@@ -247,6 +247,23 @@ fn pipewire_surround_monitor_preserves_dialogue_and_sided_surrounds() {
 }
 
 #[test]
+fn pipewire_publishing_switch_releases_and_restores_the_saved_manifest() {
+    isolated("pipewire_publishing_switch_releases_and_restores_the_saved_manifest", |_| {
+        let manifest = [device()];
+        let mut publisher = Publisher::default();
+        ready(publisher.sync_configured(&manifest, Ok(true)));
+        assert_eq!(owned_nodes().len(), 4);
+        assert_eq!(publisher.sync_configured(&manifest, Ok(false)).status, Status::Disabled);
+        assert!(owned_nodes().is_empty());
+        ready(publisher.sync_configured(&manifest, Ok(true)));
+        assert_eq!(owned_nodes().len(), 4);
+        let failure = publisher.sync_configured(&manifest, Err("fixture".into()));
+        assert_eq!(failure.status, Status::Failed("fixture".into()));
+        assert!(owned_nodes().is_empty());
+    });
+}
+
+#[test]
 fn pipewire_virtual_endpoints_hold_route_both_directions_and_release() {
     isolated(
         "pipewire_virtual_endpoints_hold_route_both_directions_and_release",

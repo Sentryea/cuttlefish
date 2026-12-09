@@ -14,6 +14,8 @@ mod model;
 mod platform;
 mod plugins;
 mod profile;
+#[cfg(any(target_os = "linux", windows, test))]
+mod publishing;
 mod runtime;
 mod selftest;
 mod virtual_audio;

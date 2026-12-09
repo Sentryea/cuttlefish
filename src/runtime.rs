@@ -46,7 +46,8 @@ impl Driver {
             let mut publisher = virtual_audio::Publisher::default();
             for manifest in requests {
                 #[cfg(target_os = "linux")]
-                let report = publisher.sync_report(&manifest);
+                let report = publisher.sync_configured(&manifest, crate::config::directory().and_then(|dir|
+                    crate::publishing::enabled(&dir).map_err(|error| error.to_string())));
                 #[cfg(not(target_os = "linux"))]
                 let report = virtual_audio::sync_report(&manifest);
                 if results.send((manifest, report)).is_err() {
@@ -93,7 +94,7 @@ impl Driver {
                 if manifest != self.desired {
                     self.retry_at = Instant::now();
                 }
-            } else if self.status == Status::Unavailable {
+            } else if cfg!(target_os = "linux") || self.status == Status::Unavailable {
                 self.published.clear();
             }
             self.errors = if manifest == self.desired {
