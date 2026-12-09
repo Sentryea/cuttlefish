@@ -5,13 +5,109 @@ use cpal::DeviceDirection;
 use std::{
     io::Read,
     process::{Child, Command, Stdio},
-    sync::mpsc,
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc,
+    },
     thread,
     time::Instant,
 };
 
 const TONE_CHANNEL: &str = "CUTTLEFISH_TEST_TONE_CHANNEL";
 const TONE_ENDPOINT: &str = "CUTTLEFISH_TEST_RENDER_ENDPOINT";
+
+#[test]
+fn endpoint_volume_rejects_invalid_values_before_accessing_a_device() {
+    let uid = DeviceId::new(cpal::HostId::Wasapi, "validation-only").to_string();
+    for value in [-0.01, 1.01, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        assert_eq!(
+            device_volume(&uid, false, Some(value)).unwrap_err(),
+            "系统设备音量必须在 0–1 之间。"
+        );
+    }
+    let nul = DeviceId::new(cpal::HostId::Wasapi, "endpoint\0suffix").to_string();
+    assert_eq!(
+        device_volume(&nul, false, Some(0.5)).unwrap_err(),
+        "需要 WASAPI 端点 ID。"
+    );
+}
+
+#[test]
+#[ignore = "reads active endpoints and opens the current default render endpoint for loopback"]
+fn windows_wasapi_read_only_smoke() {
+    let build = windows_version::OsVersion::current().build;
+    println!("Windows build {build}");
+    let host = cpal::default_host();
+    let mut endpoints = [0usize; 2];
+    for device in host.devices().unwrap() {
+        let description = device.description().unwrap();
+        let input = match description.direction() {
+            DeviceDirection::Input => true,
+            DeviceDirection::Output => false,
+            other => panic!("WASAPI endpoint has no concrete direction: {other:?}"),
+        };
+        endpoints[usize::from(input)] += 1;
+        let uid = device.id().unwrap().to_string();
+        let volume = device_volume(&uid, input, None).unwrap();
+        if let Some((value, writable)) = volume {
+            assert!((0.0..=1.0).contains(&value));
+            assert!(writable);
+        }
+        assert_eq!(device_volume(&uid, !input, None).unwrap(), None);
+        // The direction check must fail before SetMasterVolumeLevelScalar is reached.
+        let error = device_volume(&uid, !input, Some(0.5)).unwrap_err();
+        assert!(error.contains("方向与节点不符"), "{error}");
+        println!(
+            "{} | {:?} | {uid} | volume={volume:?}",
+            description.name(),
+            description.direction()
+        );
+    }
+    assert!(endpoints[0] > 0, "requires an active render endpoint");
+    println!("render/capture endpoints: {endpoints:?}");
+
+    let output = host.default_output_device().unwrap();
+    let expected_rate = output.default_output_config().unwrap().sample_rate();
+    let name = output.description().unwrap().name().to_owned();
+    assert!(
+        device_volume(&output.id().unwrap().to_string(), false, None)
+            .unwrap()
+            .is_some()
+    );
+    // No render stream is created: an idle Windows mixer is allowed to send no packets.
+    // Open twice to exercise releasing and reacquiring the capture resources.
+    for attempt in 1..=2 {
+        let frames = Arc::new(AtomicUsize::new(0));
+        let received = Arc::clone(&frames);
+        let malformed = Arc::new(AtomicBool::new(false));
+        let invalid = Arc::clone(&malformed);
+        let (stream, rate) = Stream::system(move |input, output| {
+            if let Some(input) = input {
+                if output.is_some()
+                    || input.len() % 2 != 0
+                    || input.iter().any(|sample| !sample.is_finite())
+                {
+                    invalid.store(true, Ordering::Relaxed);
+                }
+                received.fetch_add(input.len() / 2, Ordering::Relaxed);
+            } else {
+                invalid.store(true, Ordering::Relaxed);
+            }
+        })
+        .unwrap();
+        assert_eq!(rate, expected_rate);
+        thread::sleep(Duration::from_millis(250));
+        assert_eq!(stream.error(), None);
+        let closing = Instant::now();
+        drop(stream);
+        assert!(closing.elapsed() < Duration::from_secs(5));
+        assert!(!malformed.load(Ordering::Relaxed));
+        println!(
+            "system loopback {attempt}: {name}, {rate} Hz, stereo frames={}",
+            frames.load(Ordering::Relaxed)
+        );
+    }
+}
 
 #[test]
 #[ignore = "child of the process isolation tests"]

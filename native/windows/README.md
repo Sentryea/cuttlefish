@@ -19,10 +19,30 @@ Windows target 使用现有 CPAL、`windows-core 0.62.2`、`windows 0.62.2` 和 
 
 ## 验证
 
-共享入口接好后，在仓库根目录运行 `cargo check --locked --no-default-features --target x86_64-pc-windows-msvc --tests`。`layout.rs` 的测试覆盖线对方向、单边和重复匹配、单声道复制和跨块声道次序。
+在仓库根目录运行 `cargo check --locked --no-default-features --target x86_64-pc-windows-msvc --tests`。普通单元测试覆盖单声道复制、跨块声道次序，以及越界或非有限音量值的拒绝。
 
-在 build 20348 或更新的 Windows 上，如果已经有一对空闲的原版 VB-CABLE，可单独运行以下实测。它启动两个独立的测试进程，各自在同一个指定的 CABLE Input 播放单边音，检查进程源中另一声道的峰值小于 0.001，同时检查过期 PID 的创建时间和进程退出。只有现有默认播放端点恰好就是这条线时，才会额外测系统混音中的两个声道。测试会输出实际采样率和峰值。
+从仓库根目录运行 `./build/windows/check.ps1`，执行引擎、命令行、媒体、CLAP 和 VST3 回归。让 `cargo`、`ffmpeg`、`ffprobe` 在 PATH 中可见。加 `-DriverPackage` 会调用 WDK 构建脚本并检查 unsigned x64 包的 SYS、INF、CAT；它不会安装驱动。加 `-Devices` 会枚举端点方向与音量，检查方向错误的写入请求被拒绝，并两次打开与释放默认播放端点的系统回环。空闲时回环可交付零帧。
 
 ```powershell
-cargo test --locked --no-default-features windows_cable_process_isolation -- --ignored --nocapture
+./build/windows/check.ps1 -Devices
+```
+
+在已加载 cuttlefish 自有驱动的隔离 Windows x64 来宾中，关闭其他 cuttlefish 引擎，再运行双设备验收。测试用临时存档发布两台设备，通过四个 WASAPI 端点发出和接收测试音，检查两路交叉接线、串音、改名、引擎重开、停用和移除。重开测试比较同一存档的接线和系统端点 ID。
+
+```powershell
+./build/windows/check.ps1 -VirtualDevices
+```
+
+来宾没有 Rust 工具链时，在构建机运行 `cargo test --locked --release --no-default-features --bin cuttlefish --no-run`，复制 Cargo 输出的测试可执行文件到装有 x64 VC++ 运行库的来宾。传入 `windows_virtual_devices_crossed_wasapi_and_lifecycle --ignored --nocapture --test-threads=1`，分别在首次发布、立即重开和重新启用后测量两条交叉线路，并在停用一台时用同伴原来的 WASAPI 流回读。目标音幅度须超过 0.025 FS，非目标频率和另一声道均须低于目标音幅度的 5%，每个 1 秒测量窗不得报告 WASAPI discontinuity。需要区分驱动与画布问题时，改用 `windows_virtual_devices_bridge_probe` 测试两台设备的独立 WASAPI ↔ 驱动 PCM 通路。
+
+在 `./cuttlefish-cli.exe io list` 找到空闲、非默认的 WASAPI 播放端点后，传入完整设备 ID 复验双声道信号。探针在左、右声道播放 997、1301 Hz 的低电平音，报告协商格式、缓冲和串音。在已有接线从相同输出播放这组测试音时，改用 `--listen-loopback` 只回读混音，并以 20 ms 加窗测量幅度，容许引擎的时钟校正。
+
+```powershell
+cargo run --locked --no-default-features --example windows_probe -- --render-loopback '<设备 ID>'
+```
+
+在 build 20348 或更新的 Windows 上，从 `./cuttlefish-cli.exe io list` 取一个空闲、非默认的播放端点 ID。测试让两个进程各播放一个单边测试音，按 PID 分别读取 44.1 kHz 音频，检查另一声道峰值小于 0.001 FS，并检查过期进程身份和进程退出。
+
+```powershell
+./build/windows/check.ps1 -ProcessIsolation '<播放端点 ID>'
 ```
