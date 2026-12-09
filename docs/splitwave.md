@@ -15,7 +15,7 @@
 | 方案采样率 | 44,100–192,000 Hz，旧方案默认 44.1 kHz | 停止后修改；边界重采样。滤波频率、延迟及限幅前瞻按实际时钟验证 |
 | VST3、CLAP、Audio Unit | VST3／CLAP 三平台宿主，macOS AUv2 `aufx`；单／双声道效果、公开参数编辑与重启恢复 | macOS 原生样本与完整图链路验证；Linux VST3 ELF 实跑，Windows 仅 target check。插件原生窗口、私有二进制状态、多总线、MIDI 仍缺少 |
 | 系统与应用捕获 | macOS CATap，Linux PipeWire，Windows WASAPI／进程回环 | macOS 14.4+；Windows 应用捕获要求 build 20348+。Linux 与 Windows 系统音频需对应主机实机验收 |
-| 虚拟设备 | macOS HAL；Linux 可命名双向端点；Windows 识别现有固定 VB-CABLE | macOS/Linux 配置独立于方案。Windows 不提供自动安装管理或任意新建端点 |
+| 虚拟设备 | macOS HAL、Linux PipeWire、Windows x64 PortCls 均提供可命名的双向端点 | Windows 和 macOS 从设备页安装、卸载自有驱动；Linux 直接启停当前用户的发布。端点配置独立于方案 |
 | 系统设备音量／应用图标 | macOS 两者，Windows 设备音量 | Windows 图标、Linux 图标和系统音量仍缺少；软件节点增益与系统设备音量各自独立 |
 | 直连网络 | IPv4/IPv6 单播 UDP，PCM float32／int16、Opus | 支持 Splitwave direct-IP v1/v2；原生 libopus 独立对端互通及图内本地环回通过。WebRTC 房间、信令和远程协作仍缺少 |
 | 延迟 | 单输入回调唤醒混音、独立设备漂移校正、缓冲统计 | 上一版回读数据见验收记录；未测的新路径不沿用历史延迟。插件延迟自动补偿和图路径延迟标签仍缺少 |
