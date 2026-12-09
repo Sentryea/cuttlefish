@@ -41,6 +41,9 @@ jobs:
         if: runner.os == 'Windows'
         run: ./build/windows/build.ps1
       - run: cargo test --locked
+      - name: Test USB audio transport without installing drivers
+        if: runner.os == 'Windows'
+        run: cargo test --locked --manifest-path native/windows/uac2/Cargo.toml
       - name: Exercise CLAP and Audio Unit hosts
         run: cargo test --locked --manifest-path src/plugins/hosted/Cargo.toml --test native
       - name: Exercise native VST3 host
