@@ -1,6 +1,6 @@
 # 从终端控制正在播放的方案
 
-打开桌面后运行 `cuttlefish status`：第一行是引擎 PID 和存档路径，后面是各方案的 ID、运行状态和名称。在 macOS 安装包中，`cuttlefish` 位于 `cuttlefish.app/Contents/MacOS/`。CLI 不要求桌面窗口存在。
+在 Windows 的发布目录中运行 `./cuttlefish-cli.exe status`，即可看到引擎 PID、存档路径和各方案的运行状态。直接运行 `./cuttlefish-cli.exe` 会显示命令帮助。也可从桌面的 **关于 → 命令行** 复制带配置路径的命令。macOS 和 Linux 使用 `cuttlefish status`，macOS 安装包里的命令位于 `cuttlefish.app/Contents/MacOS/`。
 
 ```sh
 cuttlefish profile start 1
@@ -18,13 +18,13 @@ cuttlefish watch
 
 ### 存档决定连接到哪个引擎
 
-桌面和 CLI 使用同一份 `--config` 即连接同一引擎。Unix 使用用户私有目录内的 socket，Windows 使用本地命名管道。启动器在持有启动锁后再次尝试连接，多个同时打开的客户端共用一个存档写入者。引擎先锁定存档对应的运行位置，再读取存档或打开音频。macOS 和 Linux 上，同一用户的引擎只允许一个发布系统端点；测试副本须同时指定独立存档及 `--no-virtual-devices`。
+桌面和 CLI 使用同一份 `--config` 即连接同一引擎。Unix 使用用户私有目录内的 socket，Windows 使用本地命名管道。启动器在持有启动锁后再次尝试连接，多个同时打开的客户端共用一个存档写入者；Windows 的后台启动器只把公告管道和 NUL 标准句柄传给引擎，CLI 的重定向输出会在命令完成时正常收到 EOF。引擎先锁定存档对应的运行位置，再读取存档或打开音频。macOS 和 Linux 按用户限制系统端点的发布权，Windows 由虚拟音频驱动向一个引擎授予独占租约。只测试实体设备的副本应同时指定独立存档和 `--no-virtual-devices`。
 
 从 SoundRouter 换到 cuttlefish 时，先用旧版的 ⌘Q 或 `engine stop` 停止旧引擎，然后打开新版。二者沿用同一个本地连接和锁命名空间；单纯关窗不会换掉正在工作的音频引擎。
 
 [`ipc.rs`](../../src/ipc.rs) 管理本机命名、锁、请求应答和订阅。[`Controller`](../../src/control/mod.rs) 对图和设备操作执行验证，先原子保存，再把新配置交给运行时。编辑应附上生成此编辑时的 `expected_revision`；冲突时读取新状态，重新判断操作。外部改写不被静默覆盖。协议端口的声道从 0 开始。
 
-`source.add`（`device` 或 `application`）和 `monitor.add` 可以省略 `uid`，先放置待选节点。用 `device.select` 传入 `id`、`node` 和 `uid` 更换设备。系统设备使用 `io.list` 的 `inputs[].id` 或 `outputs[].id`。macOS 和 Linux 的 cuttlefish 端点使用 `virtual_devices[].io_uid`，同一 UID 可用于输入和输出。变更后从返回状态读取节点 ID。`bus.add` 添加可选混音总线。创建节点时可带 `position: {x, y}`，一次撤销即可移除拖入的节点。
+`source.add`（`device` 或 `application`）和 `monitor.add` 可以省略 `uid`，先放置待选节点。用 `device.select` 传入 `id`、`node` 和 `uid` 更换设备。系统设备使用 `io.list` 的 `inputs[].id` 或 `outputs[].id`。cuttlefish 虚拟设备使用 `virtual_devices[].io_uid`，同一 UID 可用于输入和输出。Windows 上，这个 UID 随存档保留，系统为对应的播放和录音端点各分配一个 WASAPI ID。变更后从返回状态读取节点 ID。`bus.add` 添加可选混音总线。创建节点时可带 `position: {x, y}`，一次撤销即可移除拖入的节点。
 
 订阅首帧带完整 `state`；其后配置未变时 `state` 为 `null`，`telemetry` 仍包含当前方案的波形包络、电平与流信息。`telemetry.node_levels` 按画布节点 ID 返回逐通道数字峰值。客户端掉线不停止音频。重连的第一帧重新提供状态和 PID。截图使用只读模型，不连接运行中的引擎，不打开流或写存档。
 

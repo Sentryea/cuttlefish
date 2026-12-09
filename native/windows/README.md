@@ -6,6 +6,10 @@
 
 Windows build 20348 起提供进程回环。`Stream::application` 使用 `VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK`，只采集选中进程及其子进程。Windows 将音频转为 44.1 kHz 双声道 PCM，采集线程将每包转为 `f32`。应用播放到其他设备时也能采集。独立停止事件负责唤醒线程，`Drop` 等待线程释放音频客户端。实现对应微软的[应用回环示例](https://github.com/microsoft/Windows-classic-samples/tree/main/Samples/ApplicationLoopback)。
 
+## 自有虚拟设备桥接
+
+Windows 自有驱动的控制面是 `\\.\CuttlefishVirtualAudio`，ABI v1 负责发布、改名、停用、移除和每设备 PCM 交换。`native/windows/driver.rs` 只持有一个引擎租约；每个逻辑设备由独立的 `driver_bridge` worker 负责 512 帧、双声道、48 kHz 的双向交换。驱动端点的硬件 ID 为 `ROOT\CuttlefishVirtualAudio`，枚举实体 WASAPI 设备时会过滤这些端点，避免引擎把自己的输出重新接回输入。构建和打包使用 [`build/windows/build-driver.ps1`](../../build/windows/build-driver.ps1)；生成包未签名，加载和双设备系统回读必须在隔离 Windows x64 环境验证。
+
 ## 共享引擎接口
 
 `virtual_audio.rs` 导出以下调用。根模块可通过 `#[path = "../native/windows/virtual_audio.rs"]` 引用。
@@ -13,9 +17,8 @@ Windows build 20348 起提供进程回环。`Stream::application` 使用 `VIRTUA
 - `system_capture_available() -> bool` 查询默认播放端点是否存在。`Stream::system(callback)` 和 `Stream::application(id, callback)` 均返回 `Result<(Stream, u32), String>`。数字是实际发送给引擎的采样率。回调参数为 `Some(&[f32])` 和 `None`，每帧按 L、R 交错排列。
 - `applications() -> Vec<crate::virtual_audio::Application>` 中的 `id` 可直接传给 `source.add` 的 `uid`。`Stream::error()` 可在已有设备管理线程上查询进程退出和端点错误。WASAPI 系统回环在没有播放时可能暂停送包，健康检查应允许这种空闲状态。
 - `device_volume(uid, input, request)` 按 CPAL UID 和端点方向定位 `IAudioEndpointVolume`。`None` 仅读取，`Some(0.0..=1.0)` 设置后回读实际值。查询不可用时返回 `Ok(None)`，设置失败返回 Windows 诊断。
-- `cable_pair() -> Result<Option<CablePair>, String>` 只枚举已启用的端点。`render_uid` 对应播放设备 **CABLE Input**，往里送音频。`capture_uid` 对应录音设备 **CABLE Output**，从这里取音频。两者同时具有原版 `VB-Audio Virtual Cable` 标识且方向正确才返回。缺少一端返回 `None`，名称有歧义则提示手动选择。两端可以作为已有设备接线。
 
-Windows target 使用现有 CPAL、`windows-core 0.62.2`、`windows 0.62.2` 和 `windows-version 0.1.7`。`windows` features 为 `Win32_Foundation`、`Win32_Media_Audio_Endpoints`、`Win32_Security`、`Win32_System_Com_StructuredStorage`、`Win32_System_Threading` 和 `Win32_System_Variant`。
+Windows target 使用 CPAL、`windows-core 0.62.2`、`windows 0.62.2` 和 `windows-version 0.1.7`。Windows API 的 features 见根目录 [Cargo.toml](../../Cargo.toml)。
 
 ## 验证
 
