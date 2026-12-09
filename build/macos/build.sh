@@ -13,6 +13,7 @@ npm run build --prefix web
 cargo build --release --locked --features bundled-ui
 final_bundle="$output/cuttlefish.app"
 package="cuttlefish Virtual Audio.pkg"
+uninstaller="Uninstall cuttlefish Virtual Audio.pkg"
 if [[ -e "$final_bundle" || -L "$final_bundle" ]]; then
     if [[ -L "$final_bundle" || -L "$final_bundle/Contents" || -L "$final_bundle/Contents/Info.plist" ]] ||
         [[ $(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$final_bundle/Contents/Info.plist" 2>/dev/null) != io.soundrouter.app ]]; then
@@ -29,10 +30,9 @@ install -m 755 "${CARGO_TARGET_DIR:-target}/release/cuttlefish" "$bundle/Content
 install -m 644 build/macos/Info.plist "$bundle/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Add :CFBundleShortVersionString string $version" "$bundle/Contents/Info.plist"
 install -m 644 icons/icon.icns "$bundle/Contents/Resources/cuttlefish.icns"
-codesign --sign "${CUTTLEFISH_APP_SIGNING_IDENTITY:-${SOUNDROUTER_APP_SIGNING_IDENTITY:--}}" "$bundle"
-codesign --verify --strict "$bundle"
-
-mkdir -p "$stage/HAL"
+mkdir -p "$stage/HAL" "$stage/install-scripts" "$stage/remove-scripts"
+install -m 755 build/macos/driver-package-action.sh "$stage/install-scripts/preinstall"
+install -m 755 build/macos/driver-package-action.sh "$stage/remove-scripts/postinstall"
 bash "$project/driver/macos/build.sh" "$stage/HAL"
 signing=()
 identity=${CUTTLEFISH_INSTALLER_SIGNING_IDENTITY:-${SOUNDROUTER_INSTALLER_SIGNING_IDENTITY:-}}
@@ -40,10 +40,18 @@ if [[ -n $identity ]]; then
     signing=(--sign "$identity")
 fi
 pkgbuild --root "$stage/HAL" \
+    --scripts "$stage/install-scripts" \
     --component-plist "$project/build/macos/driver-components.plist" \
     --install-location /Library/Audio/Plug-Ins/HAL \
     --identifier io.soundrouter.virtualaudio \
     --version "$version" ${signing[@]+"${signing[@]}"} "$stage/$package"
+resources="$bundle/Contents/Resources"
+install -m 644 "$stage/$package" "$resources/$package"
+pkgbuild --nopayload --scripts "$stage/remove-scripts" \
+    --identifier io.soundrouter.virtualaudio.uninstall \
+    --version "$version" ${signing[@]+"${signing[@]}"} "$resources/$uninstaller"
+codesign --sign "${CUTTLEFISH_APP_SIGNING_IDENTITY:-${SOUNDROUTER_APP_SIGNING_IDENTITY:--}}" "$bundle"
+codesign --verify --strict "$bundle"
 if [[ -d "$final_bundle" ]]; then
     mv "$final_bundle" "$stage/previous.app"
 fi
