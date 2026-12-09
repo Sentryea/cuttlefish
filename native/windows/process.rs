@@ -84,8 +84,17 @@ impl Process {
     }
 }
 
-pub fn applications() -> Vec<Application> {
+pub(super) fn require_capture_support() -> Result<(), String> {
     if windows_version::OsVersion::current().build < MIN_BUILD {
+        return Err(format!(
+            "进程音频采集需要 Windows build {MIN_BUILD} 或更新版本。"
+        ));
+    }
+    Ok(())
+}
+
+pub fn applications() -> Vec<Application> {
+    if require_capture_support().is_err() {
         return Vec::new();
     }
     let Ok(_com) = Apartment::enter() else {
@@ -222,11 +231,7 @@ impl ProcessStream {
         callback: Box<Frames>,
         failure: Arc<OnceLock<String>>,
     ) -> Result<Self, String> {
-        if windows_version::OsVersion::current().build < MIN_BUILD {
-            return Err(format!(
-                "进程音频采集需要 Windows build {MIN_BUILD} 或更新版本。"
-            ));
-        }
+        require_capture_support()?;
         let (pid, born) =
             identity(id).ok_or("无效的 Windows 进程标识，请刷新并选择正在播放的进程。")?;
         let stop = unsafe {
