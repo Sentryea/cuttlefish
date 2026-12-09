@@ -31,6 +31,17 @@ jobs:
       - name: Install Windows media tools
         if: runner.os == 'Windows'
         run: choco install ffmpeg --yes --no-progress
+      - name: Prepare Windows driver build tools
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $version = '10.0.26100.6584'
+          $kit = Join-Path $env:RUNNER_TEMP 'wdk-x64'
+          $archive = "$kit.nupkg"
+          curl.exe -fLsS --retry 3 -o $archive "https://api.nuget.org/v3-flatcontainer/microsoft.windows.wdk.x64/$version/microsoft.windows.wdk.x64.$version.nupkg"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          [System.IO.Compression.ZipFile]::ExtractToDirectory($archive, $kit)
+          "WDKContentRoot=$kit" >> $env:GITHUB_ENV
       - name: Build macOS app and driver package
         if: runner.os == 'macOS'
         run: bash build/macos/build.sh

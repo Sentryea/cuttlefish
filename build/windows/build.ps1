@@ -1,7 +1,38 @@
-# Build the native WebView2 desktop / CLI executable on Windows.
+# Package the Windows desktop and CLI with either PortCls or the UAC2 preview.
+[CmdletBinding(DefaultParameterSetName = 'PortCls', PositionalBinding = $false)]
+param(
+    [Parameter(ParameterSetName = 'PortCls', Position = 0)][string]$DriverPackage,
+    [Parameter(ParameterSetName = 'PortCls')][switch]$RequireSignedDriver,
+    [Parameter(ParameterSetName = 'Uac2', Mandatory)][string]$Uac2Installer
+)
 $ErrorActionPreference = 'Stop'
+$preview = $PSCmdlet.ParameterSetName -eq 'Uac2'
+if ($preview) {
+    $installer = Get-Item -LiteralPath $Uac2Installer
+    if ($installer -isnot [IO.FileInfo]) { throw '-Uac2Installer must name the original x64 installer file.' }
+}
+$previousSetup = $env:CUTTLEFISH_WINDOWS_SETUP
 Push-Location (Join-Path $PSScriptRoot '../..')
 try {
+    if ($preview) {
+        $hash = (Get-FileHash -LiteralPath $installer.FullName -Algorithm SHA256).Hash
+        if ($hash -ne '38cad6d4432b52d5bb9409d9ad03b72fdffc4ada4cd3a48fbeca1a2752a8518a') {
+            throw "USBip x64 installer SHA256 mismatch: $hash"
+        }
+        $signature = Get-AuthenticodeSignature -LiteralPath $installer.FullName
+        if ($signature.Status -ne 'Valid') { throw "USBip installer Authenticode status: $($signature.Status)" }
+        if ($installer.VersionInfo.FileVersionRaw -ne [version]'0.9.8.1') { throw 'Expected USBip installer version 0.9.8.1.' }
+        $env:CUTTLEFISH_WINDOWS_SETUP = $null
+    }
+    $version = node build/release-version.mjs
+    if ($LASTEXITCODE) { exit $LASTEXITCODE }
+    $flavor = if ($preview) { 'windows-uac2-preview' } else { 'windows' }
+    $outputPath = "dist/$version/$flavor"
+    $assemblyPath = if ($preview) { "$outputPath.partial" } else { $outputPath }
+    if ($preview -and ((Test-Path -LiteralPath $outputPath) -or (Test-Path -LiteralPath $assemblyPath))) {
+        throw "Move the existing preview or partial assembly at $outputPath or $assemblyPath aside before rebuilding."
+    }
+
     npm.cmd ci --prefix web --no-audit --no-fund
     if ($LASTEXITCODE) { exit $LASTEXITCODE }
     npm.cmd run build --prefix web
@@ -10,6 +41,11 @@ try {
     $target = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { 'target' }
     $desktop = Join-Path $target 'release/cuttlefish.exe'
     $cli = Join-Path $target 'release/cuttlefish-cli.exe'
+    if (!$preview) {
+        $driverOutput = Join-Path (Get-Location) "target/driver-setup/release-$([guid]::NewGuid().ToString('N'))"
+        & (Join-Path $PSScriptRoot 'build-setup.ps1') -DriverPackage $DriverPackage -OutputDirectory $driverOutput -RequireSignedDriver:$RequireSignedDriver
+        $env:CUTTLEFISH_WINDOWS_SETUP = Join-Path $driverOutput 'CuttlefishDriverSetup.exe'
+    }
     cargo build --release --locked --no-default-features --features windows-cli
     if ($LASTEXITCODE) { exit $LASTEXITCODE }
     Copy-Item -LiteralPath $desktop -Destination $cli
@@ -22,10 +58,28 @@ try {
         $productVersion = (Get-Item -LiteralPath $binary).VersionInfo.ProductVersion
         if ($productVersion -cne $version) { throw "Expected Windows ProductVersion $version, got $productVersion in $binary" }
     }
-    $output = New-Item -ItemType Directory -Force -Path "dist/$version/windows"
+    $output = New-Item -ItemType Directory -Path $assemblyPath -Force:(!$preview)
     foreach ($binary in $desktop, $cli) {
-        Copy-Item -LiteralPath $binary -Destination $output.FullName -PassThru | Select-Object -ExpandProperty FullName
+        $copy = Copy-Item -LiteralPath $binary -Destination $output.FullName -PassThru
+        if (!$preview) { $copy.FullName }
     }
+    Copy-Item -LiteralPath 'native/windows/uac2/LICENSE-Virtual-Cables.txt' -Destination $output.FullName
+    $driver = New-Item -ItemType Directory -Force -Path (Join-Path $output.FullName 'Driver')
+    if ($preview) {
+        $payload = Copy-Item -LiteralPath $installer.FullName -Destination (Join-Path $driver.FullName 'USBip-0.9.8.1-x64.exe') -PassThru
+        if ((Get-FileHash -LiteralPath $payload.FullName -Algorithm SHA256).Hash -ne $hash) {
+            throw 'The copied USBip installer differs from the validated input; preview not published.'
+        }
+        Copy-Item -LiteralPath 'native/windows/uac2/LICENSE-usbip-win2.txt', 'native/windows/uac2/UAC2-PREVIEW.md', 'build/windows/Start-UAC2-Preview.cmd' -Destination $output.FullName
+        Rename-Item -LiteralPath $output.FullName -NewName $flavor -PassThru | Select-Object -ExpandProperty FullName
+        return
+    }
+    $driverFiles = Get-ChildItem -LiteralPath $driverOutput -File
+    $driverFiles | Copy-Item -Destination $driver.FullName
+    $archive = Join-Path $driverOutput "cuttlefish-virtual-audio-$version-x64.zip"
+    Compress-Archive -LiteralPath $driverFiles.FullName -DestinationPath $archive
+    Copy-Item -LiteralPath $archive -Destination $output.FullName -PassThru | Select-Object -ExpandProperty FullName
 } finally {
+    $env:CUTTLEFISH_WINDOWS_SETUP = $previousSetup
     Pop-Location
 }
