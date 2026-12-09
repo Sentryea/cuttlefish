@@ -4,7 +4,8 @@
 //! real output devices. Between them sits a mixer on a thread of its own that
 //! renders at the profile’s sample rate. A single capture stream clocks the mixer from the
 //! frames it delivers; adding another source keeps that clock. Plans that
-//! start with multiple inputs use a timer. Playback tracks each device.
+//! start with multiple inputs use a timer, except Windows virtual bridges,
+//! whose workers also deliver silence when no application is playing. Playback tracks each device.
 //!
 //! Each elastic buffer sizes itself from the device's I/O blocks, with room
 //! for mixer scheduling and resampler lookahead. Drift control keeps devices
@@ -209,8 +210,18 @@ pub struct Engine {
 
 impl Engine {
     #[cfg(test)]
-    pub fn new() -> Self { Self::at_rate(crate::model::default_rate()) }
-    pub fn at_rate(rate: u32) -> Self {
+    pub fn new() -> Self {
+        Self::at_rate(
+            crate::model::default_rate(),
+            #[cfg(windows)]
+            None,
+        )
+    }
+
+    pub fn at_rate(
+        rate: u32,
+        #[cfg(windows)] bridge: Option<crate::virtual_audio::BridgeAccess>,
+    ) -> Self {
         let (cmd, inbox) = channel::<Cmd>();
         let shared = Arc::new(Mutex::new(Shared::default()));
         let stopped = Arc::new(AtomicBool::new(false));
@@ -224,7 +235,11 @@ impl Engine {
                     Arc::clone(&tickets),
                     cmd.clone(),
                 );
-                move || engine_loop(rate, inbox, opener, &shared, &stopped, &tickets)
+                move || engine_loop(
+                    rate, inbox, opener, &shared, &stopped, &tickets,
+                    #[cfg(windows)]
+                    bridge.as_ref(),
+                )
             })
             .expect("the audio engine could not be started");
         Self { cmd, shared, stopped, worker: Some(worker) }
@@ -332,6 +347,7 @@ fn engine_loop(
     shared: &Arc<Mutex<Shared>>,
     stopped: &AtomicBool,
     tickets: &AtomicU64,
+    #[cfg(windows)] bridge: Option<&crate::virtual_audio::BridgeAccess>,
 ) {
     let mut graph = Graph::default();
     let mut sources: Vec<Slot> = Vec::new();
@@ -344,10 +360,21 @@ fn engine_loop(
     let mut carry = 0.0f64;
     let mut streams = Vec::new();
     let mut media_workers: Vec<thread::JoinHandle<()>> = Vec::new();
+    #[cfg(all(test, windows))]
+    let (mut blocks, mut mixed_frames, mut active_time, mut mix_time, mut max_mix, mut max_tick, mut late_ticks) =
+        (0, 0, Duration::ZERO, Duration::ZERO, Duration::ZERO, Duration::ZERO, 0);
 
     loop {
-        // Unpark coalesces callbacks without queueing commands on the audio
-        // thread. The timeout still drives independent sources and retries.
+        // Unpark coalesces callbacks when capture paces the mixer. For a
+        // timer-paced Windows graph, the coarse park timeout can exceed the
+        // buffer's scheduling reserve. Sleep uses the high-resolution timer.
+        #[cfg(windows)]
+        if clock.capture.is_some() {
+            thread::park_timeout(TICK);
+        } else {
+            thread::sleep(TICK.saturating_sub(last.elapsed()));
+        }
+        #[cfg(not(windows))]
         thread::park_timeout(TICK);
         while let Ok(cmd) = inbox.try_recv() {
             handle(cmd, &mut graph, &mut sources, &mut monitors, shared);
@@ -357,7 +384,8 @@ fn engine_loop(
         }
 
         let now = Instant::now();
-        let elapsed = (now - last).as_secs_f64().min(0.25);
+        let interval = now - last;
+        let elapsed = interval.as_secs_f64().min(0.25);
         last = now;
         let dt = elapsed as f32;
         carry += elapsed * f64::from(rate);
@@ -387,7 +415,20 @@ fn engine_loop(
             }
         }
         let (frames, pace) = clock.schedule(&sources, last, timed_frames);
+        #[cfg(all(test, windows))]
+        let mix_start = Instant::now();
         mix(&sources, &monitors, &graph, &mut mixer, frames, dt, pace);
+        #[cfg(all(test, windows))]
+        if bridge.is_some() && sources.iter().any(|slot| slot.rt.is_some()) {
+            let work = mix_start.elapsed();
+            blocks += 1;
+            mixed_frames += frames;
+            active_time += interval;
+            mix_time += work;
+            max_mix = max_mix.max(work);
+            max_tick = max_tick.max(interval);
+            late_ticks += usize::from(interval >= 2 * TICK);
+        }
         let stride = mixer.widths.iter().sum();
         for (i, slot) in sources.iter_mut().enumerate() {
             slot.node_meter.observe(&mixer.inputs, stride, mixer.offsets[i], mixer.widths[i],
@@ -458,8 +499,17 @@ fn engine_loop(
         // HAL can block opening an output as well as an input while the system
         // is asking about this capture route. Output-only plans never ask.
         let with_input = cfg!(target_os = "macos") && sources.iter().any(|s| matches!(s.target, Some(Target::Device(_))));
-        reopen(&mut sources, Side::Source, with_input, rate, &opener, shared, tickets, &mut streams);
-        reopen(&mut monitors, Side::Monitor, with_input, rate, &opener, shared, tickets, &mut streams);
+        for (slots, side) in [(&mut sources, Side::Source), (&mut monitors, Side::Monitor)] {
+            reopen(
+                slots, side, with_input, rate, &opener, shared, tickets, &mut streams,
+                #[cfg(windows)]
+                bridge,
+            );
+        }
+    }
+    #[cfg(all(test, windows))]
+    if blocks > 0 {
+        eprintln!("mixer timing: {blocks} blocks, {mixed_frames} frames/{active_time:?}, mix total {mix_time:?}, max mix {max_mix:?}, max interval {max_tick:?}, intervals >= 10 ms: {late_ticks}");
     }
     // Drop both live handles and any late open results before joining their
     // owners. No stream may outlive a completed engine shutdown.
@@ -632,6 +682,7 @@ fn reopen(
     shared: &Arc<Mutex<Shared>>,
     tickets: &AtomicU64,
     streams: &mut Vec<thread::JoinHandle<()>>,
+    #[cfg(windows)] bridge: Option<&crate::virtual_audio::BridgeAccess>,
 ) {
     for (index, slot) in slots.iter_mut().enumerate() {
         let Some(target) = &slot.target else { continue };
@@ -652,12 +703,18 @@ fn reopen(
         }
         let shared = Arc::clone(shared);
         let opener = opener.clone();
+        #[cfg(windows)]
+        let bridge = bridge.cloned();
         // If the thread cannot be started the place is simply looked at again
         // on the next tick.
         match thread::Builder::new()
             .name("audio-open".into())
             .spawn(move || {
-                let held = match open(side, &target, index, ticket, &shared, with_input, engine_rate) {
+                let held = match open(
+                    side, &target, index, ticket, &shared, with_input, engine_rate,
+                    #[cfg(windows)]
+                    bridge.as_ref(),
+                ) {
                     Ok(Opened { stream, handle }) => {
                         let live = Arc::clone(&handle.live);
                         // The engine is told first. An answer that is not wanted
@@ -684,6 +741,13 @@ fn reopen(
                             let mut state = shared.lock().unwrap();
                             let list = match side { Side::Source => &mut state.sources, Side::Monitor => &mut state.monitors };
                             if let Some(info) = list.get_mut(index).filter(|i| i.ticket == ticket) {
+                                // If the first exchange fails immediately, let Opened be processed
+                                // first so it cannot overwrite the stream's error.
+                                if info.state != StreamState::Running {
+                                    drop(state);
+                                    thread::sleep(TICK);
+                                    continue;
+                                }
                                 info.state = StreamState::Failed;
                                 info.error = error;
                             }
@@ -725,7 +789,13 @@ impl MixClock {
         let clock = live_clock.or_else(|| {
             let mut assigned = sources.iter().enumerate().filter(|(_, s)| s.target.as_ref().is_some_and(|t| t.media_id().is_none()));
             let first = assigned.next()?;
-            assigned.next().is_none().then_some(first)
+            if assigned.next().is_none() { return Some(first); }
+            #[cfg(windows)]
+            if sources.iter().filter_map(|slot| slot.target.as_ref()).filter(|target| target.media_id().is_none())
+                .all(|target| matches!(target, Target::Virtual { .. })) {
+                return sources.iter().enumerate().find(|(_, slot)| slot.rt.is_some());
+            }
+            None
         });
         let Some((source, slot, rt)) = clock.and_then(|(i, s)| s.rt.as_ref().map(|rt| (i, s, rt))) else {
             self.capture = None;
@@ -830,6 +900,12 @@ fn mix(sources: &[Slot], monitors: &[Slot], graph: &Graph, mixer: &mut Mixer, fr
         // A device clock is identified by the endpoint, never merely by an
         // equal nominal rate. App taps and other devices may drift apart.
         buffer.peer = pace.map_or(PeerBlock::None, |clock| {
+            #[cfg(windows)]
+            if matches!((&sources[clock.source].target, &slot.target),
+                (Some(Target::Virtual { id: source, .. }), Some(Target::Virtual { id: output, .. }))
+                    if source == output && clock.rate == rt.sample_rate) {
+                return PeerBlock::SharedBridgeClock;
+            }
             let same_device = matches!((&sources[clock.source].target, &slot.target),
                 (Some(Target::Device(a)), Some(Target::Device(b))) if a == b && clock.rate == rt.sample_rate);
             if same_device { PeerBlock::None } else { PeerBlock::Writes(clock.block) }
@@ -1001,6 +1077,8 @@ fn bessel(x: f32) -> f32 {
 enum PeerBlock {
     #[default]
     None,
+    #[cfg(windows)]
+    SharedBridgeClock,
     Reads(f64),
     Writes(f64),
 }
@@ -1095,6 +1173,8 @@ impl Elastic {
         }
         let (request, batch) = match self.peer {
             PeerBlock::None => (self.block, 0.0),
+            #[cfg(windows)]
+            PeerBlock::SharedBridgeClock => (self.block, 0.0),
             PeerBlock::Writes(batch) => (self.block, batch),
             PeerBlock::Reads(request) => (request.ceil(), self.block),
         };
@@ -1124,6 +1204,11 @@ impl Elastic {
     /// Move the reading speed a little towards what keeps the buffer at the
     /// depth it should have.
     fn steer(&mut self, dt: f32) {
+        #[cfg(windows)]
+        if matches!(self.peer, PeerBlock::SharedBridgeClock) {
+            self.drift = 0.0;
+            return;
+        }
         if self.starved || self.fade < 1.0 {
             return;
         }
@@ -1314,13 +1399,15 @@ impl Tap {
         self.report(frames);
     }
 
-    fn playback_samples(&mut self, output: &mut [f32]) {
+    fn playback_samples(&mut self, output: &mut [f32], clip: bool) {
         let mut buf = self.buf.lock().unwrap();
         let width = buf.width();
         let frames = output.len() / width;
         buf.playback(output, frames, width);
         drop(buf);
-        output.iter_mut().for_each(|sample| *sample = sample.clamp(-1.0, 1.0));
+        if clip {
+            output.iter_mut().for_each(|sample| *sample = sample.clamp(-1.0, 1.0));
+        }
         self.frames += frames as u64;
         self.report(frames);
     }
@@ -1426,7 +1513,11 @@ fn from_f32(format: SampleFormat, data: &mut cpal::Data, from: &[f32]) {
     }
 }
 
-fn open(side: Side, target: &Target, index: usize, ticket: u64, shared: &Arc<Mutex<Shared>>, _with_input: bool, engine_rate: u32) -> Result<Opened, String> {
+fn open(
+    side: Side, target: &Target, index: usize, ticket: u64, shared: &Arc<Mutex<Shared>>,
+    _with_input: bool, engine_rate: u32,
+    #[cfg(windows)] bridge: Option<&crate::virtual_audio::BridgeAccess>,
+) -> Result<Opened, String> {
     match target {
         Target::Device(id) => {
             let id = id.parse().map_err(|_| "Invalid audio device ID".to_owned())?;
@@ -1439,18 +1530,26 @@ fn open(side: Side, target: &Target, index: usize, ticket: u64, shared: &Arc<Mut
                 Side::Monitor => open_output(&device, index, ticket, shared, engine_rate),
             }
         }
-        Target::Network {..} => open_callback_stream(side,target,index,ticket,shared,engine_rate),
         Target::MediaInput { .. } | Target::MediaOutput { .. } => unreachable!("media has no device stream"),
         #[cfg(any(windows, target_os="macos", target_os="linux"))]
-        Target::System | Target::Application(_) => open_callback_stream(side, target, index, ticket, shared, engine_rate),
-        #[cfg(any(target_os="macos", target_os="linux"))]
-        Target::Virtual { .. } => open_callback_stream(side, target, index, ticket, shared, engine_rate),
-        #[cfg(not(any(target_os="macos", target_os="linux")))]
+        Target::Network { .. } | Target::System | Target::Application(_) | Target::Virtual { .. } => {
+            open_callback_stream(
+                side, target, index, ticket, shared, engine_rate,
+                #[cfg(windows)]
+                bridge,
+            )
+        }
+        #[cfg(not(any(windows, target_os="macos", target_os="linux")))]
+        Target::Network { .. } => open_callback_stream(side, target, index, ticket, shared, engine_rate),
+        #[cfg(not(any(windows, target_os="macos", target_os="linux")))]
         _ => Err("当前平台无法发布自定义系统端点。".into()),
     }
 }
 
-fn open_callback_stream(side: Side, target: &Target, index: usize, ticket: u64, shared: &Arc<Mutex<Shared>>, engine_rate:u32) -> Result<Opened, String> {
+fn open_callback_stream(
+    side: Side, target: &Target, index: usize, ticket: u64, shared: &Arc<Mutex<Shared>>, engine_rate: u32,
+    #[cfg(windows)] bridge: Option<&crate::virtual_audio::BridgeAccess>,
+) -> Result<Opened, String> {
     #[cfg(any(windows, target_os="macos", target_os="linux"))]
     use crate::virtual_audio::Stream;
     let channels = match target {
@@ -1458,6 +1557,8 @@ fn open_callback_stream(side: Side, target: &Target, index: usize, ticket: u64, 
         Target::Virtual { channels, .. } => *channels,
         _ => 2,
     };
+    // The Windows bridge clips after summing listeners. Other streams own their device output.
+    let clip_output = !cfg!(windows) || !matches!(target, Target::Virtual { .. });
     let tap = Arc::new(Mutex::new(None::<Tap>));
     let on_frames = {
         let tap = Arc::clone(&tap);
@@ -1470,7 +1571,7 @@ fn open_callback_stream(side: Side, target: &Target, index: usize, ticket: u64, 
             }
             if let Some(output) = output {
                 match tap.as_mut().filter(|tap| tap.live.load(Ordering::Relaxed)) {
-                    Some(tap) => tap.playback_samples(output),
+                    Some(tap) => tap.playback_samples(output, clip_output),
                     None => output.fill(0.0),
                 }
             }
@@ -1486,7 +1587,14 @@ fn open_callback_stream(side: Side, target: &Target, index: usize, ticket: u64, 
             let (stream, rate) = match other {
                 Target::System => Stream::system(on_frames)?, Target::Application(id) => Stream::application(id,on_frames)?,
                 #[cfg(any(target_os="macos", target_os="linux"))]
-                Target::Virtual {id,format,..} => (Stream::bridge(*id,side==Side::Source,channels,*format,on_frames)?,format.sample_rate), _=>unreachable!(),
+                Target::Virtual {id,format,..} => (Stream::bridge(*id,side==Side::Source,channels,*format,on_frames)?,format.sample_rate),
+                #[cfg(windows)]
+                Target::Virtual { id, format, .. } => {
+                    let access = bridge.ok_or("此引擎未启用 Windows 虚拟设备发布。")?;
+                    let stream = Stream::bridge(access, *id, side == Side::Source, channels, *format, on_frames)?;
+                    (stream, format.sample_rate)
+                }
+                _ => unreachable!(),
             }; (DeviceStream::Native {_stream:stream},rate)
         }
         #[cfg(not(any(windows, target_os="macos", target_os="linux")))]
@@ -1600,6 +1708,8 @@ fn devices(input: bool) -> Vec<DeviceInfo> {
     let mut list: Vec<_> = devices.filter_map(|device| {
         let id = device.id().ok()?;
         if crate::virtual_audio::owns_uid(id.id()) { return None; }
+        #[cfg(windows)]
+        if crate::virtual_audio::owns_endpoint(&id) { return None; }
         let config = if input { device.default_input_config() } else { device.default_output_config() }.ok()?;
         let name = device.description().ok()?.name().to_owned();
         Some(DeviceInfo {

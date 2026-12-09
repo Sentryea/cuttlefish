@@ -1,0 +1,575 @@
+//! Exercise the selected Windows virtual backend with a disposable guest and store.
+use super::{add, edit, first_profile, wire, Controller, Sandbox, Value};
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use cpal::{DeviceDirection, DeviceId, SampleFormat, StreamConfig};
+use serde_json::json;
+use std::{
+    f64::consts::TAU,
+    sync::mpsc,
+    thread,
+    time::{Duration, Instant},
+};
+
+const RATE: u32 = 48_000;
+const A: &str = "Cuttlefish QA Studio";
+const RENAMED: &str = "Cuttlefish QA Studio Renamed";
+const B: &str = "Cuttlefish QA Conference";
+const TONES: [f64; 2] = [1_000., 1_500.];
+const TIMEOUT: Duration = Duration::from_secs(20);
+
+fn await_state<T>(label: &str, mut read: impl FnMut() -> Option<T>) -> T {
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        if let Some(result) = read() {
+            return result;
+        }
+        assert!(Instant::now() < deadline, "timed out: {label}");
+        thread::sleep(Duration::from_millis(80));
+    }
+}
+
+fn ready(c: &mut Controller, states: &[&str]) {
+    let mut last = Value::Null;
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        let telemetry = c.request(json!({ "op": "sync" })).unwrap()["telemetry"].clone();
+        let statuses = telemetry["device_statuses"].as_array().unwrap();
+        if telemetry["driver_status"]["status"] == "ready"
+            && statuses.len() == states.len()
+            && statuses
+                .iter()
+                .zip(states)
+                .all(|(row, state)| row["status"] == *state)
+        {
+            return;
+        }
+        let current = json!({"driver":telemetry["driver_status"], "devices":statuses});
+        if current != last {
+            println!("publication: {current}");
+            last = current;
+        }
+        assert!(Instant::now() < deadline, "expected {states:?}, got {last}");
+        thread::sleep(Duration::from_millis(80));
+    }
+}
+
+fn inventory() -> Vec<(DeviceId, DeviceDirection, String)> {
+    cpal::default_host()
+        .devices()
+        .unwrap()
+        .filter_map(|device| {
+            let description = device.description().ok()?;
+            Some((
+                device.id().ok()?,
+                description.direction(),
+                description.name().to_owned(),
+            ))
+        })
+        .collect()
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Pair {
+    render: DeviceId,
+    capture: DeviceId,
+}
+
+fn endpoint_pair(label: &str, matches: impl Fn(&DeviceId, &str) -> bool) -> Pair {
+    let mut last = Vec::new();
+    await_state(label, || {
+        let all = inventory();
+        let found: Vec<_> = all
+            .iter()
+            .filter(|(id, _, name)| matches(id, name))
+            .collect();
+        if found.len() == 2 {
+            let by_flow = |flow| {
+                found
+                    .iter()
+                    .find(|(_, direction, _)| *direction == flow)
+                    .map(|(id, _, _)| id.clone())
+            };
+            if let (Some(render), Some(capture)) = (
+                by_flow(DeviceDirection::Output),
+                by_flow(DeviceDirection::Input),
+            ) {
+                println!("{label}: {found:?}");
+                return Some(Pair { render, capture });
+            }
+        }
+        if last != all {
+            println!("waiting for {label}: {all:?}");
+            last = all;
+        }
+        None
+    })
+}
+
+fn new_pair(label: &str, before: &[(DeviceId, DeviceDirection, String)]) -> Pair {
+    endpoint_pair(label, |id, _| {
+        !before.iter().any(|(known, _, _)| known == id) && crate::virtual_audio::owns_endpoint(id)
+    })
+}
+
+fn assert_present(pair: &Pair) {
+    let actual = endpoint_pair("saved WASAPI pair", |id, _| {
+        id == &pair.render || id == &pair.capture
+    });
+    assert_eq!(&actual, pair);
+}
+
+fn assert_device_name(c: &Controller, id: u64, expected: &str) {
+    let status = c.status();
+    let actual = status["devices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|device| device["id"] == id)
+        .and_then(|device| device["name"].as_str())
+        .unwrap_or_else(|| panic!("missing virtual device {id}"));
+    assert_eq!(actual, expected);
+}
+
+fn absent(pair: &Pair) {
+    await_state("both endpoints withdrawn", || {
+        inventory()
+            .iter()
+            .all(|(id, _, _)| id != &pair.render && id != &pair.capture)
+            .then_some(())
+    });
+}
+
+fn open_stream<T>(
+    id: &DeviceId,
+    open: impl FnOnce(cpal::Device, Duration) -> Result<T, cpal::Error>,
+) -> T {
+    let device = cpal::default_host()
+        .device_by_id(id)
+        .unwrap_or_else(|| panic!("ready WASAPI endpoint {id} is absent"));
+    open(device, TIMEOUT)
+        .unwrap_or_else(|error| panic!("could not open ready WASAPI endpoint {id}: {error}"))
+}
+
+fn test_config(id: &DeviceId, config: cpal::SupportedStreamConfig) -> StreamConfig {
+    assert_eq!(config.channels(), 2, "{id}");
+    assert_eq!(config.sample_rate(), RATE, "{id}");
+    config.config()
+}
+
+fn tone(channel: usize) -> impl FnMut(&mut [f32]) {
+    let mut index = 0u32;
+    move |samples| {
+        for frame in samples.chunks_exact_mut(2) {
+            frame.fill(0.);
+            frame[channel] =
+                (TAU * TONES[channel] * f64::from(index) / f64::from(RATE)).sin() as f32 * 0.08;
+            index = (index + 1) % RATE;
+        }
+    }
+}
+
+fn render(id: &DeviceId, channel: usize) -> cpal::Stream {
+    open_stream(id, |device, timeout| {
+        let config = test_config(id, device.default_output_config()?);
+        let mut tone = tone(channel);
+        let tag = id.to_string();
+        device.build_output_stream::<f32, _, _>(
+            config,
+            move |samples, _| tone(samples),
+            move |error| eprintln!("render {tag}: {error}"),
+            Some(timeout),
+        )
+    })
+}
+
+fn capture(id: &DeviceId) -> (cpal::Stream, mpsc::Receiver<Result<Vec<f32>, cpal::Error>>) {
+    open_stream(id, |device, timeout| {
+        let supported = device.default_input_config()?;
+        let format = supported.sample_format();
+        let config = test_config(id, supported);
+        let (send, receive) = mpsc::sync_channel(512);
+        let send_error = send.clone();
+        let error = move |error| {
+            let _ = send_error.try_send(Err(error));
+        };
+        let stream = match format {
+            SampleFormat::F32 => device.build_input_stream(
+                config,
+                move |samples: &[f32], _| {
+                    let _ = send.try_send(Ok(samples.to_vec()));
+                },
+                error,
+                Some(timeout),
+            ),
+            SampleFormat::I16 => device.build_input_stream(
+                config,
+                move |samples: &[i16], _| {
+                    let _ =
+                        send.try_send(Ok(samples.iter().map(|&x| f32::from(x) / 32768.).collect()));
+                },
+                error,
+                Some(timeout),
+            ),
+            other => panic!("unexpected capture format {other:?} for {id}"),
+        }?;
+        Ok((stream, receive))
+    })
+}
+
+fn check_signal(
+    label: &str,
+    channel: usize,
+    read: mpsc::Receiver<Result<Vec<f32>, cpal::Error>>,
+) -> bool {
+    let warmup = RATE as usize / 4;
+    let window = RATE as usize / 50;
+    let deadline = Instant::now() + TIMEOUT;
+    let mut samples = Vec::new();
+    let mut startup_xruns = 0;
+    let mut measurement_xruns = 0;
+    while samples.len() < 2 * (warmup + RATE as usize) {
+        match read
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .unwrap_or_else(|error| panic!("capture {label}: {error}"))
+        {
+            Ok(block) => samples.extend(block),
+            Err(error) if error.kind() == cpal::ErrorKind::Xrun => {
+                let frames = samples.len() / 2;
+                if frames < warmup {
+                    startup_xruns += 1;
+                } else {
+                    measurement_xruns += 1;
+                }
+                println!("{label}: WASAPI discontinuity after {frames} captured frames");
+            }
+            Err(error) => panic!("capture {label}: {error}"),
+        }
+    }
+    // Aggregate short windows so different WASAPI and graph clocks need not be phase coherent.
+    let mut target = 0.;
+    let mut leakage = [0.; 2];
+    let mut sum_squares = 0.;
+    let (mut below, mut cycles) = (false, 0);
+    let (mut silent_run, mut longest_silence) = (0, 0);
+    for block in samples[2 * warmup..][..2 * RATE as usize].chunks_exact(2 * window) {
+        let mut re = 0.;
+        let mut im = 0.;
+        let mut other = (0., 0.);
+        for (index, frame) in block.chunks_exact(2).enumerate() {
+            let angle = TAU * index as f64 / f64::from(RATE);
+            let (sin, cos) = (angle * TONES[channel]).sin_cos();
+            let sample = f64::from(frame[channel]);
+            sum_squares += sample * sample;
+            if sample < -0.01 {
+                below = true;
+            } else if below && sample > 0.01 {
+                below = false;
+                cycles += 1;
+            }
+            if sample.abs() < 1.0 / 32768.0 {
+                silent_run += 1;
+                longest_silence = longest_silence.max(silent_run);
+            } else {
+                silent_run = 0;
+            }
+            re += sample * cos;
+            im += sample * sin;
+            let (sin, cos) = (angle * TONES[1 - channel]).sin_cos();
+            other.0 += sample * cos;
+            other.1 += sample * sin;
+            leakage[1] += f64::from(frame[1 - channel]).powi(2);
+        }
+        target += (2. * re.hypot(im) / window as f64).powi(2);
+        leakage[0] += (2. * other.0.hypot(other.1) / window as f64).powi(2);
+    }
+    let peak = (target / 50.).sqrt();
+    let foreign_tone = (leakage[0] / 50.).sqrt();
+    let other_channel = (leakage[1] / f64::from(RATE)).sqrt();
+    let rms = (sum_squares / f64::from(RATE)).sqrt();
+    let isolated = peak > 0.025 && foreign_tone < peak * 0.05 && other_channel < peak * 0.05;
+    println!("{label}: {} Hz on channel {}, {peak:.6} FS; {} Hz {foreign_tone:.6} FS; other channel {other_channel:.6} FS RMS; signal {rms:.6} FS RMS; {cycles} cycles crossing ±0.01 FS in 1 s; longest silence {longest_silence} frames; isolated={isolated}; WASAPI discontinuities: warmup={startup_xruns}, measurement={measurement_xruns}",
+        TONES[channel], channel + 1, TONES[1 - channel]);
+    isolated && measurement_xruns == 0
+}
+
+fn crossed_audio(c: &mut Controller, a: &Pair, b: &Pair) -> bool {
+    await_state("four running graph streams", || {
+        let telemetry = c.request(json!({ "op": "sync" })).unwrap()["telemetry"].clone();
+        let streams = telemetry["streams"].as_array().unwrap();
+        (streams.len() == 4
+            && streams.iter().all(|s| {
+                s["state"] == "running"
+                    && s["sample_rate"] == RATE
+                    && s["buffer_frames"] == 512
+                    && s["channels"] == 2
+            }))
+        .then_some(())
+    });
+    let transmit = [render(&a.render, 0), render(&b.render, 1)];
+    let (record_a, samples_a) = capture(&a.capture);
+    let (record_b, samples_b) = capture(&b.capture);
+    for stream in [&transmit[0], &transmit[1], &record_a, &record_b] {
+        stream.play().unwrap();
+    }
+    let a_passed = check_signal(&a.capture.to_string(), 1, samples_a);
+    let b_passed = check_signal(&b.capture.to_string(), 0, samples_b);
+    let sync = c.request(json!({"op":"sync"})).unwrap();
+    println!("crossed graph streams: {}", sync["telemetry"]["streams"]);
+    a_passed && b_passed
+}
+
+#[test]
+#[ignore = "requires a disposable Windows x64 guest with the cuttlefish PortCls driver loaded"]
+fn windows_virtual_devices_bridge_probe() {
+    use crate::virtual_audio::{BridgeAccess, Device, Format, Publisher, Status, Stream};
+
+    let access = BridgeAccess::default();
+    let mut publisher = Publisher::new(access.clone());
+    let format = Format::default();
+    let mut manifest = Vec::new();
+    let mut pairs = Vec::new();
+    for (id, name) in [
+        (7001, "Cuttlefish QA Bridge A"),
+        (7002, "Cuttlefish QA Bridge B"),
+    ] {
+        let before = inventory();
+        manifest.push(Device {
+            id,
+            name: name.into(),
+            channels: 2,
+            format,
+        });
+        await_state(name, || {
+            let report = publisher.sync_report(&manifest);
+            assert_eq!(report.status, Status::Ready);
+            assert!(report.errors.is_empty(), "{:?}", report.errors);
+            report.checking.is_empty().then_some(())
+        });
+        pairs.push(new_pair(name, &before));
+    }
+
+    let [a, b] = pairs.as_slice() else {
+        unreachable!()
+    };
+    let transmit = [render(&a.render, 0), render(&b.render, 1)];
+    let (record_a, samples_a) = capture(&a.capture);
+    let (record_b, samples_b) = capture(&b.capture);
+    for stream in [&transmit[0], &transmit[1], &record_a, &record_b] {
+        stream.play().unwrap();
+    }
+
+    let mut exchanges = Vec::new();
+    for (channel, device) in manifest.iter().enumerate() {
+        let (send, receive) = mpsc::sync_channel(512);
+        let (send_timing, receive_timing) = mpsc::sync_channel(1);
+        let (mut start, mut last) = (None, None);
+        let (mut intervals, mut long_gaps) = (0, 0);
+        let mut longest = Duration::ZERO;
+        let read = Stream::bridge(&access, device.id, true, 2, format, move |input, _| {
+            let samples = input.unwrap();
+            if intervals < 100 {
+                let now = Instant::now();
+                let start = *start.get_or_insert(now);
+                if let Some(last) = last.replace(now) {
+                    let gap = now - last;
+                    longest = longest.max(gap);
+                    long_gaps += usize::from(gap > Duration::from_millis(16));
+                    intervals += 1;
+                    if intervals == 100 {
+                        let frame_rate =
+                            (intervals * (samples.len() / 2)) as f64 / (now - start).as_secs_f64();
+                        let _ = send_timing.try_send((frame_rate, longest, long_gaps));
+                    }
+                }
+            }
+            let _ = send.try_send(Ok(samples.to_vec()));
+        })
+        .unwrap();
+        let mut generate = tone(1 - channel);
+        let write = Stream::bridge(&access, device.id, false, 2, format, move |_, output| {
+            generate(output.unwrap());
+        })
+        .unwrap();
+        exchanges.push((read, write, receive, receive_timing));
+    }
+
+    let a_output = check_signal(&format!("IOCTL write to {}", a.capture), 1, samples_a);
+    let b_output = check_signal(&format!("IOCTL write to {}", b.capture), 0, samples_b);
+    let mut passed = a_output && b_output;
+    for (channel, (read, write, receive, timing)) in exchanges.into_iter().enumerate() {
+        let label = format!("{} to IOCTL read", pairs[channel].render);
+        let (frames_per_sec, longest, long_gaps) = timing.recv_timeout(TIMEOUT).unwrap();
+        println!("{label}: {frames_per_sec:.1} frames/s; longest exchange gap {longest:?}; {long_gaps}/100 gaps over 16 ms");
+        passed &= check_signal(&label, channel, receive);
+        assert_eq!(read.error(), None);
+        assert_eq!(write.error(), None);
+    }
+    assert!(passed, "direct WASAPI bridge capture failed");
+}
+
+#[test]
+#[ignore = "requires a disposable Windows x64 guest with the selected backend installed"]
+fn windows_virtual_devices_crossed_wasapi_and_lifecycle() {
+    let dir = Sandbox::new();
+    let file = dir.file();
+    let mut c = Controller::open(&file, false).unwrap();
+    let id_a = c.status()["devices"][0]["id"].as_u64().unwrap();
+    edit(
+        &mut c,
+        json!({"op":"device.update","id":id_a,"patch":{"name":A,"enabled":false}}),
+    )
+    .unwrap();
+    let state = edit(
+        &mut c,
+        json!({"op":"device.create","patch":{"name":B,"enabled":false}}),
+    )
+    .unwrap();
+    let id_b = state["devices"][1]["id"].as_u64().unwrap();
+    let uid_a = &state["devices"][0]["io_uid"];
+    let uid_b = &state["devices"][1]["io_uid"];
+    edit(
+        &mut c,
+        json!({"op":"profile.rate","id":1,"sample_rate":RATE}),
+    )
+    .unwrap();
+    let from_a = add(
+        &mut c,
+        json!({"op":"source.add","source_kind":"device","uid":uid_a}),
+    );
+    let from_b = add(
+        &mut c,
+        json!({"op":"source.add","source_kind":"device","uid":uid_b}),
+    );
+    let to_a = add(&mut c, json!({"op":"monitor.add","uid":uid_a}));
+    let to_b = add(&mut c, json!({"op":"monitor.add","uid":uid_b}));
+    wire(&mut c, &from_a, 0, &to_b, 0);
+    wire(&mut c, &from_b, 1, &to_a, 1);
+    drop(c);
+
+    let mut c = Controller::open(&file, true).unwrap();
+    ready(&mut c, &["disabled", "disabled"]);
+    let before_a = inventory();
+    edit(
+        &mut c,
+        json!({"op":"device.update","id":id_a,"patch":{"enabled":true}}),
+    )
+    .unwrap();
+    ready(&mut c, &["ready", "disabled"]);
+    let a = new_pair(A, &before_a);
+    let before_b = inventory();
+    edit(
+        &mut c,
+        json!({"op":"device.update","id":id_b,"patch":{"enabled":true}}),
+    )
+    .unwrap();
+    ready(&mut c, &["ready", "ready"]);
+    let b = new_pair(B, &before_b);
+    let io = c.request(json!({"op":"io.list"})).unwrap();
+    for (key, endpoint) in [
+        ("inputs", &a.capture),
+        ("inputs", &b.capture),
+        ("outputs", &a.render),
+        ("outputs", &b.render),
+    ] {
+        assert!(
+            !io[key]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row["id"] == endpoint.to_string()),
+            "{endpoint} appears as both a cuttlefish device and a hardware device"
+        );
+    }
+    edit(&mut c, json!({"op":"profile.start","id":1})).unwrap();
+    let initial_audio = crossed_audio(&mut c, &a, &b);
+    let state = edit(
+        &mut c,
+        json!({"op":"device.update","id":id_a,"patch":{"name":RENAMED}}),
+    )
+    .unwrap();
+    ready(&mut c, &["ready", "ready"]);
+    assert_present(&a);
+    assert_present(&b);
+    assert_device_name(&c, id_a, RENAMED);
+    assert_device_name(&c, id_b, B);
+    let profile = first_profile(&state).clone();
+    assert_eq!(profile["wires"].as_array().unwrap().len(), 2);
+    // Reopen before polling for disappearance. The publisher must wait out
+    // the previous WASAPI endpoints itself.
+    drop(c);
+    let mut c = Controller::open(&file, true).unwrap();
+    ready(&mut c, &["ready", "ready"]);
+    assert_eq!(first_profile(&c.status()), &profile);
+    assert_present(&a);
+    assert_present(&b);
+    assert_device_name(&c, id_a, RENAMED);
+    assert_device_name(&c, id_b, B);
+    let reopened_audio = crossed_audio(&mut c, &a, &b);
+    let mut survivor_wire = wire(&mut c, &from_b, 1, &to_b, 1);
+    let retiring_writer = render(&a.render, 0);
+    let (retiring_reader, _retiring_samples) = capture(&a.capture);
+    let writer = render(&b.render, 1);
+    let (reader, samples) = capture(&b.capture);
+    for stream in [&retiring_writer, &retiring_reader, &writer, &reader] {
+        stream.play().unwrap();
+    }
+    await_state("A and B are both audible on B before withdrawing A", || {
+        samples
+            .try_iter()
+            .any(|block| match block {
+                Ok(block) => (0..2).all(|channel| {
+                    block
+                        .chunks_exact(2)
+                        .any(|frame| frame[channel].abs() > 0.025)
+                }),
+                Err(error) if error.kind() == cpal::ErrorKind::Xrun => false,
+                Err(error) => panic!("capture B before withdrawal: {error}"),
+            })
+            .then_some(())
+    });
+    edit(
+        &mut c,
+        json!({"op":"device.update","id":id_a,"patch":{"enabled":false}}),
+    )
+    .unwrap();
+    ready(&mut c, &["disabled", "ready"]);
+    absent(&a);
+    assert_present(&b);
+    for block in samples.try_iter() {
+        if let Err(error) = block {
+            assert_eq!(
+                error.kind(),
+                cpal::ErrorKind::Xrun,
+                "surviving stream: {error}"
+            );
+        }
+    }
+    let survivor_audio = check_signal("B still open with A disabled", 1, samples);
+    drop((retiring_writer, retiring_reader, writer, reader));
+    survivor_wire["op"] = "wire.disconnect".into();
+    survivor_wire["id"] = 1.into();
+    edit(&mut c, survivor_wire).unwrap();
+    edit(
+        &mut c,
+        json!({"op":"device.update","id":id_a,"patch":{"enabled":true}}),
+    )
+    .unwrap();
+    ready(&mut c, &["ready", "ready"]);
+    assert_present(&a);
+    assert_device_name(&c, id_a, RENAMED);
+    let reenabled_audio = crossed_audio(&mut c, &a, &b);
+
+    let removed = edit(&mut c, json!({"op":"device.delete","id":id_b})).unwrap();
+    assert_eq!(first_profile(&removed)["wires"], profile["wires"]);
+    assert_eq!(first_profile(&removed)["enabled"], true);
+    ready(&mut c, &["ready"]);
+    absent(&b);
+    assert_present(&a);
+    assert_device_name(&c, id_a, RENAMED);
+    drop(c);
+    absent(&a);
+    assert!(
+        initial_audio && reopened_audio && survivor_audio && reenabled_audio,
+        "WASAPI capture failed: initial={initial_audio}, reopened={reopened_audio}, survivor={survivor_audio}, reenabled={reenabled_audio}"
+    );
+}

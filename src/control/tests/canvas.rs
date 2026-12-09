@@ -1,6 +1,10 @@
 use super::*;
 use crate::profile::Node;
 
+#[cfg(all(windows, target_arch = "x86_64"))]
+#[path = "windows_virtual.rs"]
+mod windows_virtual;
+
 fn first_profile(state: &Value) -> &Value {
     &state["profiles"][0]
 }
@@ -214,7 +218,7 @@ fn selecting_io_reuses_the_tile_and_only_trims_out_of_range_ports() {
 }
 
 #[test]
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 fn virtual_devices_are_independent_io_nodes_and_keep_direction_and_meter_identity() {
     let dir = Sandbox::new();
     let mut c = Controller::open(&dir.file(), false).unwrap();
@@ -231,6 +235,12 @@ fn virtual_devices_are_independent_io_nodes_and_keep_direction_and_meter_identit
     assert_eq!(tile(first_profile(&first), &output)["virtual_device_id"], b["id"]);
     assert!(c.request(json!({"op":"device.volume","id":1,"node":output,"volume":0.5})).is_err());
     assert_eq!(c.request(json!({"op":"io.list"})).unwrap()["virtual_devices"], devices);
+
+    let renamed = edit(&mut c, json!({"op":"device.update","id":b["id"],"patch":{"name":"录音端点"}})).unwrap();
+    assert_eq!(renamed["devices"][1]["io_uid"], b["io_uid"]);
+    assert_eq!(tile(first_profile(&renamed), &output)["name"], "录音端点");
+    assert_eq!(first_profile(&renamed)["wires"], first_profile(&first)["wires"]);
+    assert_eq!(Controller::preview(&dir.file()).unwrap().status()["profiles"], renamed["profiles"]);
 
     edit(&mut c, json!({"op":"profile.start","id":1})).unwrap();
     let plan = c.model.plan(|id| c.model.devices.iter().find(|d| d.id == id));
@@ -280,7 +290,7 @@ fn virtual_devices_are_independent_io_nodes_and_keep_direction_and_meter_identit
 }
 
 #[test]
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 fn legacy_bus_and_pass_thru_only_change_directional_ownership_on_explicit_edits() {
     let dir = Sandbox::new();
     let mut c = Controller::open(&dir.file(), false).unwrap();

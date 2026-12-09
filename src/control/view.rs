@@ -354,19 +354,31 @@ pub(super) fn telemetry(
                 .iter()
                 .find(|(id, _)| *id == d.id)
                 .map_or(&fallback, |(_, s)| s);
-            let (status, error) = match status {
-                Checking => ("checking", None),
-                Ready => ("ready", None),
-                Disabled => ("disabled", None),
-                Unavailable => ("unavailable", None),
-                Failed(e) => ("failed", Some(e)),
-            };
+            let (status, error) = publication_status(status);
             json!({"id":d.id,"status":status,"error":error})
         })
         .collect();
+    #[cfg(windows)]
+    let driver_status = snapshot.driver_status.as_ref().map(|status| {
+        let (status, error) = publication_status(status);
+        json!({"status":status,"error":error})
+    });
+    #[cfg(not(windows))]
+    let driver_status = Value::Null;
     json!({"profile_id":p.id,"sample_rate":p.sample_rate,"bin_frames":audio::WAVE_BIN_FRAMES,"max_bins":audio::WAVE_BINS,
         "frames":report.frames,"channels":channels,"bus":&audio.bus[..audio.bus.len().min(bus_width)],"streams":streams,"node_levels":node_levels,"effect_errors":errors,"analyzers":analyzers,
-        "device_statuses":statuses,"adjustable_format":snapshot.adjustable_format,"runtime":runtime,"latency":latency})
+        "device_statuses":statuses,"driver_status":driver_status,"adjustable_format":snapshot.adjustable_format,"runtime":runtime,"latency":latency})
+}
+
+fn publication_status(status: &virtual_audio::Status) -> (&'static str, Option<&str>) {
+    use virtual_audio::Status::*;
+    match status {
+        Checking => ("checking", None),
+        Ready => ("ready", None),
+        Disabled => ("disabled", None),
+        Unavailable => ("unavailable", None),
+        Failed(error) => ("failed", Some(error)),
+    }
 }
 
 fn stream(info: Option<&StreamInfo>, node: Option<String>, name: &str, direction: &str) -> Value {

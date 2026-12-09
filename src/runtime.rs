@@ -34,6 +34,10 @@ struct Driver {
     status: Status,
     errors: BTreeMap<u64, String>,
     adjustable_format: bool,
+    #[cfg(windows)]
+    bridge: virtual_audio::BridgeAccess,
+    #[cfg(windows)]
+    withdrawing: Vec<u64>,
     worker: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -41,19 +45,27 @@ impl Driver {
     fn new() -> Self {
         let (request, requests) = mpsc::channel::<Manifest>();
         let (results, response) = mpsc::channel();
+        #[cfg(windows)]
+        let bridge = virtual_audio::BridgeAccess::default();
+        #[cfg(windows)]
+        let mut publisher = virtual_audio::Publisher::new(bridge.clone());
         let worker = std::thread::spawn(move || {
             #[cfg(target_os = "linux")]
             let mut publisher = virtual_audio::Publisher::default();
             for manifest in requests {
+                #[cfg(windows)]
+                let report = publisher.sync_report(&manifest);
                 #[cfg(target_os = "linux")]
                 let report = publisher.sync_configured(&manifest, crate::config::directory().and_then(|dir|
                     crate::publishing::enabled(&dir).map_err(|error| error.to_string())));
-                #[cfg(not(target_os = "linux"))]
+                #[cfg(not(any(target_os = "linux", windows)))]
                 let report = virtual_audio::sync_report(&manifest);
                 if results.send((manifest, report)).is_err() {
                     break;
                 }
             }
+            #[cfg(windows)]
+            publisher.shutdown();
         });
         Self {
             request: Some(request),
@@ -66,6 +78,10 @@ impl Driver {
             pending: false,
             status: Status::Checking,
             adjustable_format: false,
+            #[cfg(windows)]
+            bridge,
+            #[cfg(windows)]
+            withdrawing: Vec::new(),
         }
     }
 
@@ -84,17 +100,30 @@ impl Driver {
             self.adjustable_format = report.adjustable_format;
             self.status = report.status;
             let errors: BTreeMap<_, _> = report.errors.into_iter().collect();
+            #[cfg(windows)]
+            {
+                self.withdrawing = report.checking.iter().copied()
+                    .filter(|id| !manifest.iter().any(|device| device.id == *id)).collect();
+            }
             if self.status == Status::Ready {
                 self.published = manifest
                     .iter()
-                    .filter(|device| !errors.contains_key(&device.id))
+                    .filter(|device| {
+                        #[cfg(windows)]
+                        if report.checking.contains(&device.id) { return false; }
+                        !errors.contains_key(&device.id)
+                    })
                     .cloned()
                     .collect();
                 // The next request publishes edits made while this one was in flight.
                 if manifest != self.desired {
                     self.retry_at = Instant::now();
                 }
-            } else if cfg!(target_os = "linux") || self.status == Status::Unavailable {
+                #[cfg(windows)]
+                if !report.checking.is_empty() {
+                    self.retry_at = self.retry_at.min(Instant::now() + Duration::from_millis(125));
+                }
+            } else if cfg!(any(windows, target_os = "linux")) || self.status == Status::Unavailable {
                 self.published.clear();
             }
             self.errors = if manifest == self.desired {
@@ -124,6 +153,15 @@ impl Driver {
 
     fn status_for(&self, device: &model::VirtualDevice) -> Status {
         if !device.enabled {
+            #[cfg(windows)]
+            {
+                if let Some(error) = self.errors.get(&device.id) {
+                    return Status::Failed(error.clone());
+                }
+                if self.withdrawing.contains(&device.id) {
+                    return Status::Checking;
+                }
+            }
             return if self.published.iter().any(|current| current.id == device.id) {
                 Status::Checking
             } else {
@@ -174,6 +212,8 @@ pub struct Snapshot {
     pub runtimes: BTreeMap<u64, ProfileRuntime>,
     pub devices: Vec<(u64, Status)>,
     pub adjustable_format: bool,
+    #[cfg(windows)]
+    pub driver_status: Option<Status>,
 }
 
 /// One enabled lifetime, independent of device and mixer reconstruction.
@@ -324,7 +364,11 @@ fn run(inbox: Receiver<Command>, shared: Arc<Mutex<Snapshot>>, publish: bool) {
             }
             if engines.get(&key).is_some_and(|r| r.rate != profile.sample_rate) { engines.remove(&key); }
             let running = engines.entry(key).or_insert_with(|| Running {
-                engine: audio::Engine::at_rate(profile.sample_rate),
+                engine: audio::Engine::at_rate(
+                    profile.sample_rate,
+                    #[cfg(windows)]
+                    driver.as_ref().map(|driver| driver.bridge.clone()),
+                ),
                 rate: profile.sample_rate,
                 plan: audio::Plan::default(),
             });
@@ -360,6 +404,8 @@ fn run(inbox: Receiver<Command>, shared: Arc<Mutex<Snapshot>>, publish: bool) {
                 })
                 .collect(),
             adjustable_format: driver.as_ref().is_some_and(|d| d.adjustable_format),
+            #[cfg(windows)]
+            driver_status: driver.as_ref().map(|driver| driver.status.clone()),
         };
         *shared.lock().unwrap() = state;
     }
@@ -412,7 +458,13 @@ mod tests {
         runtime.configure(&model);
         model.set_running(true);
         runtime.configure(&model);
-        until(|| runtime.snapshot().runtimes[&id].started_at_ms > start);
+        until(|| {
+            runtime
+                .snapshot()
+                .runtimes
+                .get(&id)
+                .is_some_and(|clock| clock.started_at_ms > start)
+        });
         model.set_running(false);
         runtime.configure(&model);
         until(|| !runtime.snapshot().runtimes.contains_key(&id));

@@ -1,5 +1,9 @@
 //! Windows capture and endpoint controls. The system stream follows the default render device.
 
+use super::Format;
+
+#[path = "driver.rs"]
+mod driver;
 #[cfg(test)]
 #[path = "capture_tests.rs"]
 mod capture_tests;
@@ -9,8 +13,12 @@ mod layout;
 mod process;
 
 use ::windows::{
-    core::{Interface, HSTRING},
+    core::{Interface, HSTRING, PCWSTR},
     Win32::{
+        Devices::DeviceAndDriverInstallation::{
+            CM_Get_DevNode_Registry_PropertyW, CM_Get_Parent, CM_Locate_DevNodeW,
+            CM_DRP_HARDWAREID, CM_LOCATE_DEVNODE_NORMAL, CR_SUCCESS,
+        },
         Foundation::RPC_E_CHANGED_MODE,
         Media::Audio::{self as audio, Endpoints::IAudioEndpointVolume},
         System::Com::{
@@ -27,6 +35,7 @@ use std::{
     time::Duration,
 };
 
+pub use driver::{BridgeAccess, Publisher};
 pub use layout::CablePair;
 pub use process::applications;
 
@@ -54,6 +63,46 @@ impl Drop for Apartment {
 
 fn enumerator() -> ::windows::core::Result<audio::IMMDeviceEnumerator> {
     unsafe { CoCreateInstance(&audio::MMDeviceEnumerator, None, CLSCTX_ALL) }
+}
+
+/// The software endpoint's parent is the audio adapter. Use its hardware ID,
+/// since the endpoint name can be edited and is not an identity.
+pub fn owns_endpoint(id: &DeviceId) -> bool {
+    id.host() == cpal::HostId::Wasapi && owns_endpoint_id(id.id())
+}
+
+fn owns_endpoint_id(id: &str) -> bool {
+    if id.contains('\0') {
+        return false;
+    }
+    let instance: Vec<_> = "SWD\\MMDEVAPI\\"
+        .encode_utf16()
+        .chain(id.encode_utf16())
+        .chain([0])
+        .collect();
+    let mut endpoint = 0;
+    let mut adapter = 0;
+    let mut hardware_ids = [0u16; 128];
+    let mut bytes = std::mem::size_of_val(&hardware_ids) as u32;
+    unsafe {
+        if CM_Locate_DevNodeW(&mut endpoint, PCWSTR(instance.as_ptr()), CM_LOCATE_DEVNODE_NORMAL)
+            != CR_SUCCESS
+            || CM_Get_Parent(&mut adapter, endpoint, 0) != CR_SUCCESS
+            || CM_Get_DevNode_Registry_PropertyW(
+                adapter,
+                CM_DRP_HARDWAREID,
+                None,
+                Some(hardware_ids.as_mut_ptr().cast()),
+                &mut bytes,
+                0,
+            ) != CR_SUCCESS
+        {
+            return false;
+        }
+    }
+    hardware_ids[..bytes as usize / 2]
+        .split(|&unit| unit == 0)
+        .any(|value| String::from_utf16_lossy(value).eq_ignore_ascii_case(r"ROOT\CuttlefishVirtualAudio"))
 }
 
 pub fn system_capture_available() -> bool {
@@ -140,15 +189,13 @@ pub fn device_volume(
 
 type Frames = dyn FnMut(Option<&[f32]>, Option<&mut [f32]>) + Send;
 
-enum Capture {
-    System { _stream: cpal::Stream },
-    Process { _stream: process::ProcessStream },
+enum Backend {
+    System { _stream: cpal::Stream, failure: Arc<OnceLock<String>> },
+    Process { _stream: process::ProcessStream, failure: Arc<OnceLock<String>> },
+    Bridge(driver::Stream),
 }
 
-pub struct Stream {
-    _capture: Capture,
-    failure: Arc<OnceLock<String>>,
-}
+pub struct Stream(Backend);
 
 impl Stream {
     pub fn system(
@@ -190,10 +237,7 @@ impl Stream {
             .play()
             .map_err(|e| format!("无法启动 WASAPI 系统混音。{e}"))?;
         Ok((
-            Self {
-                _capture: Capture::System { _stream: stream },
-                failure,
-            },
+            Self(Backend::System { _stream: stream, failure }),
             rate,
         ))
     }
@@ -205,16 +249,28 @@ impl Stream {
         let failure = Arc::new(OnceLock::new());
         let stream = process::ProcessStream::open(id, Box::new(callback), Arc::clone(&failure))?;
         Ok((
-            Self {
-                _capture: Capture::Process { _stream: stream },
-                failure,
-            },
+            Self(Backend::Process { _stream: stream, failure }),
             process::RATE,
         ))
     }
 
+    pub fn bridge(
+        access: &BridgeAccess,
+        id: u64,
+        input: bool,
+        channels: usize,
+        format: Format,
+        callback: impl FnMut(Option<&[f32]>, Option<&mut [f32]>) + Send + 'static,
+    ) -> Result<Self, String> {
+        let stream = access.open(id, input, channels, format, Box::new(callback))?;
+        Ok(Self(Backend::Bridge(stream)))
+    }
+
     pub fn error(&self) -> Option<String> {
-        self.failure.get().cloned()
+        match &self.0 {
+            Backend::Bridge(stream) => stream.error(),
+            Backend::System { failure, .. } | Backend::Process { failure, .. } => failure.get().cloned(),
+        }
     }
 }
 

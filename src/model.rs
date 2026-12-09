@@ -456,7 +456,7 @@ impl Model {
     fn lookup_io(&self, slot: DeviceSlot, uid: &str, apps: &[crate::virtual_audio::Application]) -> Result<DeviceChoice, String> {
         if !matches!(slot, DeviceSlot::Application) {
             if let Some(id) = virtual_io_id(uid) {
-                if !cfg!(any(target_os = "macos", target_os = "linux")) {
+                if !cfg!(any(target_os = "macos", target_os = "linux", windows)) {
                     return Err("此平台请在系统设备列表选择音频端点。".into());
                 }
                 return self.devices.iter().find(|d| d.id == id).map(DeviceChoice::virtual_device)

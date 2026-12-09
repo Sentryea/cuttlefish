@@ -89,6 +89,7 @@ export interface Telemetry {
   node_levels?: { node: NodeId; levels: Level[] }[]
   analyzers?: { node: NodeId; reading: Reading }[]
   device_statuses: DeviceStatus[]; adjustable_format: boolean
+  driver_status?: Omit<DeviceStatus, 'id'> | null
   runtime?: ProfileRuntime | null; latency?: Latency
 }
 export interface Sync { revision: number; state: Status | null; telemetry: Telemetry }

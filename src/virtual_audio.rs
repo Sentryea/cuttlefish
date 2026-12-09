@@ -1,5 +1,8 @@
 pub const RATE: u32 = 48_000;
 
+#[cfg(windows)]
+pub const WINDOWS_FORMAT_LIMIT: &str = "cuttlefish Windows 虚拟驱动仅支持双声道、48 kHz、512 帧。请手动调整设备格式。";
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
@@ -61,13 +64,15 @@ pub enum Status {
     Failed(String),
 }
 
-/// `Ready` means the manifest was processed. A device is ready if its ID has
-/// no entry in `errors`. A rejected request keeps its previous manifest entry,
-/// if one exists. A published endpoint can also fail HAL format or buffer checks.
+/// `Ready` means the driver processed the manifest. A device is ready when
+/// its ID has no error or pending system publication. A rejected request can
+/// leave its previous registration intact.
 #[derive(Clone, Debug)]
 pub struct SyncReport {
     pub status: Status,
     pub errors: Vec<(u64, String)>,
+    #[cfg(windows)]
+    pub checking: Vec<u64>,
     /// The loaded driver accepts per-device formats. HAL still checks each buffer request.
     pub adjustable_format: bool,
 }
@@ -84,7 +89,7 @@ pub fn owns_uid(uid: &str) -> bool {
         || uid.starts_with("io.soundrouter.tap.")
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 pub fn sync_report(_: &[Device]) -> SyncReport {
     SyncReport { status: Status::Unavailable, errors: Vec::new(), adjustable_format: false }
 }
@@ -93,7 +98,10 @@ pub fn sync_report(_: &[Device]) -> SyncReport {
 #[path = "../native/windows/virtual_audio.rs"]
 mod wasapi;
 #[cfg(target_os = "windows")]
-pub use wasapi::{applications, cable_pair, device_volume, system_capture_available, Stream};
+pub use wasapi::{
+    applications, cable_pair, device_volume, owns_endpoint,
+    system_capture_available, BridgeAccess, Publisher, Stream,
+};
 
 #[cfg(target_os = "linux")]
 #[path = "../native/linux/pipewire.rs"]

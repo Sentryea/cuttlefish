@@ -64,6 +64,65 @@ fn latency_budget_uses_the_live_ring_target_and_counts_sinc_lookahead_once() {
     assert!((budget.lookahead_ms - 129.0 / 48.0).abs() < 1e-9);
 }
 
+#[cfg(windows)]
+#[test]
+fn a_virtual_only_windows_plan_paces_from_one_live_bridge_not_the_wall_timer() {
+    let rate = 48_000.0;
+    let mut sources = [input_slot(rate, 2), input_slot(rate, 2)];
+    for (index, source) in sources.iter_mut().enumerate() {
+        source.ticket = index as u64 + 1;
+        source.target = Some(Target::Virtual { id: source.ticket, channels: 2, format: Format::default() });
+        let mut buffer = source.rt.as_ref().unwrap().buf.lock().unwrap();
+        buffer.observe_callback(512, Side::Source);
+        for _ in 0..512 { buffer.push(&[0.25, -0.25]); }
+    }
+    let mut clock = MixClock::default();
+    let now = Instant::now();
+    let late = sources[0].rt.take();
+    assert_eq!(clock.schedule(&sources, now, 50).1.map(|pace| pace.source), Some(1));
+    sources[0].rt = late;
+    assert_eq!(clock.schedule(&sources, now, 50).1.map(|pace| pace.source), Some(1));
+    sources[1] = Slot::default();
+    assert_eq!(clock.schedule(&sources, now, 50).1.map(|pace| pace.source), Some(0));
+    sources[1] = input_slot(rate, 2);
+    assert!(MixClock::default().schedule(&sources, now, 50).1.is_none());
+}
+
+#[cfg(windows)]
+#[test]
+fn a_capture_paced_windows_duplex_bridge_preserves_pitch_without_locking_other_devices() {
+    const RATE: u32 = 48_000;
+    let target = |id| Target::Virtual { id, channels: 2, format: Format::default() };
+    let mut capture = input_slot(f64::from(RATE), 2);
+    capture.target = Some(target(7));
+    let pace = CapturePace { source: 0, block: 512.0, rate: RATE };
+    let mut mixer = Mixer { flow: flow::Flow::at_rate(RATE), ..Default::default() };
+    for id in [7, 8] {
+        let mut monitor = input_slot(f64::from(RATE), 2);
+        monitor.target = Some(target(id));
+        let buffer = &monitor.rt.as_ref().unwrap().buf;
+        let mut samples = [0.0; 1024];
+        {
+            let mut output = buffer.lock().unwrap();
+            *output = Elastic::new(2, 1.0, f64::from(RATE));
+            for _ in 0..2048 { output.push(&[0.25, -0.25]); }
+            output.playback(&mut samples, 512, 2);
+            for _ in 0..2048 { output.push(&[0.25, -0.25]); }
+            output.steer(DRIFT_SMOOTH);
+            assert_ne!(output.drift, 0.0);
+        }
+        for clock in [Some(pace), None] {
+            mix(std::slice::from_ref(&capture), std::slice::from_ref(&monitor),
+                &Graph::default(), &mut mixer, 0, 0.0, clock);
+            let mut output = buffer.lock().unwrap();
+            let start = output.pos;
+            output.playback(&mut samples, 512, 2);
+            assert_eq!(output.pos - start == 512.0, id == 7 && clock.is_some(),
+                "device {id}, capture paced={}, drift={}", clock.is_some(), output.drift);
+        }
+    }
+}
+
 #[test]
 fn capture_clock_preserves_sample_time_and_channels_across_callbacks_and_empty_ticks() {
     let rate = 48_000.0;

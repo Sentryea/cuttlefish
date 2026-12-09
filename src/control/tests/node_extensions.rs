@@ -268,7 +268,7 @@ fn saved_plugin_graph_validates_definitions_ids_parameters_and_ports() {
 }
 
 #[test]
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 fn virtual_plugin_endpoints_trim_ports_and_reject_duplicate_direction_owners() {
     let dir = Sandbox::new();
     extensions(&dir);

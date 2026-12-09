@@ -299,7 +299,7 @@ impl Controller {
     fn devices(&self) -> Vec<Value> {
         self.model.devices.iter().map(|device| {
             let mut item = json!(device);
-            if cfg!(any(target_os = "macos", target_os = "linux")) { item["io_uid"] = device.io_uid().into(); }
+            if cfg!(any(target_os = "macos", target_os = "linux", windows)) { item["io_uid"] = device.io_uid().into(); }
             item
         }).collect()
     }
