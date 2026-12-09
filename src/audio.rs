@@ -932,6 +932,15 @@ struct Kernel {
 }
 
 impl Kernel {
+    fn for_step(step: f64) -> Arc<Self> {
+        static FULL_BAND: std::sync::OnceLock<Arc<Kernel>> = std::sync::OnceLock::new();
+        if step <= 1.0 {
+            Arc::clone(FULL_BAND.get_or_init(|| Arc::new(Kernel::new(0.5))))
+        } else {
+            Arc::new(Kernel::new(0.5 / step))
+        }
+    }
+
     /// `cutoff` is the edge of what passes, as a share of the rate the signal
     /// is read at (half of it is the most that makes sense).
     fn new(cutoff: f64) -> Self {
@@ -1001,7 +1010,7 @@ struct Elastic {
     /// The samples of every channel, twice over: the second copy lets a run
     /// of taps be read without wrapping.
     chans: Vec<Vec<f32>>,
-    kernel: Kernel,
+    kernel: Arc<Kernel>,
     writer_rate: f64,
     /// How many frames the writer has written.
     written: u64,
@@ -1045,7 +1054,7 @@ impl Elastic {
         let margin = (AHEAD + 1) as f64 + (BUFFER_HEADROOM * writer_rate).ceil();
         Self {
             chans: vec![vec![0.0; 2 * CAP]; channels],
-            kernel: Kernel::new(0.5 / step),
+            kernel: Kernel::for_step(step),
             writer_rate,
             written: 0,
             pos: BEHIND as f64,
@@ -1166,7 +1175,11 @@ impl Elastic {
             let phase = at as usize;
             let between = (at - phase as f64) as f32;
             for ch in 0..self.chans.len() {
-                let v = self.sample(ch, i as usize, phase, between);
+                let v = if at == 0.0 && self.step <= 1.0 {
+                    self.chans[ch][i as usize & (CAP - 1)]
+                } else {
+                    self.sample(ch, i as usize, phase, between)
+                };
                 self.last[ch] = v;
                 out[base + ch] = v * self.fade;
             }
@@ -1188,12 +1201,45 @@ impl Elastic {
         let from = i.wrapping_sub(BEHIND) & (CAP - 1);
         let x = &self.chans[ch][from..from + TAPS];
         let (a, b) = (self.kernel.row(phase), self.kernel.row(phase + 1));
-        let (mut low, mut high) = (0.0f32, 0.0f32);
-        for ((v, a), b) in x.iter().zip(a).zip(b) {
-            low += v * a;
-            high += v * b;
-        }
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        let (low, high) = sinc_dot_products(x, a, b);
+        #[cfg(not(all(windows, target_arch = "x86_64")))]
+        let (low, high) = {
+            let (mut low, mut high) = (0.0f32, 0.0f32);
+            for ((v, a), b) in x.iter().zip(a).zip(b) {
+                low += v * a;
+                high += v * b;
+            }
+            (low, high)
+        };
         low + (high - low) * between
+    }
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn sinc_dot_products(samples: &[f32], first: &[f32], second: &[f32]) -> (f32, f32) {
+    use std::arch::x86_64::{_mm_add_ps, _mm_loadu_ps, _mm_mul_ps, _mm_setzero_ps, _mm_storeu_ps};
+
+    // The window and both rows contain exactly TAPS samples.
+    const { assert!(TAPS % 4 == 0); }
+    // SAFETY: x86-64 guarantees SSE, and each unaligned load reads a four-float chunk.
+    unsafe {
+        let (mut low, mut high) = (_mm_setzero_ps(), _mm_setzero_ps());
+        for ((samples, first), second) in samples
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(first.as_chunks::<4>().0)
+            .zip(second.as_chunks::<4>().0)
+        {
+            let sample = _mm_loadu_ps(samples.as_ptr());
+            low = _mm_add_ps(low, _mm_mul_ps(sample, _mm_loadu_ps(first.as_ptr())));
+            high = _mm_add_ps(high, _mm_mul_ps(sample, _mm_loadu_ps(second.as_ptr())));
+        }
+        let (mut first_sums, mut second_sums) = ([0.0; 4], [0.0; 4]);
+        _mm_storeu_ps(first_sums.as_mut_ptr(), low);
+        _mm_storeu_ps(second_sums.as_mut_ptr(), high);
+        (first_sums.iter().sum(), second_sums.iter().sum())
     }
 }
 

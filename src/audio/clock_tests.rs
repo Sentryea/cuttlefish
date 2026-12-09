@@ -21,6 +21,28 @@ fn input_slot(rate: f64, channels: usize) -> Slot {
 }
 
 #[test]
+fn aligned_full_band_reads_are_exact_but_downsampling_still_filters() {
+    assert!(Arc::ptr_eq(&Kernel::for_step(1.0), &Kernel::for_step(0.5)));
+    for step in [1.0, 2.0] {
+        let mut buffer = Elastic::new(2, step, 48_000.0);
+        for index in 0..2048 {
+            let sample = if index % 2 == 0 { 0.75 } else { -0.75 };
+            buffer.push(&[sample, -sample]);
+        }
+        buffer.starved = false;
+        buffer.fade = 1.0;
+        buffer.pos = 1024.0;
+        let mut out = [0.0; 4];
+        buffer.read(&mut out, 2, 2);
+        if step == 1.0 {
+            assert_eq!(out, [0.75, -0.75, -0.75, 0.75]);
+        } else {
+            assert!(out.iter().all(|sample| sample.abs() < 0.001));
+        }
+    }
+}
+
+#[test]
 fn latency_budget_uses_the_live_ring_target_and_counts_sinc_lookahead_once() {
     let mut input = Elastic::new(2,48_000.0 / f64::from(ENGINE_RATE),48_000.0);
     assert!(input.latency().is_none(),"an unobserved callback has no invented size");
