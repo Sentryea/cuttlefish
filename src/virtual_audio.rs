@@ -99,7 +99,7 @@ pub fn sync_report(_: &[Device]) -> SyncReport {
 mod wasapi;
 #[cfg(target_os = "windows")]
 pub use wasapi::{
-    applications, cable_pair, device_volume, owns_endpoint,
+    applications, device_volume, owns_endpoint,
     system_capture_available, BridgeAccess, Publisher, Stream,
 };
 

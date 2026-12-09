@@ -145,7 +145,6 @@ export type EngineRequest =
   | EditRequest
   | { op: 'status' | 'io.list' | 'plugins.list' | 'plugins.scan' }
   | { op: 'plugins.probe'; plugin_id: string }
-  | { op: 'device.cable' }
   | { op: 'device.volume'; id: number; node: NodeId; volume?: number }
   | { op: 'effect.parameters'; id: number; node: NodeId }
   | { op: 'sync'; revision?: number; profile_id?: number }
@@ -162,7 +161,6 @@ type OpResult<Op extends EngineRequest['op']> = Op extends 'sync' ? Sync
   : Op extends 'backup.create' ? { path: string; status: BackupStatus }
   : Op extends 'backup.inspect' ? BackupPreview
   : Op extends 'io.list' ? IODevices
-  : Op extends 'device.cable' ? { pair: { render_uid: string; capture_uid: string } | null }
   : Op extends 'device.volume' ? { value: number | null; writable: boolean }
   : Op extends 'effect.parameters' ? { busy: boolean; parameters: PluginParameter[] }
   : Op extends 'plugins.list' | 'plugins.scan' | 'plugins.probe' ? PluginLibrary

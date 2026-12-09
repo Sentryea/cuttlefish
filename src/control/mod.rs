@@ -119,8 +119,6 @@ impl Controller {
                     "telemetry":view::telemetry(profile,&self.model.devices,&snapshot,self.publish)}),
                 );
             }
-            #[cfg(windows)]
-            "device.cable" => return Ok(json!({"pair": virtual_audio::cable_pair()?})),
             "io.list" => {
                 self.model.available_sources = audio::input_devices();
                 self.model.available_monitors = audio::output_devices();

@@ -27,7 +27,7 @@ use ::windows::{
     },
 };
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use cpal::{DeviceDirection, DeviceId, ErrorKind, FromSample, Sample, SampleFormat, SizedSample};
+use cpal::{DeviceId, ErrorKind, FromSample, Sample, SampleFormat, SizedSample};
 use std::{
     marker::PhantomData,
     rc::Rc,
@@ -36,7 +36,6 @@ use std::{
 };
 
 pub use driver::{BridgeAccess, Publisher};
-pub use layout::CablePair;
 pub use process::applications;
 
 /// Balance successful COM initialization on the calling thread. An existing STA can enumerate endpoints too.
@@ -114,22 +113,6 @@ pub fn system_capture_available() -> bool {
             devices.GetDefaultAudioEndpoint(audio::eRender, audio::eConsole)
         })
         .is_ok()
-}
-
-pub fn cable_pair() -> Result<Option<CablePair>, String> {
-    let mut scan = layout::CableScan::default();
-    for device in cpal::default_host().devices().map_err(|e| e.to_string())? {
-        let (Ok(desc), Ok(uid)) = (device.description(), device.id()) else {
-            continue;
-        };
-        let direction = match desc.direction() {
-            DeviceDirection::Input => layout::Direction::Capture,
-            DeviceDirection::Output => layout::Direction::Render,
-            _ => continue,
-        };
-        scan.endpoint(direction, uid.to_string(), desc.name(), desc.driver());
-    }
-    scan.pair()
 }
 
 pub fn device_volume(

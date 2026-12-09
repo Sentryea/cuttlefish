@@ -3,7 +3,7 @@ import { t } from './i18n'
 import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from 'react'
 import { Check, ChevronDown, X } from 'lucide-react'
 import type { DeviceStatus, Status } from './protocol'
-import { isMac } from './platform'
+import { isMac, isWindows } from './platform'
 import { ChoiceHost, ChoiceSelect } from './ChoiceSelect'
 export { isMac } from './platform'
 export const EditError = createContext('')
@@ -48,7 +48,7 @@ export function Notice({ message, close }: { message: string; close?: () => void
 }
 export function DeviceBadge({ value, publish }: { value?: DeviceStatus; publish: boolean }) {
   const status = value?.status
-  const label = !publish ? t("未发布到系统") : status === 'ready' ? t("系统可用") : status === 'disabled' ? t("已关闭") : status === 'checking' ? t("正在发布") : status === 'unavailable' ? (isMac ? t("驱动未加载") : t("此平台暂不支持")) : status === 'failed' ? t("设置未生效") : t("等待读取")
+  const label = !publish ? t("未发布到系统") : status === 'ready' ? t("系统可用") : status === 'disabled' ? t("已关闭") : status === 'checking' ? t("正在发布") : status === 'unavailable' ? (isMac || isWindows ? t("驱动未加载") : t("PipeWire 不可用")) : status === 'failed' ? t("设置未生效") : t("等待读取")
   return <span className="device-status"><i className={`status-dot ${publish && status === 'ready' ? 'live' : publish && (status === 'failed' || status === 'unavailable') ? 'checking' : ''}`} />{label}</span>
 }
 
