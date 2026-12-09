@@ -38,6 +38,14 @@ fn main() {
     }
     #[cfg(feature = "desktop")]
     tauri_build::build();
+    #[cfg(all(windows, feature = "windows-cli", not(feature = "desktop")))]
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        tauri_winres::WindowsResource::new()
+            .set("FileDescription", "cuttlefish CLI")
+            .set("OriginalFilename", "cuttlefish-cli.exe")
+            .compile()
+            .expect("could not compile the Windows CLI version resource");
+    }
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
         println!("cargo:rerun-if-changed=native/macos/core_audio.m");
         println!("cargo:rerun-if-changed=native/macos/core_audio.h");

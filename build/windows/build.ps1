@@ -6,17 +6,26 @@ try {
     if ($LASTEXITCODE) { exit $LASTEXITCODE }
     npm.cmd run build --prefix web
     if ($LASTEXITCODE) { exit $LASTEXITCODE }
-    cargo build --release --locked --features bundled-ui
-    if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
     $target = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { 'target' }
-    $binary = Join-Path $target 'release/cuttlefish.exe'
-    $version = node build/release-version.mjs $binary
+    $desktop = Join-Path $target 'release/cuttlefish.exe'
+    $cli = Join-Path $target 'release/cuttlefish-cli.exe'
+    cargo build --release --locked --no-default-features --features windows-cli
     if ($LASTEXITCODE) { exit $LASTEXITCODE }
-    $productVersion = (Get-Item -LiteralPath $binary).VersionInfo.ProductVersion
-    if ($productVersion -cne $version) { throw "Expected Windows ProductVersion $version, got $productVersion" }
+    Copy-Item -LiteralPath $desktop -Destination $cli
+    cargo build --release --locked --features windows-desktop
+    if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
+    $version = node build/release-version.mjs $cli
+    if ($LASTEXITCODE) { exit $LASTEXITCODE }
+    foreach ($binary in $desktop, $cli) {
+        $productVersion = (Get-Item -LiteralPath $binary).VersionInfo.ProductVersion
+        if ($productVersion -cne $version) { throw "Expected Windows ProductVersion $version, got $productVersion in $binary" }
+    }
     $output = New-Item -ItemType Directory -Force -Path "dist/$version/windows"
-    Copy-Item -LiteralPath $binary -Destination $output.FullName
-    Write-Output (Join-Path $output.FullName 'cuttlefish.exe')
+    foreach ($binary in $desktop, $cli) {
+        Copy-Item -LiteralPath $binary -Destination $output.FullName -PassThru | Select-Object -ExpandProperty FullName
+    }
 } finally {
     Pop-Location
 }

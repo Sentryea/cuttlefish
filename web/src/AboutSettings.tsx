@@ -10,7 +10,7 @@ import type { Status } from './protocol'
 import { SettingGroup, SettingRow } from './SettingRows'
 import { clipboard } from './clipboard'
 
-interface DesktopInfo { version: string; platform: string; arch: string; executable: string; config_path: string; config_dir: string; recordings_dir: string; bundle_id: string }
+interface DesktopInfo { version: string; platform: string; arch: string; executable: string; cli_executable: string; config_path: string; config_dir: string; recordings_dir: string; bundle_id: string }
 type NoticeItem = { name: string; text: string }
 const platforms: Record<string,string> = { macos: 'macOS', windows: 'Windows', linux: 'Linux' }
 
@@ -38,7 +38,7 @@ export function AboutSettings({ state, available, disconnected }: { state: Statu
   const locked = working || !available
   const supportText = info ? [`cuttlefish ${info.version}`,`${platforms[info.platform] || info.platform} ${info.arch}`,t("引擎 {value}", { value: disconnected ? t("未连接") : state ? t("PID {pid} · 修订 {revision}", { pid: state.pid, revision: state.revision }) : t("连接中") }),t("配置 {value}", { value: state?.config_path || info.config_dir }),t("程序 {executable}", { executable: info.executable })].join('\n') : ''
   const quote = (value: string) => info?.platform === 'windows' ? `'${value.replaceAll("'", "''")}'` : `'${value.replaceAll("'", "'\\''")}'`
-  const cli = info ? `${info.platform === 'windows' ? '& ' : ''}${quote(info.executable)} --config ${quote(info.config_path)}${state?.publish === false ? ' --no-virtual-devices' : ''} status --json` : ''
+  const cli = info ? `${info.platform === 'windows' ? '& ' : ''}${quote(info.cli_executable)} --config ${quote(info.config_path)}${state?.publish === false ? ' --no-virtual-devices' : ''} status --json` : ''
   const pathRow = (title: string, path: string | undefined, location: string) => <SettingRow title={title}><div className="setting-path-value"><code title={path}>{path || '—'}</code><div className="setting-actions"><button className="icon-button" aria-label={t("复制{title}", { title })} title={t("复制{title}", { title })} disabled={locked || !path} onClick={() => path && copy(path, title)}>{copied === title ? <Check size={15} /> : <Copy size={14} />}</button><button className="button" disabled={locked || !path} onClick={() => open(location)}><FolderOpen size={14} />{t("打开")}</button></div></div></SettingRow>
   return <>
     <div className="settings-about-brand"><Cuttlefish mode={disconnected ? 'disconnected' : state?.profiles.some(p => p.enabled) ? 'running' : 'idle'} /><div><strong>cuttlefish</strong><p>{t("本机音频接线台")}</p></div><button className="button" disabled={locked || !info} onClick={() => copy(supportText, t("版本信息"))}>{copied === t("版本信息") ? <Check size={14} /> : <Copy size={14} />}{copied === t("版本信息") ? t("已复制") : t("复制版本信息")}</button></div>

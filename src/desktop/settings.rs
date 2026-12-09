@@ -21,11 +21,16 @@ fn recordings() -> Result<PathBuf, String> {
 fn info(state: &Shell) -> Result<Value, String> {
     let store = store(state)?;
     let executable = std::env::current_exe().map_err(|e| e.to_string())?;
+    #[cfg(all(windows, feature = "windows-desktop"))]
+    let cli = executable.with_file_name("cuttlefish-cli.exe");
+    #[cfg(not(all(windows, feature = "windows-desktop")))]
+    let cli = &executable;
     Ok(json!({
         "version": env!("CUTTLEFISH_PRODUCT_VERSION"),
         "platform": std::env::consts::OS,
         "arch": std::env::consts::ARCH,
         "executable": executable,
+        "cli_executable": cli,
         "config_path": store,
         "config_dir": store.parent(),
         "default_config_dir": crate::config::directory()?,

@@ -6,7 +6,7 @@
 
 保留 Rust 路由、DSP、VST3 和系统音频实现。桌面采用 Tauri 2 与系统 WebView，前端以 React 和 React Flow 实现方案画布及多通道端口。普通用户双击应用即可启动或连接本机引擎。
 
-CLI 与引擎共用一个命令入口：Windows 为 `cuttlefish.exe`，macOS 和 Linux 为各平台的 `cuttlefish`。`engine serve` 前台运行引擎，`profile start <ID>` 启动指定方案，`status --json` 只读取正在运行的引擎。独立引擎拥有设备流、运行状态和存档写入；客户端经本机连接提交命令和订阅状态。原生音频样本留在引擎内，界面接收降采样后的波形和统计。
+Windows 的命令行入口为 `cuttlefish-cli.exe`，macOS 和 Linux 使用各平台的 `cuttlefish`。`engine serve` 前台运行引擎，`profile start <ID>` 启动指定方案，`status --json` 只读取正在运行的引擎。独立引擎拥有设备流、运行状态和存档写入；客户端经本机连接提交命令和订阅状态。原生音频样本留在引擎内，界面接收降采样后的波形和统计。
 
 同一设备绑定的方案仍共享一个运行位置；编辑其他方案不会启动音频。迁移保留 V2 存档、设备 UID、声道意义和 `--config`、`--no-virtual-devices` 等既有使用方式。不同平台的虚拟设备仍按 [平台路线](platforms.md) 接入。
 

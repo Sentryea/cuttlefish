@@ -128,6 +128,27 @@ fn failed_start_reports_the_store_error_and_releases_the_lock() {
     );
 }
 
+#[cfg(windows)]
+#[test]
+fn background_engine_releases_redirected_cli_output_while_remaining_available() {
+    let session = Session::new("redirected output 捕获");
+    let mut command = session.command();
+    let (send, receive) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = send.send(
+            command
+                .args(["engine", "start", "--json"])
+                .output()
+                .unwrap(),
+        );
+    });
+    let output = receive
+        .recv_timeout(Duration::from_secs(5))
+        .expect("background engine kept the launcher's redirected stdout/stderr open");
+    let started = state(output);
+    assert_eq!(session.json(&["status", "--json"])["pid"], started["pid"]);
+}
+
 #[test]
 fn a_large_reply_stays_complete_while_another_client_is_subscribed() {
     let session = Session::new("large");

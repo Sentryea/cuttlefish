@@ -1,4 +1,6 @@
-//! One executable: double-click to open the desktop or invoke a headless command.
+//! Shared entry point for the desktop, CLI and background engine.
+#![cfg_attr(all(windows, feature = "windows-desktop"), windows_subsystem = "windows")]
+
 mod analysis;
 mod audio;
 mod config;
@@ -23,25 +25,33 @@ mod virtual_audio;
 use serde_json::{json, Value};
 use std::{ffi::OsString, path::PathBuf};
 
-const HELP: &str = "cuttlefish
+const WINDOWS_CLI: bool = cfg!(all(windows, feature = "windows-cli", not(feature = "desktop")));
 
-  cuttlefish                       打开桌面，连接或启动本机引擎
-  cuttlefish engine serve          前台运行引擎
-  cuttlefish engine start          在后台启动或连接引擎
-  cuttlefish engine stop           保存停止状态、释放设备并退出引擎
-  cuttlefish status [--json]       查看正在运行的引擎和方案
-  cuttlefish watch                 持续输出状态和电平；Ctrl-C 断开订阅
-  cuttlefish profile start|stop ID 启动或停止指定方案
-  cuttlefish io list               列出可用音频输入、输出与应用
-  cuttlefish plugins list          查看插件库
-  cuttlefish request <JSON>        发送本地协议命令
+fn print_help() {
+    let command = if WINDOWS_CLI { "cuttlefish-cli" } else { "cuttlefish" };
+    println!("{command}\n");
+    #[cfg(feature = "desktop")]
+    println!("  {command}                       打开桌面，连接或启动本机引擎");
+    println!(
+        "  {command} engine serve          前台运行引擎
+  {command} engine start          在后台启动或连接引擎
+  {command} engine stop           保存停止状态、释放设备并退出引擎
+  {command} status [--json]       查看正在运行的引擎和方案
+  {command} watch                 持续输出状态和电平（Ctrl-C 断开订阅）
+  {command} profile start|stop ID 启动或停止指定方案
+  {command} io list               列出可用音频输入、输出与应用
+  {command} plugins list          查看插件库
+  {command} request <JSON>        发送本地协议命令
 
   --config <Boards.ron>             使用指定存档，可放在命令前后
                                     默认：~/.config/cuttlefish/Boards.ron
                                     绝对 XDG_CONFIG_HOME 可替换 ~/.config
-  --no-virtual-devices              不发布系统端点
-  --screenshot <file.png>           从存档生成只读画布截图
-  --selftest                        输出接线规则自检";
+  --no-virtual-devices              不发布系统端点"
+    );
+    #[cfg(feature = "desktop")]
+    println!("  --screenshot <file.png>           从存档生成只读画布截图");
+    println!("  --selftest                        输出接线规则自检");
+}
 
 fn run(args: impl IntoIterator<Item = OsString>) -> Result<(), String> {
     let mut args = args.into_iter();
@@ -79,7 +89,7 @@ fn run(args: impl IntoIterator<Item = OsString>) -> Result<(), String> {
                 return Ok(());
             }
             "--help" | "-h" | "help" => {
-                println!("{HELP}");
+                print_help();
                 return Ok(());
             }
             "--version" | "-V" => {
@@ -101,21 +111,42 @@ fn run(args: impl IntoIterator<Item = OsString>) -> Result<(), String> {
         println!("cuttlefish-probe:{result}");
         return Ok(());
     }
-    let store = match file {
-        Some(path) => path,
-        None => config::path()?,
-    };
+    if WINDOWS_CLI {
+        if screenshot.is_some() {
+            return Err("请用 cuttlefish.exe 生成画布截图。".into());
+        }
+        if words.is_empty() {
+            print_help();
+            return Ok(());
+        }
+    }
+    let store = file.map_or_else(config::path, Ok);
     if words.is_empty() {
         #[cfg(feature = "desktop")]
         {
-            return desktop::run(&store, publish, screenshot);
+            #[cfg(all(windows, feature = "windows-desktop"))]
+            let interactive = screenshot.is_none();
+            let result = store.and_then(|path| desktop::run(&path, publish, screenshot));
+            #[cfg(all(windows, feature = "windows-desktop"))]
+            if interactive {
+                if let Err(error) = &result {
+                    rfd::MessageDialog::new()
+                        .set_title("cuttlefish")
+                        .set_description(error)
+                        .set_level(rfd::MessageLevel::Error)
+                        .show();
+                }
+            }
+            return result;
         }
         #[cfg(not(feature = "desktop"))]
         {
+            store?;
             let _ = screenshot;
             return Err("此构建仅含 CLI。使用 --help 查看命令。".into());
         }
     }
+    let store = store?;
     if screenshot.is_some() {
         return Err("--screenshot 只能用于桌面入口。".into());
     }

@@ -13,6 +13,8 @@ ProductVersion = "0.1.0000"
 default = ["desktop"]
 desktop = ["dep:tauri", "dep:tauri-build", "dep:base64", "dep:tauri-plugin-global-shortcut", "dep:tauri-plugin-clipboard-manager", "dep:rfd", "dep:sha2", "windows/Win32_UI_Shell", "windows/Win32_UI_WindowsAndMessaging", "windows/Win32_Security_WinTrust", "windows/Win32_Security_Cryptography_Catalog", "windows/Win32_System_SystemInformation"]
 bundled-ui = ["desktop", "tauri/custom-protocol"]
+windows-desktop = ["bundled-ui"]
+windows-cli = ["dep:tauri-winres"]
 
 [dependencies]
 tauri = { version = "2", optional = true }
@@ -56,6 +58,9 @@ objc2 = "0.6"
 cc = "1"
 toml = { version = "1", default-features = false, features = ["parse", "serde"] }
 tauri-build = { version = "2", optional = true, default-features = false, features = ["config-json"] }
+
+[target.'cfg(windows)'.build-dependencies]
+tauri-winres = { version = "0.3.7", optional = true }
 
 [profile.dev]
 opt-level = 1

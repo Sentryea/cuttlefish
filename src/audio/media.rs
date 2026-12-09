@@ -114,6 +114,15 @@ fn tool(name: &str) -> Command {
             }
         }
     }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        use windows::Win32::System::Threading::CREATE_NO_WINDOW;
+        let mut command = Command::new(name);
+        command.creation_flags(CREATE_NO_WINDOW.0);
+        command
+    }
+    #[cfg(not(windows))]
     Command::new(name)
 }
 
