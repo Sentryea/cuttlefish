@@ -201,6 +201,11 @@ fn next_tick(deadline: &mut Instant, interval: Duration) {
     *deadline += interval;
     let now = Instant::now();
     if *deadline > now {
+        // Windows parking uses the coarse system timer and can turn the 2 ms
+        // receive clock into ~8 ms callbacks. sleep uses a high-resolution timer.
+        #[cfg(windows)]
+        thread::sleep(*deadline - now);
+        #[cfg(not(windows))]
         thread::park_timeout(*deadline - now);
     } else if now - *deadline > interval {
         *deadline = now;

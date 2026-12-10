@@ -24,6 +24,8 @@
 
 运行节点时调用 `network::try_open(&settings, direction, on_frames)`，成功返回 `(Stream, channels, sample_rate)`。接收回调得到 `Some(&[f32]), None`，发送回调得到 `None, Some(&mut [f32])`，均为交错声道。工作线程持有非阻塞 UDP socket，在回调外完成编解码。绑定失败和配置错误由 `try_open` 返回，运行时错误由 `Stream::error()` 提供。释放 `Stream` 会回收线程并释放端口。编解码器使用纯 Rust 依赖 `opus1`，当前锁定版本 0.3.0，构建需要 Rust 1.98 或更新版本。
 
+网络线程按绝对截止时间推进。在 Windows 使用 Rust 的高分辨率 `thread::sleep`，避免 `park_timeout` 的系统粗粒度计时拉长接收回调；其他平台保留 `park_timeout`。调度落后超过一个周期时重新定拍，不突发补发延迟数据。这项改动不改变封包时长、起播余量或设备缓冲，也不构成端到端低延迟保证。
+
 ## 封包与播放
 
 - 发送使用 Splitwave direct-IP v2。前 9 字节依次是 `0x82`、格式、零基声道、16 位大端序号和 32 位大端采样率。格式 `0` 和 `1` 的负载分别为单声道小端 float32、int16 PCM，每包最多 1200 字节。
