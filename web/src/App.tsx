@@ -11,7 +11,8 @@ import { clipboard } from './clipboard'
 import { Dialog, EditError, Notice } from './controls'
 import { activeProfile, desktop, useEngine } from './engine'
 import { useDesktop } from './desktop'
-import { isMac } from './platform'
+import { isMac, isWindows } from './platform'
+import { WindowControls } from './WindowControls'
 import { Profiles, type CanvasMemory } from './Profiles'
 import type { Selected } from './graph'
 import { Devices } from './Devices'
@@ -94,18 +95,20 @@ export default function App() {
   }
   const shellStyle = { '--side': `${sideWidth}px` } as CSSProperties
   const selectPlugin = (kind: PluginKind) => { setPluginKind(kind); nav('plugins') }
-  return <AppContextMenu onSettings={() => { setPage('settings'); setSettingsExpanded(true) }} report={e.setIssue} clipboard={clipboard}><div ref={shell} className={`shell ${side ? 'side-layout' : 'top-layout'} ${isMac ? 'mac' : ''} ${lifecycle.preview ? 'preview' : ''}`} data-page={page} style={shellStyle}>
+  const windowsChrome = desktop && isWindows && !lifecycle.preview
+  return <AppContextMenu onSettings={() => { setPage('settings'); setSettingsExpanded(true) }} report={e.setIssue} clipboard={clipboard}><div ref={shell} className={`shell ${side ? 'side-layout' : 'top-layout'} ${isMac ? 'mac' : ''} ${windowsChrome ? 'windows-chrome' : ''} ${lifecycle.preview ? 'preview' : ''}`} data-page={page} style={shellStyle}>
     <div className="sidebar-surface" aria-hidden="true" />
     <div className="brand-bar" data-tauri-drag-region><button data-layout-motion="layout-toggle" className="icon-button" aria-label={t("切换导航布局")} title={side ? t("使用顶部导航") : t("使用侧栏导航")} onClick={() => appearance.change({ layout: side ? 'top' : 'side' })}>{side ? <PanelLeft size={16} /> : <PanelTop size={16} />}</button><div data-layout-motion="brand" className="brand" data-tauri-drag-region><Cuttlefish mode={mode} peak={peak} /><strong>cuttlefish</strong></div></div>
     <nav className="navigation" data-tauri-drag-region aria-label={t("主导航")}>{pages.map(([id,label,Icon]) => {
       const item = <button key={id} data-layout-motion={`nav-${id}`} className={`nav-item ${id === page ? 'current' : ''}`} aria-current={id === page ? 'page' : undefined} aria-expanded={id === 'plugins' && side ? pluginsExpanded : undefined} aria-controls={id === 'plugins' && side ? 'plugin-sections-side' : undefined} onClick={() => { if (id === 'plugins') setPluginsExpanded(side && page === 'plugins' ? !pluginsExpanded : true); nav(id) }}><Icon size={16} /><span>{t(label)}</span>{id === 'plugins' && side && <ChevronDown size={13} className="nav-chevron" />}</button>
       return id === 'plugins' ? <div className="nav-group" key={id}>{item}{side && <div id="plugin-sections-side" className="nav-disclosure" data-expanded={pluginsExpanded} inert={!pluginsExpanded} aria-hidden={!pluginsExpanded}><div className="nav-disclosure-inner"><PluginSections side kind={pluginKind} selected={page === 'plugins'} select={selectPlugin} /></div></div>}</div> : item
     })}</nav>
-    <div className="side-foot">{settings}{status}</div>
+    <div className="side-foot" data-tauri-drag-region={windowsChrome && !side ? 'true' : undefined}>{settings}{status}</div>
     <div className="sidebar-resizer" role="separator" aria-label={t("调整侧栏宽度")} aria-orientation="vertical" aria-valuemin={minimumSideWidth} aria-valuemax={340} aria-valuenow={sideWidth} tabIndex={side ? 0 : -1}
       onPointerDown={beginResize} onPointerMove={moveResize} onPointerUp={endResize} onPointerCancel={endResize} onKeyDown={event => { if (event.key === 'ArrowLeft') appearance.setSideWidth(Math.max(minimumSideWidth, sideWidth - 10)); if (event.key === 'ArrowRight') appearance.setSideWidth(Math.min(340, sideWidth + 10)) }} />
     {side ? <header className="titlebar" data-tauri-drag-region><div className="breadcrumb" data-tauri-drag-region><PageIcon size={14} aria-hidden="true" /><h1>{t(title)}</h1>{page === 'plugins' && <><ChevronRight size={12} /><span>{t(pluginFormats[pluginKind])}</span></>}{page === 'settings' && <><ChevronRight size={12} /><span>{settingsQuery.trim() ? t("搜索结果") : t(settingsSections[settingsKind].label)}</span></>}</div>{page === 'settings' && <SettingsSearch query={settingsQuery} change={setSettingsQuery} />}</header>
       : page === 'plugins' && <div className="plugin-subbar"><PluginSections side={false} kind={pluginKind} selected select={selectPlugin} /></div>}
+    {windowsChrome && <WindowControls report={e.setIssue} />}
     {!side && page === 'settings' && <div className="plugin-subbar settings-subbar"><SettingsSections side={false} kind={settingsKind} selected select={selectSettings} /><SettingsSearch query={settingsQuery} change={setSettingsQuery} /></div>}
     <main data-layout-motion="content" className="main-content"><EditError.Provider value={e.issue}>
       {e.disconnected && e.state && <div className="connection-warning" role="alert"><span>{localizeMessage(e.disconnected)}</span><button className="button" disabled={e.connecting} onClick={() => void e.reconnect()}>{t("重新连接")}</button></div>}

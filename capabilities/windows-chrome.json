@@ -1,0 +1,12 @@
+{
+  "identifier": "windows-chrome",
+  "description": "Controls for the integrated Windows title bar.",
+  "platforms": ["windows"],
+  "windows": ["main"],
+  "permissions": [
+    "core:window:allow-minimize",
+    "core:window:allow-is-maximized",
+    "core:window:allow-internal-toggle-maximize",
+    "core:window:allow-close"
+  ]
+}

@@ -342,6 +342,10 @@ pub fn run(store: &Path, publish: bool, shot: Option<PathBuf>) -> Result<(), Str
                 Err(error) => (None, Some(error)),
             };
             let mut builder = WebviewWindowBuilder::from_config(app, config)?;
+            #[cfg(windows)]
+            if !preview {
+                builder = builder.decorations(false);
+            }
             if !preview && error.is_none() {
                 builder = builder.incognito(settings::webview_is_incognito(&preferences_store)?);
                 if let Some(path) = settings::webview_data_directory(&preferences_store)? {

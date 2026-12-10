@@ -87,6 +87,16 @@ h1,h2,h3,p { margin:0; } h1 { font-size:calc(24px * var(--text-scale)); font-wei
 .plugin-subbar { grid-area:2/1/3/4; display:flex; align-items:center; padding:0 16px; z-index:3; }
 .top-layout .side-foot { grid-area:1/3; padding:0 16px 0 8px; display:flex; gap:10px; align-items:center; flex-flow:row-reverse; border:0; border-bottom:1px solid var(--hair); }
 .top-layout .side-foot .engine-line { margin:0; } .top-layout .settings-button { width:30px; justify-content:center; padding:0; } .top-layout .settings-button span { display:none; }
+.windows-chrome { --caption-button:42px; --caption-width:calc(3 * var(--caption-button)); }
+.windows-chrome.side-layout .titlebar { padding-right:calc(var(--caption-width) + 16px); }
+.windows-chrome.top-layout .side-foot { padding-right:calc(var(--caption-width) + 10px); }
+.window-controls { position:absolute; inset:0 0 auto auto; z-index:4; height:var(--bar); display:flex; }
+.window-controls button { display:grid; place-items:center; width:var(--caption-button); color:var(--secondary); }
+.window-controls button:hover { background:var(--pill); color:var(--fg); }
+.window-controls button:active { background:var(--line); }
+.window-controls button:focus-visible { outline-offset:-3px; }
+.window-controls .window-close:hover { background:#c42b1c; color:white; }
+.window-controls .window-close:active { background:#a32317; color:white; }
 .main-content { grid-area:2/2/5/3; min-width:0; min-height:0; display:flex; flex-direction:column; position:relative; overflow:hidden; z-index:1; background:var(--bg); }
 .top-layout .main-content { grid-area:3/1/4/4; }
 .button,.icon-button,.view-controls button { display:inline-flex; align-items:center; justify-content:center; gap:6px; border-radius:6px; transition:background .14s var(--ease),color .14s var(--ease); }
