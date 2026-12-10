@@ -6,7 +6,7 @@
 
 ## 默认目录、最近片段与分段录制
 
-新录音节点默认使用系统音乐目录下的 `cuttlefish/records/recording.wav`，这台 Mac 对应 `/Users/scy/Music/cuttlefish/records/recording.wav`。首次添加时创建应用的录音目录。可修改完整路径；其他目录需要事先存在。`io.list.media.recording_directory` 返回引擎解析出的目录。
+新录音节点默认使用系统音乐目录下的 `cuttlefish/records/recording.wav`，例如 Mac 上的 `~/Music/cuttlefish/records/recording.wav`。首次添加时创建应用的录音目录。可修改完整路径；其他目录需要事先存在。`io.list.media.recording_directory` 返回当前引擎实际使用的目录。
 
 新节点默认开启 **文件名加入时间戳**。例如前缀 `recording.wav` 会生成 `recording_2026-12-07_14-30-00.123+0800.wav`，时间表示本次开始收录的本地时间，并包含时区。再次启停会生成新文件，重名时增加后缀。旧节点继续使用原来的固定文件名与追加设置。
 
@@ -18,7 +18,7 @@
 
 `recorder.add` / `recorder.path` 接受 `timestamped: true` 和 `policy: {mode: "complete" | "recent" | "segmented", seconds: 30}`。旧存档缺省为完整录制、固定文件名。省略这些字段的 `recorder.path` 保留原值。追加录音只用于完整录制且关闭时间戳的 WAV / AIFF。
 
-在 **设置 → 录音快捷键** 配置独立的开始键、停止键。它们是系统全局快捷键，窗口最小化或红钮关闭后仍可操作当前选中方案的全部录音节点。开始键会同时准备这些节点并运行方案；停止键只停录音，其他路由继续。快捷键默认留空，按住不会重复触发；注册冲突会显示错误并恢复原设置。配置保存在当前 `--config` 同目录的 `recording-shortcuts.json`。
+在 **设置 → 快捷键 → 录音快捷键** 配置独立的开始键、停止键。它们是系统全局快捷键，窗口最小化或 macOS 红钮隐藏窗口后仍可操作当前选中方案的全部录音节点。开始键会同时准备这些节点并运行方案；停止键只停录音，其他路由继续。快捷键默认留空，按住不会重复触发；注册冲突会显示错误并恢复原设置。配置保存在当前存档同目录的 `recording-shortcuts.json`。
 
 对应的引擎事务为 `recording.start` / `recording.stop`，接受方案 `id` 与 `expected_revision`。开始前先校验全部录音目标，失败时不部分启用；保存成功后才改变运行状态。前一段正在封尾时需要等待结束。节点仍可分别控制，快捷键的开始和停止不进入接线撤销历史。
 

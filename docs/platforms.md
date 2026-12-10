@@ -4,15 +4,16 @@
 
 | 平台 | 当前范围 | 下一步和发布门槛 |
 | --- | --- | --- |
-| macOS | Core Audio 实体 I/O、14.4+ 系统与应用 CATap、应用图标、HAL 虚拟端点和系统设备音量。设备页打开应用内附的 HAL 安装／卸载包。VST3、CLAP、AUv2 DSP 与参数保存。 | 本机 arm64 已验收；Intel、睡眠唤醒和系统权限仍需对应实机覆盖。公开分发需 Developer ID 签名与公证。 |
+| macOS | Core Audio 实体 I/O、14.4+ 系统与应用 CATap、应用图标、系统设备音量；VST3、CLAP、AUv2。虚拟设备页安装、更新或卸载 `cuttlefish.driver`，保留旧端点 UID。 | Apple Silicon 已有音频和桌面[实测记录](VERIFICATION.md)。改名后的包单独做升级验收；Intel、睡眠唤醒和系统权限需对应实机覆盖。公开分发需 Developer ID 签名与公证。 |
 | Linux | PipeWire 系统／应用捕获、可命名虚拟双向端点、用户级发布开关、热重连；CLAP 与 VST3 原生宿主。实体 I/O 由 CPAL 提供。 | PipeWire 适配层通过命令替身测试，VST3 在 Linux arm64 容器加载 ELF 并处理真实样本。仍需 PipeWire/WirePlumber 桌面会话验证实际量子、串音、系统音量和图标。 |
-| Windows | WASAPI 设备 I/O、系统混音与端点音量，build 20348+ 提供进程树回环。自有 PortCls 驱动发布可命名的多台双向虚拟端点，可从虚拟设备页安装或卸载。支持 CLAP 与 VST3。 | Windows 10 build 19045 已验收 x64 桌面/CLI 与非默认 WASAPI 输出回读。隔离 Windows 10／11 x64 已验证两台自有设备的双向回读、改名重开、停用时保留同伴客户端、整机重启后的身份和接线。公开分发须取得微软签名，并在正常安全策略下验证安装、更新与卸载。[验收数据](VERIFICATION.md) |
+| Windows x64 | WASAPI 设备 I/O、系统混音与端点音量。方案支持逐应用采集、系统会话音量和重连；发行脚本默认包含 KS／MME，可选 ASIO。设备页管理自有 PortCls 双向端点，桌面支持 CLAP 与 VST3。 | Windows 10 build 19045 已实测应用隔离、共享采集、MME 回调和 Voicemeeter ASIO；KS 为稳定枚举，ASIO4ALL 已探测和建流但本机未交付帧。PortCls 对外发行需微软签名，并在正常安全策略下验证安装、更新、卸载。[验收数据](VERIFICATION.md) |
+| Windows USB 音频预览 | 双击 EXE 默认打开旧预览存档，用原版 USB/IP 共享总线及系统音频类驱动代替 PortCls。支持 2／4／8 通道和 128／256／512／1024 帧桥接，只撤回本应用发布的设备。 | Secure Boot 来宾的多声道 WASAPI 独占双向回读通过；已保留双声道配置的共享混音仍为双声道。签名属于上游原包，实验 USB 标识不用于公开产品；实机首次安装和负载下的延迟、掉音另验。[预览条件与步骤](../native/windows/uac2/README.md) |
 
 ## 实施顺序
 
 1. CI 配置覆盖三平台桌面构建、共用引擎、媒体与原生插件 fixture；本轮本机通过项见[验收记录](VERIFICATION.md)。
 2. 在 Linux 桌面会话完成 [PipeWire 验收](subsystems/pipewire.md#复验)，核对双向、串音、有效格式和延迟；不能用容器中的插件 DSP 验证替代系统音频验收。
-3. 在 Windows 实机执行[捕获隔离测试](../native/windows/README.md#验证)。内核驱动需使用微软签名包。
+3. Windows 10 的[捕获隔离测试](../native/windows/README.md#验证)已通过，继续覆盖 Windows 11、目标 KS／ASIO4ALL 声卡及实机负载。内核驱动需使用微软签名包；USB 预览还需合法产品标识。
 4. 原生插件编辑器、私有状态、延迟补偿和崩溃隔离分别推进；当前宿主保存公开参数，原生插件进程崩溃会影响同一引擎的方案。
 
 ## 在目标系统上构建
@@ -21,10 +22,12 @@
 
 | 平台 | 从仓库根目录运行 | 输出和运行环境 |
 | --- | --- | --- |
-| macOS | `bash build/macos/build.sh` | `cuttlefish.app`、`cuttlefish Virtual Audio.pkg`，构建机原生架构 |
+| macOS | `bash build/macos/build.sh` | 构建机原生架构的 `cuttlefish.app` 内含 HAL 安装包和卸载包，另输出独立安装包 `cuttlefish Virtual Audio.pkg`。[载荷与兼容标识](../driver/macos/README.md) |
 | Linux | `bash build/linux/build.sh` | 含前端资源的 `cuttlefish`；需要 WebKitGTK 4.1、ALSA 等系统库，构建依赖见 [CI](../.github/workflows/checks.yml) |
-| Windows | `./build/windows/build.ps1`（PowerShell），回归用 `./build/windows/check.ps1` | `cuttlefish.exe` 打开桌面，需要 WebView2 Runtime；`cuttlefish-cli.exe` 不依赖 WebView2，若提示缺少 `VCRUNTIME140.dll`，安装[微软 x64 Visual C++ 运行库](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist)。`Driver/` 含自有 x64 安装器和驱动包，随桌面一起分发。先构建[驱动包](../driver/windows/README.md#构建与开发验证)，或向脚本传入 `-DriverPackage`。 |
-| Windows x64 USB 音频预览 | `./build/windows/build.ps1 -Uac2Installer <原版安装器路径>` | 独立的 `windows-uac2-preview/`，使用 `Start-UAC2-Preview.cmd` 启动。复用上游已签名 USB/IP 总线和 Windows 自带的 USB 音频驱动。实验 USB 标识不得用于公开产品。[安装与发布条件](../native/windows/uac2/README.md) |
+| Windows | `./build/windows/build.ps1`（PowerShell），回归用 `./build/windows/check.ps1` | `cuttlefish.exe` 需要 WebView2，`cuttlefish-cli.exe` 不需要。缺少 `VCRUNTIME140.dll` 时安装[微软 x64 Visual C++ 运行库](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist)。保留 `Driver/`。默认驱动目录不存在时开发构建会调用 WDK；正式包传 `-DriverPackage` 和 `-RequireSignedDriver`。[驱动构建与签名](../driver/windows/README.md) |
+| Windows x64 USB 音频预览 | `./build/windows/build.ps1 -Uac2Installer <原版安装器路径>` | 独立的 `windows-uac2-preview/`，双击 `cuttlefish.exe`。复用原版 USB/IP 总线和 Windows 自带的 USB 音频驱动。包用于内部测试，实验 USB 标识还未取得公开分配。[安装与发布条件](../native/windows/uac2/README.md) |
+
+Windows 两套打包命令默认编译 KS／MME。加入 `-WithAsio` 可构建带 ASIO 的本地包，需要 ASIO SDK 和 libclang。[工具链和 SDK 许可](../native/windows/README.md#高级音频接口)
 
 无界面环境可直接运行 `cargo build --release --locked --no-default-features`。Windows、Linux 的构建入口生产本机可执行文件；虚拟驱动安装和平台签名分别在各自的发布门槛验收。
 
@@ -32,4 +35,4 @@
 
 `tauri.conf.json` 不写 `version`：Tauri 会用它覆盖 Windows 资源里的产品编号，四位补丁号只能来自 `ProductVersion`。
 
-macOS 打包后，运行 `bash build/macos/verify.sh` 对照 CLI、应用、安装收据与驱动的产品编号，并检查应用和驱动各自的构建号、签名及 HAL 安装路径。校验直接读取安装包载荷。
+macOS 打包后，运行 `bash build/macos/verify.sh` 检查应用、CLI、驱动、包标识及脚本。该命令只读取产物，不安装系统驱动。实际安装、旧收据升级、重复安装和卸载由[临时 macOS runner](../build/macos/test-driver-packages.sh)复验；包检查不能替代音频回读。

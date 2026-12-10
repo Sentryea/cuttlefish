@@ -1,6 +1,6 @@
 # CLAP 与 macOS Audio Unit 效果宿主
 
-在引擎的 `Cargo.toml` 加上路径依赖 `soundrouter-hosted = { path = "src/plugins/hosted" }`，由引擎更新根锁文件。crate 自带的锁文件用于独立构建和原生 fixture。公共 API 在 [lib.rs](lib.rs)，可直接使用 `soundrouter_hosted::{Host, PluginKey, ParameterSnapshot, Processor}`。
+引擎已通过[根 Cargo 清单](../../../Cargo.toml)的路径依赖使用这个宿主，不需要另行安装。`soundrouter-hosted` 是内部 crate 名，与系统虚拟音频驱动无关。引擎构建使用根锁文件，独立构建和原生 fixture 使用本目录的锁文件。公共 API 见 [lib.rs](lib.rs)。
 
 ## 找到效果，读取它的参数
 

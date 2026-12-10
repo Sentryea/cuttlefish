@@ -2,9 +2,11 @@
 
 cuttlefish 的 PortCls 驱动为每台逻辑设备提供一对播放／录音端点，不更改系统默认设备。普通 WASAPI 输入输出与驱动安装无关。单独分发驱动时，使用 Windows 发行目录的 `cuttlefish-virtual-audio-0.1.0000-x64.zip`，完整解压后运行安装器。
 
+本页适用于 **PortCls 普通包**。`windows-uac2-preview` 目录内的桌面使用已签名的上游共享总线，具体操作见[USB 音频预览指南](../../native/windows/uac2/README.md#使用预览包)。
+
 ## cuttlefish 自有驱动
 
-适用于 Windows 10 build 19041 起的 x64 系统。只需安装一个根设备，最多可同时发布 16 台逻辑设备，每台独立双向传输。桥接固定为双声道、48 kHz、每块 512 帧；512 帧不是端到端延迟。
+适用于 Windows 10 build 19041 起的 x64 系统。安装一个根设备后，最多可同时发布 16 台独立双向逻辑设备。ABI 1 以 48 kHz 双声道工作，应用内的桥接缓冲可选 128、256 和 512 帧，默认 512 帧。要调整 Windows 播放或录音客户端的缓冲，请使用对应应用的设置。
 
 ### 安装已正式签名的包
 
@@ -30,6 +32,8 @@ cuttlefish 的 PortCls 驱动为每台逻辑设备提供一对播放／录音端
 ### 申请微软正式签名
 
 给普通用户分发时走 Windows 硬件兼容性计划（WHCP）。[微软的签名选项](https://learn.microsoft.com/en-us/windows-hardware/drivers/dashboard/driver-signing-offerings)将无需 HLK 的 Attestation Signing 定位为测试用途。给安装器 EXE 签名也不能替代驱动签名。
+
+个人项目需要由符合微软注册要求的发布者在 Partner Center 提交 PortCls 驱动。暂无发布者时，用户仍可使用 WASAPI、应用混音和兼容音频接口。USB 预览复用上游已签名的原版总线包。改动驱动包文件后，需要对新内容重新签名。Windows 在内核加载时执行签名校验，服务注册方式同样受此约束。[注册要求](https://learn.microsoft.com/en-us/windows-hardware/drivers/dashboard/hardware-program-register) · [驱动签名策略](https://learn.microsoft.com/en-us/windows-hardware/drivers/install/kernel-mode-code-signing-requirements--windows-vista-and-later-)
 
 1. **注册发布者**。用组织的 Microsoft Entra 全局管理员账号[注册 Windows Hardware Developer Program](https://learn.microsoft.com/en-us/windows-hardware/drivers/dashboard/hardware-program-register)，由获授权的法律联系人确认协议。先确认组织有无现成证书；没有再按[微软认可的 CA 名单及 EV 要求](https://learn.microsoft.com/en-us/windows-hardware/drivers/dashboard/code-signing-reqs)申请。在 Partner Center 的 **Manage Certificates** 下载 `Signablefile.bin`，用组织证书签署后上传签过的文件，不上传私钥。提交时账号必须关联有效的 EV 证书。[证书绑定步骤](https://learn.microsoft.com/en-us/windows-hardware/drivers/dashboard/code-signing-cert-manage)
 2. **测试实际要发布的驱动**。为目标 Windows x64 版本选用[对应 HLK 和官方测试列表](https://learn.microsoft.com/en-us/windows-hardware/test/hlk/)。在独立测试机安装这一版驱动，确认 `ROOT\CuttlefishVirtualAudio` 已启动，用 cuttlefish 发布一台非默认虚拟设备，确认可见播放和录音端点。运行 HLK Studio 为该目标要求的测试。本地 `InfVerif /h`、`Inf2Cat /nocat` 和已有的音频回读都不产生认证结果。

@@ -1,14 +1,35 @@
 # Windows 音频输入
 
-**系统混音**读取 Windows 默认播放端点。CPAL 0.18.2 对 WASAPI 播放设备调用 `build_input_stream` 会开启 loopback。输入沿用端点的实际采样率，向画布送双声道。单声道复制到左右，多声道取端点的前两路。
+**系统混音**读取 Windows 默认播放端点。CPAL 0.18.2 对 WASAPI 播放设备调用 `build_input_stream` 会开启 loopback；格式从 `default_output_config` 读取，`default_input_config` 会拒绝播放端点。输入沿用端点的实际采样率，向画布送双声道。单声道复制到左右，多声道取端点的前两路。对应逻辑见 CPAL 0.18.2 的 [WASAPI 设备实现](https://github.com/RustAudio/cpal/blob/v0.18.2/src/host/wasapi/device.rs)。
 
-**应用音频**列出活动播放端点上的进程会话，按 PID 去重。选择器显示可执行文件名和 PID。节点保存 PID 与进程创建时间。进程重新启动后，重新选择新实例即可。系统声音会话、跨多个进程的共享会话以及引擎自身不列入选择器。
+默认播放端点改变时，CPAL 的 [WASAPI 流实现](https://github.com/RustAudio/cpal/blob/v0.18.2/src/host/wasapi/stream.rs) 报告 `StreamInvalidated`；没有可用替代端点时报告 `DeviceNotAvailable`。`Stream::error()` 将这类错误交给已有设备管理线程，关闭并重开流以读取新端点的格式。短暂无数据和 `Xrun` 不会触发重开。
 
-Windows build 20348 起提供进程回环。`Stream::application` 使用 `VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK`，只采集选中进程及其子进程。Windows 将音频转为 44.1 kHz 双声道 PCM，采集线程将每包转为 `f32`。应用播放到其他设备时也能采集。独立停止事件负责唤醒线程，`Drop` 等待线程释放音频客户端。实现对应微软的[应用回环示例](https://github.com/microsoft/Windows-classic-samples/tree/main/Samples/ApplicationLoopback)。
+**应用音频**通过 `IAudioSessionManager2` 枚举播放端点上的活动会话。打包应用用 AUMID，其他进程用大小写折叠后的完整可执行路径，各自生成 `wasapi-app:v1:<sha256>`。重启应用后，引擎按同一 UID 等待并接回新会话。旧 PID 节点和预设仅在能验证 PID 和创建时间且没有冲突时升级标识。原进程退出又缺少可验证记录时，在节点重选应用。[Windows 会话 API](https://learn.microsoft.com/en-us/windows/win32/api/audiopolicy/nn-audiopolicy-iaudiosessioncontrol2)
+
+**系统播放音量**对所选应用的活跃 `ISimpleAudioVolume` 会话读写音量和静音。多会话音量或静音状态不一致时，UI 分别提示。方案增益经 `node.update` 写入配置，只调整图中的节点。Windows 的应用声音设置也可将应用送到 cuttlefish 的虚拟播放端点，再由画布读取。[逐应用混音](../../docs/guide.md#在-windows-接入一个应用的声音)
+
+`Stream::application` 使用 `VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK` 采集应用的进程树。同一树的后代由其祖先进程覆盖，多个独立根按时间位置混合。多个方案使用同一应用 UID 时，共用采集并各自接收 44.1 kHz 双声道 PCM。捕获根集合变化时流报告失效，由引擎按原 UID 重开。[微软应用回环示例](https://learn.microsoft.com/en-us/samples/microsoft/windows-classic-samples/applicationloopbackaudio-sample/)
+
+cuttlefish 沿用 OBS 的 **Windows 10 2004（build 19041）** 兼容门槛，实机验证版本为 **19045.7807**。微软 API 文档列出的最低 build 为 **20348**。[OBS 版本判断](https://github.com/obsproject/obs-studio/blob/master/plugins/win-wasapi/plugin-main.cpp) · [微软 API 文档](https://learn.microsoft.com/en-us/windows/win32/api/audioclientactivationparams/ns-audioclientactivationparams-audioclient_activation_params)
+
+## 高级音频接口
+
+| 界面 | 后端和用途 |
+| --- | --- |
+| WASAPI | Windows 普通播放和录音。跟随默认设备的节点会在默认端点变化时重开，固定节点继续绑定原端点。系统或应用回环也使用 WASAPI。 |
+| KS | PortAudio WDM-KS 直接开流到内核流媒体接口，适合确实需要 KS 的外设。驱动可能只允许单一客户端。 |
+| MME | PortAudio WinMM WaveIn／WaveOut，供旧设备兼容使用。 |
+| ASIO | CPAL 使用系统已安装的 64 位 ASIO 驱动。一台引擎同时使用同一个 ASIO 驱动的输入和输出。驱动自行决定声道和缓冲，ASIO4ALL 可在自己的控制面板启用可用的 WDM 设备。 |
+
+`build/windows/build.ps1` 为 Windows 包静态链接 PortAudio 19.7.0 的两个兼容后端。Cargo 开发构建按需添加 `windows-legacy-io`，离线时可将 `CUTTLEFISH_PORTAUDIO_ARCHIVE` 指向经脚本校验的源代码压缩包。设备标识基于端点或 KS 引脚身份。同名设备的枚举顺序变化时，存档仍按身份重新绑定。
+
+本地测试 ASIO 时给打包脚本加 `-WithAsio`，设置 `CPAL_ASIO_DIR` 为解压的 Steinberg `ASIOSDK`，`LIBCLANG_PATH` 为 LLVM 的 `libclang.dll` 所在目录。脚本将这一版 SDK 的 `LICENSE.txt` 原样附为 `LICENSE-ASIO-SDK.txt`。用户已安装的驱动由程序读取，包内包含的是宿主支持，不捆绑 ASIO4ALL。公开分发含 ASIO SDK 的二进制前，按 Steinberg ASIO 协议或 GPLv3 确定许可及对应源码交付义务；附上许可文件不代表已取得发布授权。[SDK 与许可](https://www.steinberg.net/developers/) · [ASIO4ALL 设置](https://asio4all.org/)
+
+ASIO4ALL 是用户态 ASIO 与 WDM 设备之间的桥，不会给 Windows 新增 cuttlefish 播放或录音端点，也不能绕过 PortCls 的签名要求。某些设备只允许一个客户端，默认播放或其他音频软件可能已占用它。驱动可枚举、可建流而未交付回调时，节点显示具体错误，需在驱动面板启用可用设备后重启方案；不能把枚举成功视作音频验收。[本机 ASIO、KS、MME 的实测范围](../../docs/VERIFICATION.md#010000--windows-应用混音高级接口与多声道2026-12-11)
 
 ## 自有虚拟设备桥接
 
-Windows 自有驱动的控制面是 `\\.\CuttlefishVirtualAudio`，ABI v1 负责发布、改名、停用、移除和每设备 PCM 交换。`native/windows/driver.rs` 只持有一个引擎租约；每个逻辑设备由独立的 `driver_bridge` worker 负责 512 帧、双声道、48 kHz 的双向交换。驱动端点的硬件 ID 为 `ROOT\CuttlefishVirtualAudio`，枚举实体 WASAPI 设备时会过滤这些端点，避免引擎把自己的输出重新接回输入。构建和打包使用 [`build/windows/build-driver.ps1`](../../build/windows/build-driver.ps1)；生成包未签名，加载和双设备系统回读必须在隔离 Windows x64 环境验证。
+Windows 自有驱动的控制面是 `\\.\CuttlefishVirtualAudio`，ABI v1 负责发布、改名、停用、移除和每设备 PCM 交换。独占租约由 `native/windows/driver.rs` 持有。每个逻辑设备的 `driver_bridge` worker 以 48 kHz 双声道交换 PCM，可选 128、256 或 512 帧。实体设备列表根据硬件 ID 过滤自有端点，画布通过单独的虚拟设备分组接入。驱动开发包及可公开分发的签名要求见 [PortCls 驱动说明](../../driver/windows/README.md)。
 
 ## 共享引擎接口
 
@@ -44,7 +65,7 @@ Windows target 使用 CPAL、`windows-core 0.62.2`、`windows 0.62.2` 和 `windo
 cargo run --locked --no-default-features --example windows_probe -- --render-loopback '<设备 ID>'
 ```
 
-在 build 20348 或更新的 Windows 上，从 `./cuttlefish-cli.exe io list` 取一个空闲、非默认的播放端点 ID。测试让两个进程各播放一个单边测试音，按 PID 分别读取 44.1 kHz 音频，检查另一声道峰值小于 0.001 FS，并检查过期进程身份和进程退出。
+在 build 19041 或更新的 Windows 上，从 `./cuttlefish-cli.exe io list` 取一个空闲、非默认的播放端点 ID。测试让两个独立应用各播放一个单边测试音，按应用 UID 读取 44.1 kHz 音频，检查另一声道峰值小于 0.001 FS。用例还会核对会话音量和静音的写入隔离、两个订阅共享同一采集、退出重开、同一进程树去重以及独立播放进程加入后的重连。
 
 ```powershell
 ./build/windows/check.ps1 -ProcessIsolation '<播放端点 ID>'
