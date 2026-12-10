@@ -5,8 +5,8 @@ use super::library::Library;
 use super::view::{resolve_node, Port};
 use super::{field, optional};
 use crate::audio::media::{self, MediaInput, MediaOutput};
-use crate::model::{DeviceSlot, Model, VirtualDevice, MAX_CHANNELS};
-use crate::profile::{self, EffectKind, Node, PluginRuntime, PluginTarget, Stage};
+use crate::model::{DeviceSlot, Model, SourceKind, VirtualDevice, MAX_CHANNELS};
+use crate::profile::{self, EffectKind, Endpoint, Node, PluginRuntime, PluginTarget, Stage};
 use crate::virtual_audio::{Application, Format};
 use serde::Deserialize;
 use serde_json::Value;
@@ -290,6 +290,35 @@ pub(super) fn apply(
                     Node::Plugin(id) => model.remove_plugin_node(id),
                     Node::Bus => model.remove_bus(),
                 },
+            }
+        }
+        "application.route" => {
+            let node: &str = field(req, "node")?;
+            let output: &str = field(req, "output")?;
+            let Node::Source(source) = resolve_node(model, node)? else { return Err("请选择应用音频节点。".into()); };
+            if model.sources[source].kind != SourceKind::Application || model.pending.contains(&Node::Source(source)) {
+                return Err("请选择应用音频节点。".into());
+            }
+            let output = resolve_node(model, output)?;
+            let outputs = match output {
+                Node::Bus if model.bus_present => model.out_channels,
+                Node::Monitor(index) => model.monitors[index].channels,
+                Node::Plugin(id) => model.plugins.iter().find(|plugin| plugin.id == id && matches!(plugin.runtime, PluginRuntime::DeviceOutput | PluginRuntime::NetworkSend))
+                    .map_or(0, |plugin| plugin.input_channels),
+                _ => 0,
+            };
+            if outputs == 0 { return Err("请选择方案中的输出。".into()); }
+            for channel in 0..outputs.min(model.sources[source].channels) {
+                let from = Endpoint::Source { device: source, channel };
+                let to = match output {
+                    Node::Bus => Endpoint::OutputIn { channel },
+                    Node::Monitor(device) => Endpoint::Monitor { device, channel },
+                    Node::Plugin(id) => Endpoint::PluginIn { id, channel },
+                    _ => unreachable!(),
+                };
+                if !model.has_wire(from, to) && !model.connect(from, to) {
+                    return Err("无法接线：通道无效、接线已存在或会形成反馈回路。".into());
+                }
             }
         }
         "wire.connect" | "wire.disconnect" => {

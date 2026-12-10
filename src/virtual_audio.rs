@@ -81,6 +81,14 @@ pub struct Application {
     pub name: String,
 }
 
+#[derive(Debug, Default, PartialEq, serde::Serialize)]
+pub struct ApplicationVolume {
+    pub volume: Option<f32>,
+    pub muted: Option<bool>,
+    pub sessions: usize,
+    pub writable: bool,
+}
+
 pub fn owns_uid(uid: &str) -> bool {
     uid.starts_with("io.soundrouter.device.") || uid.starts_with("io.soundrouter.engine.")
         || uid.starts_with("io.soundrouter.tap.")
@@ -99,9 +107,32 @@ mod wasapi;
 pub(crate) mod usbip;
 #[cfg(target_os = "windows")]
 pub use wasapi::{
-    applications, device_volume, owns_endpoint,
-    system_capture_available, BridgeAccess, Publisher, Stream,
+    application_capture_error, application_resolve, application_volume, applications,
+    device_volume, owns_endpoint, system_capture_available, BridgeAccess, Publisher, Stream,
 };
+
+#[cfg(not(windows))]
+pub fn application_capture_error() -> Option<String> {
+    None
+}
+
+#[cfg(not(windows))]
+pub fn application_resolve(uid: &str) -> Result<String, String> {
+    Ok(uid.to_owned())
+}
+
+#[cfg(not(windows))]
+pub fn application_volume(
+    _: &str,
+    volume: Option<f32>,
+    muted: Option<bool>,
+) -> Result<ApplicationVolume, String> {
+    if volume.is_some() || muted.is_some() {
+        Err("当前平台未提供系统应用音量控制。".into())
+    } else {
+        Ok(ApplicationVolume::default())
+    }
+}
 
 #[cfg(target_os = "linux")]
 #[path = "../native/linux/pipewire.rs"]

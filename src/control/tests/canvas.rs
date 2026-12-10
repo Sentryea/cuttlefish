@@ -145,6 +145,52 @@ fn inventory(c: &mut Controller) {
 }
 
 #[test]
+fn application_quick_route_preserves_other_tracks_and_is_idempotent() {
+    let dir = Sandbox::new();
+    let mut c = Controller::open(&dir.file(), false).unwrap();
+    inventory(&mut c);
+    c.apps.push(virtual_audio::Application { id: "other-player".into(), name: "Other player".into(), icon: None });
+    let left = add(&mut c, json!({"op":"source.add","source_kind":"application","uid":"app-uid"}));
+    let right = add(&mut c, json!({"op":"source.add","source_kind":"application","uid":"other-player"}));
+    let output = add(&mut c, json!({"op":"monitor.add","uid":"two-out"}));
+    let route = |node: &str, output: &str| json!({"op":"application.route","id":1,"node":node,"output":output});
+    let before = c.saved.revision();
+    assert!(edit(&mut c, route(&left, &right)).is_err());
+    assert_eq!(c.saved.revision(), before);
+    let first = edit(&mut c, route(&left, &output)).unwrap();
+    assert_eq!(first["revision"], before + 1);
+    assert_eq!(first_profile(&first)["wires"], json!([
+        {"from":{"node":left,"channel":0},"to":{"node":output,"channel":0}},
+        {"from":{"node":left,"channel":1},"to":{"node":output,"channel":1}}
+    ]));
+    let second = edit(&mut c, route(&right, &output)).unwrap();
+    assert_eq!(first_profile(&second)["wires"].as_array().unwrap().len(), 4);
+    let repeated = edit(&mut c, route(&right, &output)).unwrap();
+    assert_eq!(repeated["revision"], second["revision"]);
+    let undone = edit(&mut c, json!({"op":"history.undo","id":1})).unwrap();
+    assert_eq!(first_profile(&undone)["wires"], first_profile(&first)["wires"]);
+}
+
+#[cfg(windows)]
+#[test]
+fn io_list_reports_windows_application_capture_requirement() {
+    let dir = Sandbox::new();
+    let mut c = Controller::preview(&dir.file()).unwrap();
+    let io = c.request(json!({"op":"io.list"})).unwrap();
+    assert_eq!(io["system_capture"], virtual_audio::system_capture_available());
+    if windows_version::OsVersion::current().build < 19041 {
+        assert_eq!(io["applications"], json!([]));
+        let error = virtual_audio::Stream::application("wasapi-process:1:1", |_, _| {})
+            .err()
+            .expect("this Windows build must reject process loopback");
+        assert_eq!(error, "进程音频采集需要 Windows build 19041 或更新版本。");
+        assert_eq!(io["application_capture_error"], error);
+    } else {
+        assert!(io["application_capture_error"].is_null());
+    }
+}
+
+#[test]
 fn selecting_io_reuses_the_tile_and_only_trims_out_of_range_ports() {
     let dir = Sandbox::new();
     let mut c = Controller::open(&dir.file(), false).unwrap();

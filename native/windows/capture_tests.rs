@@ -4,6 +4,7 @@ use super::*;
 use cpal::DeviceDirection;
 use std::{
     io::Read,
+    path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -14,6 +15,7 @@ use std::{
 };
 
 const TONE_CHANNEL: &str = "CUTTLEFISH_TEST_TONE_CHANNEL";
+const TONE_CHILD_CHANNEL: &str = "CUTTLEFISH_TEST_TONE_CHILD_CHANNEL";
 const TONE_ENDPOINT: &str = "CUTTLEFISH_TEST_RENDER_ENDPOINT";
 
 #[test]
@@ -29,6 +31,34 @@ fn endpoint_volume_rejects_invalid_values_before_accessing_a_device() {
     assert_eq!(
         device_volume(&nul, false, Some(0.5)).unwrap_err(),
         "需要 WASAPI 端点 ID。"
+    );
+}
+
+#[test]
+#[ignore = "reads application session metadata from the local WASAPI mixer"]
+fn windows_application_session_volume_read_only() {
+    let applications = applications();
+    let mut sessions = 0;
+    for app in &applications {
+        assert_eq!(application_resolve(&app.id).unwrap(), app.id);
+        let state = application_volume(&app.id, None, None).unwrap();
+        sessions += state.sessions;
+        assert_eq!(state.writable, state.sessions > 0);
+        assert!(state
+            .volume
+            .is_none_or(|value| (0.0..=1.0).contains(&value)));
+        if state.sessions == 0 {
+            assert_eq!(state, crate::virtual_audio::ApplicationVolume::default());
+        }
+    }
+    let absent = format!("wasapi-app:v1:{}", "0".repeat(64));
+    assert_eq!(
+        application_volume(&absent, None, None).unwrap(),
+        crate::virtual_audio::ApplicationVolume::default()
+    );
+    println!(
+        "Read volume metadata for {sessions} sessions across {} application identities",
+        applications.len()
     );
 }
 
@@ -143,6 +173,10 @@ fn render_test_tone() {
         )
         .unwrap();
     stream.play().unwrap();
+    let _descendant = std::env::var(TONE_CHILD_CHANNEL).ok().map(|channel| {
+        let exe = std::env::current_exe().unwrap();
+        Tone::start(&exe, channel.parse().unwrap(), &uid, None)
+    });
     // Closing stdin is a graceful shutdown, including if the controlling test exits early.
     let _ = std::io::stdin().read(&mut [0u8]);
 }
@@ -150,26 +184,25 @@ fn render_test_tone() {
 struct Tone(Child);
 
 impl Tone {
-    fn start(channel: usize, render_uid: &str) -> Self {
-        Self(
-            Command::new(std::env::current_exe().unwrap())
-                .args(["render_test_tone", "--ignored", "--nocapture"])
-                .env(TONE_CHANNEL, channel.to_string())
-                .env(TONE_ENDPOINT, render_uid)
-                .stdin(Stdio::piped())
-                .spawn()
-                .unwrap(),
-        )
+    fn start(exe: &Path, channel: usize, render_uid: &str, descendant: Option<usize>) -> Self {
+        let mut command = Command::new(exe);
+        command
+            .args(["render_test_tone", "--ignored", "--nocapture"])
+            .env(TONE_CHANNEL, channel.to_string())
+            .env(TONE_ENDPOINT, render_uid)
+            .env_remove(TONE_CHILD_CHANNEL)
+            .stdin(Stdio::piped());
+        if let Some(channel) = descendant {
+            command.env(TONE_CHILD_CHANNEL, channel.to_string());
+        }
+        Self(command.spawn().unwrap())
     }
     fn id(&mut self) -> String {
-        let prefix = format!("wasapi-process:{}:", self.0.id());
+        let (_, uid) = process::test_identity(self.0.id());
         let until = Instant::now() + Duration::from_secs(10);
         loop {
-            if let Some(app) = applications()
-                .into_iter()
-                .find(|a| a.id.starts_with(&prefix))
-            {
-                return app.id;
+            if applications().into_iter().any(|app| app.id == uid) {
+                return uid;
             }
             assert!(self.0.try_wait().unwrap().is_none(), "tone process exited");
             assert!(
@@ -178,6 +211,28 @@ impl Tone {
             );
             thread::sleep(Duration::from_millis(50));
         }
+    }
+}
+
+struct FixtureCopy(PathBuf);
+
+impl FixtureCopy {
+    fn new(exe: &Path, name: &str) -> Self {
+        let folder = std::env::temp_dir().join(format!(
+            "cuttlefish-tone-{}-{name}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&folder).unwrap();
+        let copy = Self(folder.join(exe.file_name().unwrap()));
+        std::fs::copy(exe, &copy.0).unwrap();
+        copy
+    }
+}
+
+impl Drop for FixtureCopy {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+        let _ = std::fs::remove_dir(self.0.parent().unwrap());
     }
 }
 
@@ -216,7 +271,7 @@ fn peaks(rx: mpsc::Receiver<Vec<f32>>, rate: u32) -> [f32; 2] {
 }
 
 #[test]
-#[ignore = "requires Windows build 20348+ and an idle, non-default render endpoint"]
+#[ignore = "requires Windows build 19041+ and an idle, non-default render endpoint"]
 fn windows_endpoint_process_isolation() {
     let uid =
         std::env::var(TONE_ENDPOINT).expect("set CUTTLEFISH_TEST_RENDER_ENDPOINT from io list");
@@ -268,10 +323,29 @@ fn windows_endpoint_process_isolation() {
 
 fn process_isolation(render_uid: &str) {
     process::require_capture_support().unwrap();
-    let (mut left, mut right) = (Tone::start(0, render_uid), Tone::start(1, render_uid));
+    let exe = std::env::current_exe().unwrap();
+    let left_exe = FixtureCopy::new(&exe, "left");
+    let right_exe = FixtureCopy::new(&exe, "right");
+    let mut left = Tone::start(&left_exe.0, 0, render_uid, None);
+    let mut right = Tone::start(&right_exe.0, 1, render_uid, None);
     let (left_id, right_id) = (left.id(), right.id());
-    let (pid, _) = left_id.rsplit_once(':').unwrap();
-    let stale = Stream::application(&format!("{pid}:1"), |_, _| {});
+    assert_ne!(left_id, right_id);
+    let left_before = application_volume(&left_id, None, None).unwrap();
+    let right_before = application_volume(&right_id, None, None).unwrap();
+    assert_eq!(left_before.sessions, 1);
+    assert_eq!(right_before.sessions, 1);
+    assert!(left_before.writable && right_before.writable);
+    let changed = application_volume(&left_id, Some(0.375), Some(true)).unwrap();
+    assert_eq!(changed.volume, Some(0.375));
+    assert_eq!(changed.muted, Some(true));
+    assert_eq!(application_volume(&left_id, None, None).unwrap(), changed);
+    assert_eq!(application_volume(&right_id, None, None).unwrap(), right_before);
+    let restored = application_volume(&left_id, left_before.volume, left_before.muted).unwrap();
+    assert_eq!(restored, left_before);
+    println!("WASAPI session volume and mute restored after an isolated write");
+    let (legacy, _) = process::test_identity(left.0.id());
+    assert_eq!(application_resolve(&legacy).unwrap(), left_id);
+    let stale = Stream::application(&format!("wasapi-process:{}:1", left.0.id()), |_, _| {});
     assert!(stale.err().is_some_and(|e| e.contains("原进程已退出")));
     let ids = [&left_id, &right_id];
     let captures = ids.map(|id| {
@@ -285,36 +359,65 @@ fn process_isolation(render_uid: &str) {
         let peak = peaks(rx, rate);
         assert!(
             peak[ch] > 0.03 && peak[1 - ch] < 0.001,
-            "PID input {id}: {peak:?}"
+            "application {id}: {peak:?}"
         );
         assert_eq!(stream.error(), None);
         println!("process {id}, {rate} Hz, L/R {peak:?}");
     }
-    if cpal::default_host()
-        .default_output_device()
-        .and_then(|d| d.id().ok())
-        .is_some_and(|id| id.to_string() == render_uid)
-    {
-        let (cb, rx) = observe();
-        let (stream, rate) = Stream::system(cb).unwrap();
-        let peak = peaks(rx, rate);
-        assert!(
-            peak.iter().all(|v| *v > 0.03),
-            "default cable mix: {peak:?}"
-        );
-        assert_eq!(stream.error(), None);
-        println!("system, {rate} Hz, L/R {peak:?}");
-    } else {
-        println!("system mix uses a different playback endpoint");
-    }
+    let (legacy_capture, _) = Stream::application(&legacy, |_, _| {}).unwrap();
+    assert_eq!(legacy_capture.error(), None);
+    drop(legacy_capture);
     let (closing, _) = Stream::application(&left_id, |_, _| {}).unwrap();
+    let (cb, rx) = observe();
+    let (shared, rate) = Stream::application(&left_id, cb).unwrap();
+    assert!(peaks(rx, rate)[0] > 0.03);
     drop(left);
+    await_invalidation(&closing);
+    await_invalidation(&shared);
+    drop(closing);
+    drop(shared);
+    assert_eq!(
+        application_volume(&left_id, None, None).unwrap().sessions,
+        0
+    );
+
+    let mut restarted = Tone::start(&left_exe.0, 0, render_uid, Some(1));
+    assert_eq!(restarted.id(), left_id);
+    assert_eq!(application_resolve(&legacy).unwrap(), left_id);
+    await_session_count(&left_id, 2);
+    assert_eq!(process::test_root_count(&left_id), 1);
+    let (cb, rx) = observe();
+    let (stream, rate) = Stream::application(&left_id, cb).unwrap();
+    assert!(peaks(rx, rate).iter().all(|peak| *peak > 0.03));
+
+    let _independent = Tone::start(&left_exe.0, 0, render_uid, None);
+    await_session_count(&left_id, 3);
+    await_invalidation(&stream);
+    assert_eq!(process::test_root_count(&left_id), 2);
+    let (cb, rx) = observe();
+    let (stream, rate) = Stream::application(&left_id, cb).unwrap();
+    assert!(peaks(rx, rate).iter().all(|peak| *peak > 0.03));
+    assert_eq!(stream.error(), None);
+}
+
+fn await_invalidation(stream: &Stream) {
     let until = Instant::now() + Duration::from_secs(5);
-    while closing.error().is_none() {
+    while stream.error().is_none() {
         assert!(
             Instant::now() < until,
-            "capture did not notice the process exit"
+            "capture did not notice a change to the process roots"
         );
         thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn await_session_count(uid: &str, count: usize) {
+    let until = Instant::now() + Duration::from_secs(5);
+    while application_volume(uid, None, None).unwrap().sessions != count {
+        assert!(
+            Instant::now() < until,
+            "application did not reach {count} sessions"
+        );
+        thread::sleep(Duration::from_millis(50));
     }
 }

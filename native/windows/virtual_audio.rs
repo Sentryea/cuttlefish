@@ -22,7 +22,7 @@ use ::windows::{
         Foundation::RPC_E_CHANGED_MODE,
         Media::Audio::{self as audio, Endpoints::IAudioEndpointVolume},
         System::Com::{
-            CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_MULTITHREADED,
+            CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL, COINIT_MULTITHREADED,
         },
     },
 };
@@ -36,7 +36,7 @@ use std::{
 };
 
 pub use driver::BridgeAccess;
-pub use process::applications;
+pub use process::{application_resolve, application_volume, applications};
 
 pub enum Publisher {
     PortCls(driver::Publisher),
@@ -83,6 +83,10 @@ impl Publisher {
             Self::Uac2(driver) => driver.shutdown(),
         }
     }
+}
+
+pub fn application_capture_error() -> Option<String> {
+    process::require_capture_support().err()
 }
 
 /// Balance successful COM initialization on the calling thread. An existing STA can enumerate endpoints too.
@@ -168,33 +172,43 @@ pub fn device_volume(
     input: bool,
     request: Option<f32>,
 ) -> Result<Option<(f32, bool)>, String> {
-    let id: DeviceId = uid.parse().map_err(|_| "设备 ID 无效。")?;
-    if id.host() != cpal::HostId::Wasapi || id.id().contains('\0') {
-        return Err("需要 WASAPI 端点 ID。".into());
-    }
     if request.is_some_and(|v| !(0.0..=1.0).contains(&v)) {
         return Err("系统设备音量必须在 0–1 之间。".into());
     }
+    let default_uid = if input { crate::audio::DEFAULT_INPUT } else { crate::audio::DEFAULT_OUTPUT };
+    let flow = if input { audio::eCapture } else { audio::eRender };
+    let id = if uid == default_uid {
+        None
+    } else {
+        let id: DeviceId = uid.parse().map_err(|_| "设备 ID 无效。")?;
+        if id.host() != cpal::HostId::Wasapi || id.id().contains('\0') {
+            return Err("需要 WASAPI 端点 ID。".into());
+        }
+        Some(id)
+    };
     let volume = || -> Result<Option<(f32, bool)>, String> {
         let _com = Apartment::enter().map_err(|e| e.to_string())?;
-        let (device, flow) = unsafe {
-            let device = enumerator()
-                .and_then(|e| e.GetDevice(&HSTRING::from(id.id())))
-                .map_err(|e| e.to_string())?;
-            let flow = device
-                .cast::<audio::IMMEndpoint>()
-                .and_then(|e| e.GetDataFlow())
-                .map_err(|e| e.to_string())?;
-            (device, flow)
-        };
-        if flow
-            != if input {
-                audio::eCapture
-            } else {
-                audio::eRender
+        let endpoints = enumerator().map_err(|e| e.to_string())?;
+        let device = unsafe {
+            match &id {
+                Some(id) => endpoints.GetDevice(&HSTRING::from(id.id())),
+                None => endpoints.GetDefaultAudioEndpoint(flow, audio::eConsole),
             }
-        {
+        }.map_err(|e| e.to_string())?;
+        let actual_flow = device.cast::<audio::IMMEndpoint>()
+            .and_then(|endpoint| unsafe { endpoint.GetDataFlow() })
+            .map_err(|e| e.to_string())?;
+        if actual_flow != flow {
             return Err("此 WASAPI 端点的方向与节点不符。".into());
+        }
+        if id.is_none() {
+            let raw = unsafe { device.GetId() }.map_err(|e| e.to_string())?;
+            let endpoint_id = unsafe { raw.to_string() };
+            unsafe { CoTaskMemFree(Some(raw.0.cast())) };
+            let endpoint_id = endpoint_id.map_err(|e| e.to_string())?;
+            if owns_endpoint(&DeviceId::new(cpal::HostId::Wasapi, &endpoint_id)) {
+                return Err("虚拟设备请使用节点增益。".into());
+            }
         }
         unsafe {
             let volume: IAudioEndpointVolume = device
@@ -222,7 +236,7 @@ type Frames = dyn FnMut(Option<&[f32]>, Option<&mut [f32]>) + Send;
 
 enum Backend {
     System { _stream: cpal::Stream, failure: Arc<OnceLock<String>> },
-    Process { _stream: process::ProcessStream, failure: Arc<OnceLock<String>> },
+    Process(process::ProcessStream),
     Bridge(driver::Stream),
 }
 
@@ -277,12 +291,8 @@ impl Stream {
         id: &str,
         callback: impl FnMut(Option<&[f32]>, Option<&mut [f32]>) + Send + 'static,
     ) -> Result<(Self, u32), String> {
-        let failure = Arc::new(OnceLock::new());
-        let stream = process::ProcessStream::open(id, Box::new(callback), Arc::clone(&failure))?;
-        Ok((
-            Self(Backend::Process { _stream: stream, failure }),
-            process::RATE,
-        ))
+        let stream = process::ProcessStream::open(id, Box::new(callback))?;
+        Ok((Self(Backend::Process(stream)), process::RATE))
     }
 
     pub fn bridge(
@@ -300,7 +310,8 @@ impl Stream {
     pub fn error(&self) -> Option<String> {
         match &self.0 {
             Backend::Bridge(stream) => stream.error(),
-            Backend::System { failure, .. } | Backend::Process { failure, .. } => failure.get().cloned(),
+            Backend::System { failure, .. } => failure.get().cloned(),
+            Backend::Process(stream) => stream.error(),
         }
     }
 }
