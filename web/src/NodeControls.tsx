@@ -1,4 +1,5 @@
 import { t as tr } from './i18n'
+import { message } from './messages'
 import { useRef, useState, type ReactNode } from 'react'
 import { Trash2, X } from 'lucide-react'
 import { isMac, isWindows } from './platform'
@@ -8,6 +9,7 @@ import { EffectPresets } from './EffectPresets'
 import { PluginParameters } from './PluginParameters'
 import { HardwareVolume } from './HardwareVolume'
 import { ChoiceSelect } from './ChoiceSelect'
+import { WindowsDevices, windowsBackend } from './WindowsDevices'
 import { deviceChoices } from './deviceChoices'
 import { MediaInspector } from './MediaInspector'
 import { NetworkInspector } from './NetworkNodes'
@@ -27,12 +29,14 @@ export function NodeControls({ node, profile: p, state, telemetry: t, io, commit
   const followsBus = node.kind === 'source' && node.source_kind === 'passthru'
   const deviceNode = followsBus || node.kind === 'source' && node.source_kind === 'device' || node.kind === 'monitor' && !node.recorder && !node.network || !!plugin && (plugin.runtime === 'device_input' || plugin.runtime === 'device_output')
   const app = node.kind === 'source' && node.source_kind === 'application' || plugin?.runtime === 'application_input'
+  const appCaptureError = app ? io?.application_capture_error : null
   const systemDevices = (input ? io?.inputs : io?.outputs) ?? []
   const endpointId = node.kind === 'bus' || followsBus ? p.device_id : 'virtual_device_id' in node ? node.virtual_device_id : undefined
   const endpoint = state.devices.find(d => d.id === endpointId)
   const hasChoices = !!io || deviceNode && state.devices.some(d => d.io_uid)
   const uid = 'uid' in node ? node.uid : undefined
-  const missingChoice = uid && !pending && !followsBus && !endpoint?.io_uid && !(app ? io?.applications : systemDevices)?.some(d => d.id === uid)
+  const backend = deviceNode && isWindows ? windowsBackend(uid) : null
+  const missingChoice = uid && !pending && !followsBus && !endpoint?.io_uid && !backend && !(app ? io?.applications : systemDevices)?.some(d => d.id === uid)
   const networkDirection = plugin ? plugin.runtime === 'network_receive' ? 'receive' : plugin.runtime === 'network_send' ? 'send' : null : 'network' in node && node.network ? node.kind === 'source' ? 'receive' : 'send' : null
   const network = 'network' in node ? node.network : undefined
   const competitor = p.device_id === null ? undefined : state.profiles.find(other => other.id !== p.id && other.enabled && other.device_id === p.device_id)
@@ -46,11 +50,15 @@ export function NodeControls({ node, profile: p, state, telemetry: t, io, commit
   }
   return <div className="node-controls nodrag nopan nowheel">
     {(deviceNode || app) && <label className="form-field">{app ? tr("应用") : input ? tr("输入设备") : tr("输出设备")}
-      <ChoiceSelect<string> label={app ? tr("选择应用") : input ? tr("选择输入设备") : tr("选择输出设备")} value={pending || followsBus ? null : uid ?? null} disabled={disabled || !hasChoices}
+      <ChoiceSelect<string> label={app ? tr("选择应用") : input ? tr("选择输入设备") : tr("选择输出设备")} value={pending || followsBus ? null : uid ?? null} disabled={disabled || !hasChoices || !!appCaptureError}
         onChange={uid => void selectDevice(uid)} placeholder={followsBus && endpoint ? tr("跟随总线 · {name}", { name: endpoint.name }) : hasChoices ? tr("选择…") : tr("正在读取设备…")} options={[
-          ...(missingChoice && uid ? [{ value: uid, label: io ? tr("{name} · 离线", { name: node.name }) : node.name, disabled: !!io }] : []),
+          ...(backend && uid ? [{ value: uid, label: `${node.name} · ${backend}`, disabled: true }] : []),
+          ...(missingChoice && uid ? [{ value: uid, label: io && !appCaptureError ? tr("{name} · 离线", { name: node.name }) : node.name, disabled: !!io }] : []),
           ...(app ? (io?.applications ?? []).map(d => ({ value: d.id, label: d.name })) : deviceChoices(systemDevices, state.devices, input)),
-        ]} /></label>}
+        ]} />
+      {appCaptureError && <span className="warning" role="status">{message(appCaptureError)}</span>}
+    </label>}
+    {deviceNode && !followsBus && isWindows && io && (backend || io.legacy_io || io.asio_drivers) && <WindowsDevices key={node.id} io={io} uid={uid} name={node.name} stream={stream} input={input} disabled={disabled} select={selectDevice} />}
     {node.kind === 'effect' || node.kind === 'plugin' && isProcessor(node) ? <>
       <div className="node-actions"><ButtonToggle label={tr("旁通")} checked={node.bypass} disabled={disabled} onChange={bypass => void update({ bypass })} /></div>
       {!!node.stages.length && (node.kind === 'effect' || !node.parameters.length) && <div className="node-stage-list">{node.stages.map((stage, i) => <StageEditor key={i} stage={stage} title={node.kind === 'effect' ? node.effect_kind === 'extension' : node.stages.length > 1} disabled={disabled}
@@ -63,7 +71,7 @@ export function NodeControls({ node, profile: p, state, telemetry: t, io, commit
       </GainControl> : <div className="node-actions"><NodeActions node={node} input={input} sending={networkDirection === 'send'} disabled={disabled} update={update} /></div>}
       <MediaInspector profile={p} node={node} stream={stream} disabled={disabled} commit={commit} />
       {networkDirection && <section className="node-section"><h3>{tr("网络设置")}</h3><NetworkInspector direction={networkDirection} settings={network} channels={node.channels} disabled={disabled} apply={settings => commit({ op: 'network.update', id: p.id, node: node.id, settings })} /></section>}
-      {deviceNode && !followsBus && endpointId == null && (isMac || isWindows) && !pending && <section className="node-section"><HardwareVolume key={`${node.id}:${uid}`} id={p.id} node={node.id} disabled={disabled} /></section>}
+      {deviceNode && !followsBus && endpointId == null && (isMac || isWindows) && !pending && !backend && <section className="node-section"><HardwareVolume key={`${node.id}:${uid}`} id={p.id} node={node.id} disabled={disabled} /></section>}
       {node.kind === 'bus' && <section className="node-section"><h3>{tr("总线通道 · {channels}", { channels: node.channels })}</h3>
         {p.device_id === null ? <ValueControl label={tr("通道数")} value={node.channels} min={1} max={32} disabled={disabled} commit={channels => commit({ op: 'bus.resize', id: p.id, channels })} /> : <p className="format-line">{tr("跟随 {name}", { name: state.devices.find(d => d.id === p.device_id)?.name ?? '' })}</p>}
         <div className="channel-names">{node.channel_names.map((name, i) => <div key={i}><span>{i + 1}</span><TextCommit label={tr("通道 {value} 名称", { value: i + 1 })} value={name} disabled={disabled} commit={value => commit({ op: 'bus.channel.rename', id: p.id, channel: i, name: value })} />{p.device_id === null && node.channels > 1 && <button className="icon-button" disabled={disabled} aria-label={tr("移除通道 {value}", { value: i + 1 })} onClick={() => setRemoveChannel(i)}><X size={13} /></button>}</div>)}</div>
@@ -83,7 +91,7 @@ function NodeActions({ node, input, sending, disabled, update }: { node: Exclude
   return <><ButtonToggle label={tr("静音")} checked={node.muted} caution disabled={disabled} onChange={muted => void update({ muted })} />
     {(node.kind === 'source' || node.kind === 'monitor' && !node.recorder || node.kind === 'plugin') && <ButtonToggle label={input ? tr("启用输入") : sending ? tr("启用发送") : tr("启用输出")} checked={node.enabled} disabled={disabled} onChange={enabled => void update({ enabled })} />}</>
 }
-function GainControl({ label, value, disabled, commit, children }: { label: string; value: number; disabled: boolean; commit: (volume: number) => Promise<unknown>; children: ReactNode }) {
+export function GainControl({ label, value, disabled, commit, children }: { label: string; value: number; disabled: boolean; commit: (volume: number) => Promise<unknown>; children: ReactNode }) {
   const [draft, setDraft] = useState<string | null>(null)
   const [invalid, setInvalid] = useState(false)
   const currentDraft = useRef<string | null>(null)

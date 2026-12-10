@@ -28,7 +28,7 @@ function signalOf(levels: Level[] | undefined, running: boolean) {
   return { db, signal: !running ? 'idle' : !levels?.length ? 'unavailable' : state === 'normal' && db === -Infinity ? 'silent' : state } as const
 }
 
-function ChannelLevel({ name, level, rms, running, idleLabel, missingLabel }: { name: string; level?: Level; rms?: number; running: boolean; idleLabel: string; missingLabel: string }) {
+export function ChannelLevel({ name, level, rms, running, idleLabel, missingLabel }: { name: string; level?: Level; rms?: number; running: boolean; idleLabel: string; missingLabel: string }) {
   const { db, signal } = signalOf(level ? [level] : undefined, running)
   const available = running && !!level
   const label = signal === 'idle' ? idleLabel : signal === 'unavailable' ? missingLabel : t(labels[signal])

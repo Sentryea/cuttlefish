@@ -1,4 +1,5 @@
 import { t } from './i18n'
+import { message } from './messages'
 import { useEffect, useState } from 'react'
 import { Trash2 } from 'lucide-react'
 import { Dialog, Notice } from './controls'
@@ -27,6 +28,8 @@ export function CreateProfile({ state, commit, disabled, close, created }: { sta
   const template = Object.hasOwn(templates, choice)
   const needsInput = template && choice !== 'safe-game-audio'
   const needsApp = ['voice-ducking', 'full-voice-and-ducking', 'safe-game-audio'].includes(choice)
+  const appCaptureError = needsApp ? io?.application_capture_error : null
+  const createDisabled = disabled || (needsInput && !uid) || (needsApp && (!app || !!appCaptureError))
   const sources = io?.inputs.filter(d => choice !== 'swap' || d.channels >= 2) ?? []
   const virtualInputs = state.devices.filter(d => d.io_uid && (choice !== 'swap' || d.channels >= 2))
   useEffect(() => {
@@ -48,7 +51,7 @@ export function CreateProfile({ state, commit, disabled, close, created }: { sta
       : saved ? { op: 'preset.create', preset: saved, name: n } : { op: 'profile.create', name: n })
     if (result) { close(); created() }
   }
-  return <Dialog title={t("新建方案")} close={close}><form onSubmit={e => { e.preventDefault(); if (!remove) void create() }}>
+  return <Dialog title={t("新建方案")} close={close}><form onSubmit={e => { e.preventDefault(); if (!remove && !createDisabled) void create() }}>
     <label className="form-field">{t("起点")}<ChoiceSelect label={t("起点")} value={choice} onChange={value => {
       setChoice(value); setRemove(false); setUid(''); setIO(null); setApp(''); setOutput(''); setError('')
     }} options={[
@@ -58,16 +61,19 @@ export function CreateProfile({ state, commit, disabled, close, created }: { sta
     ]} /></label>
     {needsInput && <label className="form-field">{t("输入设备")}<ChoiceSelect label={t("输入设备")} value={uid || null} onChange={setUid}
       placeholder={choice === 'swap' ? t("选择双通道输入…") : t("选择输入设备…")} options={deviceChoices(sources, virtualInputs, true)} /></label>}
-    {needsApp && <label className="form-field">{t("应用音频")}<ChoiceSelect label={t("应用音频")} value={app} onChange={setApp} options={[
-      { value: '', label: io && !io.applications.length ? t("请先让一个应用播放音频") : t("选择应用…") },
-      ...(io?.applications.map(a => ({ value: a.id, label: a.name })) ?? []),
-    ]} /></label>}
+    {needsApp && <label className="form-field">{t("应用音频")}
+      <ChoiceSelect label={t("应用音频")} value={app} onChange={setApp} disabled={!!appCaptureError} options={[
+        { value: '', label: io && !appCaptureError && !io.applications.length ? t("请先让一个应用播放音频") : t("选择应用…") },
+        ...(io?.applications.map(a => ({ value: a.id, label: a.name })) ?? []),
+      ]} />
+      {appCaptureError && <span className="warning" role="status">{message(appCaptureError)}</span>}
+    </label>}
     {template && <label className="form-field">{t("输出设备")}<ChoiceSelect label={t("输出设备")} value={output} onChange={setOutput}
       options={[{ value: '', label: t("不添加输出设备") }, ...deviceChoices(io?.outputs ?? [], state.devices, false)]} /></label>}
     {error && <Notice message={error} />}<label className="form-field">{t("方案名称")}<input autoFocus maxLength={64} placeholder={suggestedName} value={name} onChange={e => setName(e.target.value)} /></label>
     {remove && <p className="message">{t("删除预设「{saved}」？已经创建的方案会保留。", { saved: saved ?? '' })}</p>}
     <div className="dialog-actions">{saved && <button type="button" className="icon-button danger-text first" aria-label={t("删除预设")} title={t("删除预设")} disabled={disabled} onClick={() => setRemove(true)}><Trash2 size={15} /></button>}
       <button type="button" className="button" onClick={remove ? () => setRemove(false) : close}>{t("取消")}</button>{remove && saved ? <button type="button" className="button danger" disabled={disabled} onClick={async () => { if (await commit({ op: 'preset.delete', preset: saved })) { setChoice('blank'); setRemove(false) } }}>{t("确认删除预设")}</button>
-      : <button className="button primary" disabled={disabled || (needsInput && !uid) || (needsApp && !app)}>{t("创建方案")}</button>}</div>
+      : <button className="button primary" disabled={createDisabled}>{t("创建方案")}</button>}</div>
   </form></Dialog>
 }

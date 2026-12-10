@@ -1,5 +1,5 @@
 import { t } from './i18n'
-import { useEffect, useId, useRef, useState } from 'react'
+import { useCallback, useEffect, useId, useRef, useState } from 'react'
 import { ArrowLeft, ChevronRight, Ellipsis, PanelRightClose, PanelRightOpen, Play, Plus, Settings2, Square, Waypoints } from 'lucide-react'
 import type { Viewport } from '@xyflow/react'
 import { Dialog, Menu, StatusLabel } from './controls'
@@ -7,10 +7,12 @@ import { Patchbay, type CanvasFocus } from './Patchbay'
 import { Inspector } from './Inspector'
 import { AddNode } from './AddNode'
 import { wireKey, type Selected } from './graph'
-import type { IODevices, Profile, Status, Telemetry } from './protocol'
+import type { AudioApplications, IODevices, Profile, Status, Telemetry } from './protocol'
 import { messageOf, request, type Commit } from './engine'
 import { CreateProfile } from './CreateProfile'
 import { RuntimeMetrics } from './RuntimeMetrics'
+import { ApplicationMixer } from './ApplicationMixer'
+import { isWindows, screenshot } from './platform'
 
 export interface CanvasMemory { selected: Selected; viewport?: Viewport }
 export function Profiles({ state, profile: p, telemetry, commit, disabled, stale, reduced, memory, choose, view, openList, openCanvas, catalogCollapsed, toggleCatalog, onPreviewFit, onPreviewError }: {
@@ -35,6 +37,13 @@ export function Profiles({ state, profile: p, telemetry, commit, disabled, stale
     return () => { active = false }
   }, [ioAttempt, view])
   const controls = useRef<CanvasFocus | null>(null)
+  const updateApplications = useCallback((next: AudioApplications) => {
+    setIO(current => current ? { ...current, ...next } : current)
+  }, [])
+  function added(id: string, reveal: boolean) {
+    choose({ kind: 'node', id })
+    if (reveal) controls.current?.reveal(id)
+  }
   const selected = memory.selected
   const selection = selected?.kind === 'node' && !p.nodes.some(n => n.id === selected.id) || selected?.kind === 'wire' && !p.wires.some(w => wireKey(w) === selected.id) ? null : selected
   useEffect(() => {
@@ -74,7 +83,9 @@ export function Profiles({ state, profile: p, telemetry, commit, disabled, stale
         {catalogCollapsed ? <PanelRightOpen size={17} /> : <PanelRightClose size={17} />}
       </button></div>
       <AddNode profile={p} io={io} loading={loading} error={ioError} refresh={() => refreshIO(n => n + 1)} commit={commit} disabled={disabled} collapsed={catalogCollapsed} contentId={catalogId}
-        dropPosition={point => controls.current?.dropPosition(point)} added={(id, reveal) => { choose({ kind: 'node', id }); if (reveal) controls.current?.reveal(id) }} /></div>
+        dropPosition={point => controls.current?.dropPosition(point)} added={added}
+        renderMixer={isWindows && !screenshot ? visible => <ApplicationMixer key={p.id} visible={visible} profile={p} telemetry={telemetry}
+          commit={commit} disabled={disabled} onApplications={updateApplications} added={added} /> : undefined} /></div>
   const content = view === 'list' ? <ProfileList state={state} active={p.id} disabled={disabled} stale={stale} commit={commit} open={openCanvas} /> : canvas
   return <section className={`profile-page ${view === 'list' ? 'profile-list-page' : 'profile-canvas-page'}`}>{content}
     {dialog === 'remove' && <Dialog title={t("删除「{name}」？", { name: p.name })} close={() => setDialog(null)}><p>{t("此方案和接线将删除，绑定的虚拟设备会保留。")}</p><div className="dialog-actions"><button className="button" autoFocus onClick={() => setDialog(null)}>{t("取消")}</button><button className="button danger" disabled={disabled} onClick={() => void commit({ op: 'profile.delete', id: p.id }).then(s => { if (s) setDialog(null) })}>{t("删除方案")}</button></div></Dialog>}

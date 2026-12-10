@@ -53,7 +53,17 @@ export interface BackupPreview {
   profiles: { name: string; nodes: number }[]; devices: number; presets: number; effect_presets: number; plugin_paths: string[]
 }
 export interface PhysicalDevice { id: string; name: string; channels: number; sample_rate: number; is_default: boolean }
-export interface IODevices { system_capture?: boolean; media?: MediaCapabilities; inputs: PhysicalDevice[]; outputs: PhysicalDevice[]; virtual_devices?: VirtualDevice[]; applications: { id: string; name: string; icon?: string | null }[] }
+export interface AsioDriver { id: string; name: string }
+export type AsioProbe = { busy: true } | { busy: false; input: PhysicalDevice | null; output: PhysicalDevice | null }
+export type LegacyIO = { busy: true } | { busy: false; inputs: PhysicalDevice[]; outputs: PhysicalDevice[] }
+export interface AudioApplication { id: string; name: string; icon?: string | null }
+export interface AudioApplications { applications: AudioApplication[]; application_capture_error?: string | null }
+export interface ApplicationVolume { volume: number | null; muted: boolean | null; sessions: number; writable: boolean }
+export interface IODevices extends AudioApplications {
+  system_capture?: boolean; media?: MediaCapabilities; inputs: PhysicalDevice[]; outputs: PhysicalDevice[]; virtual_devices?: VirtualDevice[]
+  asio_drivers?: AsioDriver[] | null
+  legacy_io?: boolean
+}
 
 interface PluginEntry {
   id: string; name: string; stages: Stage[]
@@ -135,6 +145,7 @@ export type EditRequest = Edit & Placed<
   | ({ op: 'node.update'; node: NodeId; patch: NodePatch } & Target)
   | ({ op: 'node.move'; node: NodeId; position: Position } & Target)
   | ({ op: 'node.remove'; node: NodeId } & Target)
+  | ({ op: 'application.route'; node: NodeId; output: NodeId } & Target)
   | ({ op: 'wire.connect' | 'wire.disconnect'; from: Port; to: Port } & Target)
   | { op: 'device.create'; patch?: DevicePatch }
   | ({ op: 'device.update'; patch: DevicePatch } & Target)
@@ -147,6 +158,10 @@ export type EngineRequest =
   | { op: 'status' | 'io.list' | 'plugins.list' | 'plugins.scan' }
   | { op: 'plugins.probe'; plugin_id: string }
   | { op: 'device.volume'; id: number; node: NodeId; volume?: number }
+  | { op: 'io.asio'; uid: string }
+  | { op: 'io.legacy'; refresh?: boolean }
+  | { op: 'io.applications' }
+  | { op: 'application.volume'; uid: string; volume?: number; muted?: boolean }
   | { op: 'effect.parameters'; id: number; node: NodeId }
   | { op: 'sync'; revision?: number; profile_id?: number }
   | { op: 'profile.start' | 'profile.stop'; id: number; expected_revision?: number }
@@ -162,6 +177,10 @@ type OpResult<Op extends EngineRequest['op']> = Op extends 'sync' ? Sync
   : Op extends 'backup.create' ? { path: string; status: BackupStatus }
   : Op extends 'backup.inspect' ? BackupPreview
   : Op extends 'io.list' ? IODevices
+  : Op extends 'io.asio' ? AsioProbe
+  : Op extends 'io.legacy' ? LegacyIO
+  : Op extends 'io.applications' ? AudioApplications
+  : Op extends 'application.volume' ? ApplicationVolume
   : Op extends 'device.volume' ? { value: number | null; writable: boolean }
   : Op extends 'effect.parameters' ? { busy: boolean; parameters: PluginParameter[] }
   : Op extends 'plugins.list' | 'plugins.scan' | 'plugins.probe' ? PluginLibrary
