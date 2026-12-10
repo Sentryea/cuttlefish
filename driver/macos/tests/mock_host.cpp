@@ -343,6 +343,8 @@ void verify_clock(const Driver& driver, const Device& device, const Device& engi
 }
 
 void check_properties(const Driver& driver) {
+    assert(CFEqual(CFValue(get<CFStringRef>(driver, kPlugin, kAudioObjectPropertyName)).get(),
+                   CFSTR("cuttlefish Virtual Audio")));
     assert(CFEqual(CFValue(get<CFStringRef>(driver, kPlugin, kAudioPlugInPropertyBundleID)).get(),
                    CFSTR("io.soundrouter.driver")));
     assert(get<AudioClassID>(driver, kPlugin, kAudioObjectPropertyClass) == kAudioPlugInClassID);

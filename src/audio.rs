@@ -2132,7 +2132,7 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
-    #[ignore = "requires the installed HAL driver and both Pass-Thru QA boards in SoundRouter"]
+    #[ignore = "requires the installed cuttlefish HAL and both Pass-Thru QA devices"]
     fn two_virtual_boards_route_without_leaking() {
         const RATE: u32 = 48_000;
         const AMPLITUDE: f32 = 0.125;
@@ -2147,7 +2147,7 @@ mod tests {
 
         let host = cpal::default_host();
         let mut streams = Vec::new();
-        for (name, hz, channel) in [("SoundRouter QA A", 997.0, 0), ("SoundRouter QA B", 613.0, 1)] {
+        for (name, hz, channel) in [("cuttlefish QA A", 997.0, 0), ("cuttlefish QA B", 613.0, 1)] {
             let device = host.devices().unwrap().find(|device| {
                 device.id().is_ok_and(|id| id.id().starts_with("io.soundrouter.device."))
                     && device.description().is_ok_and(|desc| desc.name() == name)

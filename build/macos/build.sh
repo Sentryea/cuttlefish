@@ -31,8 +31,17 @@ install -m 644 build/macos/Info.plist "$bundle/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Add :CFBundleShortVersionString string $version" "$bundle/Contents/Info.plist"
 install -m 644 icons/icon.icns "$bundle/Contents/Resources/cuttlefish.icns"
 mkdir -p "$stage/HAL" "$stage/install-scripts" "$stage/remove-scripts"
-install -m 755 build/macos/driver-package-action.sh "$stage/install-scripts/preinstall"
-install -m 755 build/macos/driver-package-action.sh "$stage/remove-scripts/postinstall"
+for scripts in "$stage/install-scripts" "$stage/remove-scripts"; do
+    install -m 644 build/macos/driver-package-action.sh "$scripts/driver-package-action.sh"
+done
+package_hook() {
+    local hook=$1 action=$2
+    printf '#!/bin/sh\nexec /bin/sh "$(/usr/bin/dirname "$0")/driver-package-action.sh" %s "$3"\n' "$action" > "$hook"
+    chmod 755 "$hook"
+}
+package_hook "$stage/install-scripts/preinstall" check
+package_hook "$stage/install-scripts/postinstall" finish
+package_hook "$stage/remove-scripts/postinstall" remove
 bash "$project/driver/macos/build.sh" "$stage/HAL"
 signing=()
 identity=${CUTTLEFISH_INSTALLER_SIGNING_IDENTITY:-${SOUNDROUTER_INSTALLER_SIGNING_IDENTITY:-}}

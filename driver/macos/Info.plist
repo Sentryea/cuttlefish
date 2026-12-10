@@ -4,6 +4,8 @@
 <dict>
     <key>CFBundleDevelopmentRegion</key>
     <string>en</string>
+    <key>CFBundleDisplayName</key>
+    <string>cuttlefish Virtual Audio</string>
     <key>CFBundleExecutable</key>
     <string>cuttlefish</string>
     <key>CFBundleIdentifier</key>
@@ -15,7 +17,7 @@
     <key>CFBundlePackageType</key>
     <string>BNDL</string>
     <key>CFBundleVersion</key>
-    <string>4</string>
+    <string>5</string>
     <key>LSMinimumSystemVersion</key>
     <string>11.0</string>
     <key>CFPlugInFactories</key>

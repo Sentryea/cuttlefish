@@ -15,9 +15,11 @@ esac
 
 mkdir -p "$1"
 output=$(cd "$1" && pwd)
-target="$output/SoundRouter.driver"
-# Keep the installed bundle path and HAL identities so this replaces, rather
-# than coexists with, the driver already serving the user's virtual endpoints.
+target="$output/cuttlefish.driver"
+if [[ -e "$output/SoundRouter.driver" || -L "$output/SoundRouter.driver" ]]; then
+    printf 'Use a clean build directory. To update an installed driver, use the cuttlefish installer.\n' >&2
+    exit 73
+fi
 if [[ -e "$target" || -L "$target" ]]; then
     if [[ -L "$target" || -L "$target/Contents" || -L "$target/Contents/Info.plist" ]] ||
         [[ $(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$target/Contents/Info.plist" 2>/dev/null) != io.soundrouter.driver ]]; then
@@ -29,7 +31,7 @@ fi
 stage=$(mktemp -d "$output/.cuttlefish-driver.XXXXXX")
 keep_stage=0
 trap 'if [[ $keep_stage == 0 ]]; then find "$stage" -depth -delete; fi' EXIT
-bundle="$stage/SoundRouter.driver"
+bundle="$stage/cuttlefish.driver"
 mkdir -p "$bundle/Contents/MacOS"
 install -m 644 "$source_dir/Info.plist" "$bundle/Contents/Info.plist"
 version=$(cargo metadata --locked --no-deps --format-version=1 --manifest-path "$source_dir/../../Cargo.toml" |

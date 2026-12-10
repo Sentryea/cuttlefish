@@ -15,6 +15,8 @@ pub(super) enum Action {
 pub(super) enum Installation {
     Installed,
     Absent,
+    #[cfg(target_os = "macos")]
+    Legacy,
     #[cfg(windows)]
     Staged,
     #[cfg(windows)]

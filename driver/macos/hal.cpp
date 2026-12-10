@@ -531,7 +531,7 @@ OSStatus plugin_property(Property& prop) {
         case kAudioObjectPropertyBaseClass: return prop.value(kAudioObjectClassID);
         case kAudioObjectPropertyClass: return prop.value(kAudioPlugInClassID);
         case kAudioObjectPropertyOwner: return prop.value(kAudioObjectSystemObject);
-        case kAudioObjectPropertyName:
+        case kAudioObjectPropertyName: return prop.cf(CFSTR("cuttlefish Virtual Audio"));
         case kAudioObjectPropertyManufacturer: return prop.cf(CFSTR("cuttlefish"));
         case kAudioPlugInPropertyBundleID: return prop.cf(CFSTR("io.soundrouter.driver"));
         case kAudioPlugInPropertyResourceBundle: return prop.cf(CFSTR(""));

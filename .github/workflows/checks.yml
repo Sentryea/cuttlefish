@@ -66,17 +66,8 @@ jobs:
           bash native/macos/check.sh
           bash driver/macos/test.sh
           bash native/macos/tests/vst3/run.sh
-      - name: Install and remove the embedded HAL on the disposable runner
+      - name: Install, migrate and remove the embedded HAL on the disposable runner
         if: runner.os == 'macOS' && runner.environment == 'github-hosted'
-        run: |
-          set -euo pipefail
-          resources="dist/$(node build/release-version.mjs)/macos/cuttlefish.app/Contents/Resources"
-          hal=/Library/Audio/Plug-Ins/HAL/SoundRouter.driver
-          [[ ! -e "$hal" && ! -L "$hal" ]]
-          if pkgutil --pkg-info io.soundrouter.virtualaudio >/dev/null 2>&1; then exit 1; fi
-          sudo /usr/sbin/installer -pkg "$resources/cuttlefish Virtual Audio.pkg" -target /
-          [[ $(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$hal/Contents/Info.plist") == io.soundrouter.driver ]]
-          pkgutil --pkg-info io.soundrouter.virtualaudio
-          sudo /usr/sbin/installer -pkg "$resources/Uninstall cuttlefish Virtual Audio.pkg" -target /
-          [[ ! -e "$hal" && ! -L "$hal" ]]
-          if pkgutil --pkg-info io.soundrouter.virtualaudio >/dev/null 2>&1; then exit 1; fi
+        env:
+          CUTTLEFISH_TEST_RUNNER: ${{ runner.environment }}
+        run: bash build/macos/test-driver-packages.sh
