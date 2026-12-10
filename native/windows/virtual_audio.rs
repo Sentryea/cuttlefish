@@ -54,7 +54,12 @@ impl Publisher {
     }
 
     fn backend_name(value: Option<&std::ffi::OsStr>) -> &'static str {
-        if value == Some(std::ffi::OsStr::new("uac2")) { "uac2" } else { "portcls" }
+        match value.and_then(std::ffi::OsStr::to_str) {
+            Some("uac2") => "uac2",
+            Some("portcls") => "portcls",
+            _ if cfg!(feature = "windows-uac2-preview") => "uac2",
+            _ => "portcls",
+        }
     }
 
     fn select(access: BridgeAccess, backend: &str) -> Self {

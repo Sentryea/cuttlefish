@@ -40,21 +40,20 @@ fn import(session: &Session, id: u64) -> TcpStream {
 }
 
 #[test]
-fn only_the_literal_opt_in_selects_uac2() {
+fn explicit_backend_overrides_the_build_default() {
     use super::super::super::Publisher as Selected;
-    for value in [
-        None,
-        Some(""),
-        Some("UAC2"),
-        Some("uac2 "),
-        Some("portcls"),
-        Some("1"),
-    ] {
-        assert!(matches!(
-            Selected::select(BridgeAccess::default(), Selected::backend_name(value.map(OsStr::new))),
-            Selected::PortCls(_)
-        ));
+    let default = if cfg!(feature = "windows-uac2-preview") {
+        "uac2"
+    } else {
+        "portcls"
+    };
+    for value in [None, Some(""), Some("UAC2"), Some("uac2 "), Some("1")] {
+        assert_eq!(Selected::backend_name(value.map(OsStr::new)), default);
     }
+    assert!(matches!(
+        Selected::select(BridgeAccess::default(), Selected::backend_name(Some(OsStr::new("portcls")))),
+        Selected::PortCls(_)
+    ));
     assert!(matches!(
         Selected::select(BridgeAccess::default(), Selected::backend_name(Some(OsStr::new("uac2")))),
         Selected::Uac2(_)

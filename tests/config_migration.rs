@@ -82,6 +82,7 @@ impl Drop for Session {
 }
 
 #[test]
+#[cfg(not(all(windows, feature = "windows-uac2-preview")))]
 fn default_migrates_every_sibling_and_explicit_old_alias_connects_same_engine() {
     let mut session = Session::new();
     let source = session.source();
@@ -108,6 +109,7 @@ fn default_migrates_every_sibling_and_explicit_old_alias_connects_same_engine() 
 }
 
 #[test]
+#[cfg(not(all(windows, feature = "windows-uac2-preview")))]
 fn default_keeps_in_use_legacy_session_and_only_migrates_after_it_exits() {
     let mut session = Session::new();
     let source = session.source();
@@ -128,6 +130,7 @@ fn default_keeps_in_use_legacy_session_and_only_migrates_after_it_exits() {
 }
 
 #[test]
+#[cfg(not(all(windows, feature = "windows-uac2-preview")))]
 fn populated_target_is_preserved_and_running_legacy_still_wins_until_idle() {
     let mut session = Session::new();
     let source = session.source();

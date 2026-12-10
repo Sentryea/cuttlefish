@@ -27,11 +27,23 @@ use std::{ffi::OsString, path::PathBuf};
 
 const WINDOWS_CLI: bool = cfg!(all(windows, feature = "windows-cli", not(feature = "desktop")));
 
+fn default_store() -> Result<PathBuf, String> {
+    #[cfg(all(windows, feature = "windows-uac2-preview"))]
+    return platform::usb_preview_config();
+    #[cfg(not(all(windows, feature = "windows-uac2-preview")))]
+    config::path()
+}
+
 fn print_help() {
     let command = if WINDOWS_CLI { "cuttlefish-cli" } else { "cuttlefish" };
     println!("{command}\n");
     #[cfg(feature = "desktop")]
     println!("  {command}                       打开桌面，连接或启动本机引擎");
+    let default_config = if cfg!(all(windows, feature = "windows-uac2-preview")) {
+        r"%LOCALAPPDATA%\cuttlefish-uac2-preview\Boards.ron"
+    } else {
+        "~/.config/cuttlefish/Boards.ron（支持 XDG_CONFIG_HOME）"
+    };
     println!(
         "  {command} engine serve          前台运行引擎
   {command} engine start          在后台启动或连接引擎
@@ -44,8 +56,7 @@ fn print_help() {
   {command} request <JSON>        发送本地协议命令
 
   --config <Boards.ron>             使用指定存档，可放在命令前后
-                                    默认：~/.config/cuttlefish/Boards.ron
-                                    绝对 XDG_CONFIG_HOME 可替换 ~/.config
+                                    默认：{default_config}
   --no-virtual-devices              不发布系统端点"
     );
     #[cfg(feature = "desktop")]
@@ -120,7 +131,7 @@ fn run(args: impl IntoIterator<Item = OsString>) -> Result<(), String> {
             return Ok(());
         }
     }
-    let store = file.map_or_else(config::path, Ok);
+    let store = file.map_or_else(default_store, Ok);
     if words.is_empty() {
         #[cfg(feature = "desktop")]
         {

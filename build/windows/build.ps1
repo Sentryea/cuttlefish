@@ -3,7 +3,9 @@
 param(
     [Parameter(ParameterSetName = 'PortCls', Position = 0)][string]$DriverPackage,
     [Parameter(ParameterSetName = 'PortCls')][switch]$RequireSignedDriver,
-    [Parameter(ParameterSetName = 'Uac2', Mandatory)][string]$Uac2Installer
+    [Parameter(ParameterSetName = 'Uac2', Mandatory)][string]$Uac2Installer,
+    [Alias('PreviewOutputDirectory')][string]$OutputDirectory,
+    [switch]$WithAsio
 )
 $ErrorActionPreference = 'Stop'
 $preview = $PSCmdlet.ParameterSetName -eq 'Uac2'
@@ -27,7 +29,7 @@ try {
     $version = node build/release-version.mjs
     if ($LASTEXITCODE) { exit $LASTEXITCODE }
     $flavor = if ($preview) { 'windows-uac2-preview' } else { 'windows' }
-    $outputPath = "dist/$version/$flavor"
+    $outputPath = if ($OutputDirectory) { $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputDirectory) } else { "dist/$version/$flavor" }
     $assemblyPath = if ($preview) { "$outputPath.partial" } else { $outputPath }
     if ($preview -and ((Test-Path -LiteralPath $outputPath) -or (Test-Path -LiteralPath $assemblyPath))) {
         throw "Move the existing preview or partial assembly at $outputPath or $assemblyPath aside before rebuilding."
@@ -46,10 +48,13 @@ try {
         & (Join-Path $PSScriptRoot 'build-setup.ps1') -DriverPackage $DriverPackage -OutputDirectory $driverOutput -RequireSignedDriver:$RequireSignedDriver
         $env:CUTTLEFISH_WINDOWS_SETUP = Join-Path $driverOutput 'CuttlefishDriverSetup.exe'
     }
-    cargo build --release --locked --no-default-features --features windows-cli
+    $audioFeatures = @('windows-legacy-io')
+    if ($preview) { $audioFeatures += 'windows-uac2-preview' }
+    if ($WithAsio) { $audioFeatures += 'windows-asio' }
+    cargo build --release --locked --no-default-features --features ((@('windows-cli') + $audioFeatures) -join ',')
     if ($LASTEXITCODE) { exit $LASTEXITCODE }
     Copy-Item -LiteralPath $desktop -Destination $cli
-    cargo build --release --locked --features windows-desktop
+    cargo build --release --locked --features ((@('windows-desktop') + $audioFeatures) -join ',')
     if ($LASTEXITCODE) { exit $LASTEXITCODE }
 
     $version = node build/release-version.mjs $cli
@@ -64,14 +69,15 @@ try {
         if (!$preview) { $copy.FullName }
     }
     Copy-Item -LiteralPath 'native/windows/uac2/LICENSE-Virtual-Cables.txt' -Destination $output.FullName
+    Copy-Item -LiteralPath 'native/windows/LICENSE-PortAudio.txt' -Destination $output.FullName
     $driver = New-Item -ItemType Directory -Force -Path (Join-Path $output.FullName 'Driver')
     if ($preview) {
         $payload = Copy-Item -LiteralPath $installer.FullName -Destination (Join-Path $driver.FullName 'USBip-0.9.8.1-x64.exe') -PassThru
         if ((Get-FileHash -LiteralPath $payload.FullName -Algorithm SHA256).Hash -ne $hash) {
             throw 'The copied USBip installer differs from the validated input; preview not published.'
         }
-        Copy-Item -LiteralPath 'native/windows/uac2/LICENSE-usbip-win2.txt', 'native/windows/uac2/UAC2-PREVIEW.md', 'build/windows/Start-UAC2-Preview.cmd' -Destination $output.FullName
-        Rename-Item -LiteralPath $output.FullName -NewName $flavor -PassThru | Select-Object -ExpandProperty FullName
+        Copy-Item -LiteralPath 'native/windows/uac2/LICENSE-usbip-win2.txt', 'native/windows/uac2/UAC2-PREVIEW.md' -Destination $output.FullName
+        Rename-Item -LiteralPath $output.FullName -NewName (Split-Path -Leaf $outputPath) -PassThru | Select-Object -ExpandProperty FullName
         return
     }
     $driverFiles = Get-ChildItem -LiteralPath $driverOutput -File

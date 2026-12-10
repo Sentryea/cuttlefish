@@ -8,8 +8,8 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 if ($env:OS -ne 'Windows_NT') { throw 'Run this script on Windows with the MSVC Rust toolchain.' }
-if ($ProcessIsolation -and [Environment]::OSVersion.Version.Build -lt 20348) {
-    throw 'Process loopback requires Windows build 20348 or later.'
+if ($ProcessIsolation -and [Environment]::OSVersion.Version.Build -lt 19041) {
+    throw 'Process loopback requires Windows 10 version 2004 (build 19041) or later.'
 }
 Push-Location (Join-Path $PSScriptRoot '../..')
 try {
@@ -17,7 +17,7 @@ try {
     Get-Command cargo, ffmpeg, ffprobe -ErrorAction Stop | Out-Null
     cargo test --locked --manifest-path native/windows/uac2/Cargo.toml
     if ($LASTEXITCODE) { exit $LASTEXITCODE }
-    cargo test --locked
+    cargo test --locked --features windows-legacy-io
     if ($LASTEXITCODE) { exit $LASTEXITCODE }
     cargo build --locked --no-default-features
     if ($LASTEXITCODE) { exit $LASTEXITCODE }
@@ -37,6 +37,8 @@ try {
     }
     if ($Devices) {
         cargo test --locked --no-default-features --bin cuttlefish windows_wasapi_read_only_smoke -- --ignored --nocapture
+        if ($LASTEXITCODE) { exit $LASTEXITCODE }
+        cargo test --locked --no-default-features --features windows-legacy-io --bin cuttlefish windows_legacy_hosts_read_only_enumeration -- --ignored --nocapture
         if ($LASTEXITCODE) { exit $LASTEXITCODE }
     }
     if ($VirtualDevices) {

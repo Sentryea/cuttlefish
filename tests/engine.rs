@@ -149,6 +149,32 @@ fn background_engine_releases_redirected_cli_output_while_remaining_available() 
     assert_eq!(session.json(&["status", "--json"])["pid"], started["pid"]);
 }
 
+#[cfg(all(windows, feature = "windows-uac2-preview", not(feature = "windows-desktop")))]
+#[test]
+fn usb_preview_executable_uses_the_existing_preview_store_without_a_script() {
+    let session = Session::new("usb-preview-default");
+    let store = session.0.join("cuttlefish-uac2-preview").join("Boards.ron");
+    fs::create_dir(store.parent().unwrap()).unwrap();
+    fs::write(&store, EMPTY).unwrap();
+    let preview = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_cuttlefish"))
+            .env("LOCALAPPDATA", &session.0)
+            .env_remove("CUTTLEFISH_WINDOWS_BACKEND")
+            .arg("--no-virtual-devices")
+            .args(args)
+            .output().unwrap()
+    };
+    let started = preview(&["engine", "start", "--json"]);
+    let status = preview(&["status", "--json"]);
+    let stopped = preview(&["engine", "stop", "--json"]);
+    assert!(stopped.status.success());
+    let started = state(started);
+    assert_eq!(state(status)["pid"], started["pid"]);
+    assert_eq!(started["windows_virtual_backend"], "uac2");
+    assert_eq!(started["profiles"][0]["name"], "Studio");
+    assert_eq!(fs::canonicalize(started["config_path"].as_str().unwrap()).unwrap(), fs::canonicalize(store).unwrap());
+}
+
 #[test]
 fn a_large_reply_stays_complete_while_another_client_is_subscribed() {
     let session = Session::new("large");
