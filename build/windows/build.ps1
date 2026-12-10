@@ -9,6 +9,13 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $preview = $PSCmdlet.ParameterSetName -eq 'Uac2'
+if ($WithAsio) {
+    if ([string]::IsNullOrWhiteSpace($env:CPAL_ASIO_DIR)) {
+        throw 'Set CPAL_ASIO_DIR to the extracted ASIOSDK directory before building with -WithAsio.'
+    }
+    $asioLicense = Get-Item -LiteralPath (Join-Path $env:CPAL_ASIO_DIR 'LICENSE.txt')
+    if ($asioLicense -isnot [IO.FileInfo]) { throw 'The ASIO SDK LICENSE.txt must be a file.' }
+}
 if ($preview) {
     $installer = Get-Item -LiteralPath $Uac2Installer
     if ($installer -isnot [IO.FileInfo]) { throw '-Uac2Installer must name the original x64 installer file.' }
@@ -70,6 +77,9 @@ try {
     }
     Copy-Item -LiteralPath 'native/windows/uac2/LICENSE-Virtual-Cables.txt' -Destination $output.FullName
     Copy-Item -LiteralPath 'native/windows/LICENSE-PortAudio.txt' -Destination $output.FullName
+    if ($WithAsio) {
+        Copy-Item -LiteralPath $asioLicense.FullName -Destination (Join-Path $output.FullName 'LICENSE-ASIO-SDK.txt')
+    }
     $driver = New-Item -ItemType Directory -Force -Path (Join-Path $output.FullName 'Driver')
     if ($preview) {
         $payload = Copy-Item -LiteralPath $installer.FullName -Destination (Join-Path $driver.FullName 'USBip-0.9.8.1-x64.exe') -PassThru
