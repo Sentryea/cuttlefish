@@ -103,6 +103,26 @@ pub enum StreamState {
     Failed,
 }
 
+#[cfg(all(windows, feature = "windows-asio"))]
+#[path = "../native/windows/asio.rs"]
+pub(crate) mod asio;
+#[cfg(all(windows, feature = "windows-legacy-io"))]
+#[path = "../native/windows/legacy_io.rs"]
+pub(crate) mod legacy_io;
+
+pub(crate) fn advanced_windows_device(uid: &str) -> bool {
+    uid.starts_with("asio:") || legacy_windows_device(uid)
+}
+
+pub(crate) fn legacy_windows_device(uid: &str) -> bool {
+    uid.starts_with("ks:") || uid.starts_with("mme:")
+}
+
+#[cfg(windows)]
+pub(crate) const DEFAULT_INPUT: &str = "cuttlefish:default-input";
+#[cfg(windows)]
+pub(crate) const DEFAULT_OUTPUT: &str = "cuttlefish:default-output";
+
 /// A capture or playback device the user can pick from.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct DeviceInfo {
@@ -318,9 +338,15 @@ struct Opened {
 
 enum DeviceStream {
     Network(network::Stream),
-    Physical { _stream: cpal::Stream },
+    Physical {
+        _stream: cpal::Stream,
+        #[cfg(all(windows, feature = "windows-asio"))]
+        asio_lease: Option<Arc<()>>,
+    },
     #[cfg(any(target_os = "macos", target_os="linux", windows))]
     Native { _stream: crate::virtual_audio::Stream },
+    #[cfg(all(windows, feature = "windows-legacy-io"))]
+    Legacy { _stream: legacy_io::Stream },
 }
 
 /// What the engine knows about one place of the board.
@@ -659,7 +685,13 @@ fn watch(slots: &mut [Slot], infos: &mut [StreamInfo], dt: f32) {
             true
         } else if slot.silent >= SILENT_LIMIT && !(cfg!(windows) && matches!(slot.target, Some(Target::System | Target::Application(_)))) {
             info.state = StreamState::Failed;
-            info.error = "the device stopped delivering audio".to_owned();
+            info.error = match &slot.target {
+                #[cfg(all(windows, feature = "windows-asio"))]
+                Some(Target::Device(id)) if id.starts_with("asio:") && info.frames == 0 => {
+                    "ASIO 驱动没有交付音频。请在驱动控制面板启用设备，确认未被其他程序占用，然后重新启动方案。".into()
+                }
+                _ => "the device stopped delivering audio".into(),
+            };
             true
         } else {
             false
@@ -733,6 +765,8 @@ fn reopen(
                     while live.load(Ordering::Relaxed) {
                         let failure = match &stream {
                             DeviceStream::Network(s) => s.error(),
+                            #[cfg(all(windows, feature = "windows-legacy-io"))]
+                            DeviceStream::Legacy { _stream } => _stream.error(),
                             #[cfg(any(windows, target_os="linux"))]
                             DeviceStream::Native { _stream } => _stream.error(),
                             _ => None,
@@ -1480,6 +1514,12 @@ fn to_f32(format: SampleFormat, data: &cpal::Data, out: &mut Vec<f32>) {
                 .iter()
                 .map(|v| (*v as f32 - 32768.0) / 32768.0),
         ),
+        SampleFormat::I24 => out.extend(data.as_slice::<cpal::I24>().unwrap_or(&[]).iter()
+            .map(|sample| sample.inner() as f32 / 8_388_608.0)),
+        SampleFormat::I32 => out.extend(data.as_slice::<i32>().unwrap_or(&[]).iter()
+            .map(|sample| *sample as f32 / 2_147_483_648.0)),
+        SampleFormat::F64 => out.extend(data.as_slice::<f64>().unwrap_or(&[]).iter()
+            .map(|sample| *sample as f32)),
         _ => {}
     }
 }
@@ -1509,6 +1549,27 @@ fn from_f32(format: SampleFormat, data: &mut cpal::Data, from: &[f32]) {
                 }
             }
         }
+        SampleFormat::I24 => {
+            if let Some(out) = data.as_slice_mut::<cpal::I24>() {
+                for (value, sample) in out.iter_mut().zip(from) {
+                    *value = cpal::I24::new((sample.clamp(-1.0, 1.0) * 8_388_607.0) as i32).unwrap_or_default();
+                }
+            }
+        }
+        SampleFormat::I32 => {
+            if let Some(out) = data.as_slice_mut::<i32>() {
+                for (value, sample) in out.iter_mut().zip(from) {
+                    *value = (f64::from(sample.clamp(-1.0, 1.0)) * 2_147_483_647.0) as i32;
+                }
+            }
+        }
+        SampleFormat::F64 => {
+            if let Some(out) = data.as_slice_mut::<f64>() {
+                for (value, sample) in out.iter_mut().zip(from) {
+                    *value = f64::from(sample.clamp(-1.0, 1.0));
+                }
+            }
+        }
         _ => {}
     }
 }
@@ -1520,15 +1581,49 @@ fn open(
 ) -> Result<Opened, String> {
     match target {
         Target::Device(id) => {
-            let id = id.parse().map_err(|_| "Invalid audio device ID".to_owned())?;
             #[cfg(target_os = "macos")]
             if _with_input { crate::virtual_audio::input_permission(side == Side::Source)?; }
-            let device = cpal::default_host().device_by_id(&id)
-                .ok_or_else(|| "Reconnect this audio device or choose another one.".to_owned())?;
-            match side {
-                Side::Source => open_input(&device, index, ticket, shared, engine_rate),
-                Side::Monitor => open_output(&device, index, ticket, shared, engine_rate),
+            let open_device = |device: &Device| match side {
+                Side::Source => open_input(device, index, ticket, shared, engine_rate),
+                Side::Monitor => open_output(device, index, ticket, shared, engine_rate),
+            };
+            #[cfg(all(windows, feature = "windows-legacy-io"))]
+            if legacy_windows_device(id) {
+                return open_callback_stream(side, target, index, ticket, shared, engine_rate, bridge);
             }
+            #[cfg(all(windows, not(feature = "windows-legacy-io")))]
+            if legacy_windows_device(id) {
+                return Err("此构建未包含 KS 或 MME 支持。".into());
+            }
+            #[cfg(all(windows, not(feature = "windows-asio")))]
+            if id.starts_with("asio:") {
+                return Err("此构建未包含 ASIO 支持。".into());
+            }
+            #[cfg(windows)]
+            if id == if side == Side::Source { DEFAULT_INPUT } else { DEFAULT_OUTPUT } {
+                let host = cpal::default_host();
+                let device = if side == Side::Source { host.default_input_device() } else { host.default_output_device() }
+                    .ok_or("当前没有 Windows 默认音频设备。")?;
+                if device.id().ok().is_some_and(|id| crate::virtual_audio::owns_endpoint(&id)) {
+                    return Err("Windows 默认端点是 cuttlefish 虚拟设备。请直接选择这台虚拟设备。".into());
+                }
+                return open_device(&device);
+            }
+            let id: cpal::DeviceId = id.parse().map_err(|_| "Invalid audio device ID".to_owned())?;
+            #[cfg(all(windows, feature = "windows-asio"))]
+            if id.host() == cpal::HostId::Asio {
+                return asio::with_device(&id, |device, lease| {
+                    let mut opened = open_device(device)?;
+                    if let DeviceStream::Physical { asio_lease, .. } = &mut opened.stream {
+                        *asio_lease = Some(lease);
+                    }
+                    Ok(opened)
+                });
+            }
+            let host = cpal::host_from_id(id.host()).map_err(|err| err.to_string())?;
+            let device = host.device_by_id(&id)
+                .ok_or_else(|| "Reconnect this audio device or choose another one.".to_owned())?;
+            open_device(&device)
         }
         Target::MediaInput { .. } | Target::MediaOutput { .. } => unreachable!("media has no device stream"),
         #[cfg(any(windows, target_os="macos", target_os="linux"))]
@@ -1577,10 +1672,16 @@ fn open_callback_stream(
             }
         }
     };
-    let (stream, rate) = match target {
+    let (stream, channels, rate) = match target {
         Target::Network { settings, .. } => {
             let dir = if side == Side::Source {network::Direction::Receive} else {network::Direction::Send};
-            let (s,_,rate)=network::try_open(settings,dir,on_frames)?; (DeviceStream::Network(s),rate)
+            let (stream, _, rate) = network::try_open(settings, dir, on_frames)?;
+            (DeviceStream::Network(stream), channels, rate)
+        }
+        #[cfg(all(windows, feature = "windows-legacy-io"))]
+        Target::Device(id) => {
+            let (stream, channels, rate) = legacy_io::open(id, side == Side::Source, on_frames)?;
+            (DeviceStream::Legacy { _stream: stream }, channels, rate)
         }
         #[cfg(any(windows, target_os="macos", target_os="linux"))]
         other => {
@@ -1595,7 +1696,8 @@ fn open_callback_stream(
                     (stream, format.sample_rate)
                 }
                 _ => unreachable!(),
-            }; (DeviceStream::Native {_stream:stream},rate)
+            };
+            (DeviceStream::Native { _stream: stream }, channels, rate)
         }
         #[cfg(not(any(windows, target_os="macos", target_os="linux")))]
         _ => unreachable!(),
@@ -1616,9 +1718,9 @@ fn open_callback_stream(
 
 fn open_input(device: &Device, index: usize, ticket: u64, shared: &Arc<Mutex<Shared>>, engine_rate:u32) -> Result<Opened, String> {
     let supported = device.default_input_config().map_err(|err| err.to_string())?;
-    let rate = f64::from(supported.sample_rate());
     let format = supported.sample_format();
-    let config: StreamConfig = supported.into();
+    let config = physical_config(device, supported, true)?;
+    let rate = f64::from(config.sample_rate);
     let channels = usize::from(config.channels);
 
     let buf = Arc::new(Mutex::new(Elastic::new(
@@ -1640,7 +1742,11 @@ fn open_input(device: &Device, index: usize, ticket: u64, shared: &Arc<Mutex<Sha
         .map_err(|err| err.to_string())?;
     stream.play().map_err(|err| err.to_string())?;
     Ok(Opened {
-        stream: DeviceStream::Physical { _stream: stream },
+        stream: DeviceStream::Physical {
+            _stream: stream,
+            #[cfg(all(windows, feature = "windows-asio"))]
+            asio_lease: None,
+        },
         handle: Handle {
             buf,
             channels,
@@ -1653,9 +1759,9 @@ fn open_input(device: &Device, index: usize, ticket: u64, shared: &Arc<Mutex<Sha
 
 fn open_output(device: &Device, index: usize, ticket: u64, shared: &Arc<Mutex<Shared>>, engine_rate:u32) -> Result<Opened, String> {
     let supported = device.default_output_config().map_err(|err| err.to_string())?;
-    let rate = f64::from(supported.sample_rate());
     let format = supported.sample_format();
-    let config: StreamConfig = supported.into();
+    let config = physical_config(device, supported, false)?;
+    let rate = f64::from(config.sample_rate);
     let channels = usize::from(config.channels);
 
     let buf = Arc::new(Mutex::new(Elastic::new(
@@ -1677,7 +1783,11 @@ fn open_output(device: &Device, index: usize, ticket: u64, shared: &Arc<Mutex<Sh
         .map_err(|err| err.to_string())?;
     stream.play().map_err(|err| err.to_string())?;
     Ok(Opened {
-        stream: DeviceStream::Physical { _stream: stream },
+        stream: DeviceStream::Physical {
+            _stream: stream,
+            #[cfg(all(windows, feature = "windows-asio"))]
+            asio_lease: None,
+        },
         handle: Handle {
             buf,
             channels,
@@ -1688,9 +1798,19 @@ fn open_output(device: &Device, index: usize, ticket: u64, shared: &Arc<Mutex<Sh
     })
 }
 
+fn physical_config(
+    _device: &Device, supported: cpal::SupportedStreamConfig, _input: bool,
+) -> Result<StreamConfig, String> {
+    #[cfg(all(windows, feature = "windows-asio"))]
+    if _device.id().ok().is_some_and(|id| id.host() == cpal::HostId::Asio) {
+        return asio::stream_config(_device, supported, _input);
+    }
+    Ok(supported.into())
+}
+
 // --- the devices of this machine ---------------------------------------------
 
-/// The default endpoint is first. SoundRouter's own endpoints use a separate
+/// The default endpoint is first. cuttlefish's own endpoints use a separate
 /// bridge, so they cannot be accidentally wired back into themselves.
 pub fn input_devices() -> Vec<DeviceInfo> {
     devices(true)
@@ -1698,6 +1818,18 @@ pub fn input_devices() -> Vec<DeviceInfo> {
 
 pub fn output_devices() -> Vec<DeviceInfo> {
     devices(false)
+}
+
+#[cfg(windows)]
+pub(crate) fn follow_default(devices: &[DeviceInfo], input: bool) -> DeviceInfo {
+    let actual = devices.iter().find(|device| device.is_default);
+    DeviceInfo {
+        id: if input { DEFAULT_INPUT } else { DEFAULT_OUTPUT }.into(),
+        name: "跟随系统默认".into(),
+        channels: actual.map_or(2, |device| device.channels.min(crate::model::MAX_CHANNELS)),
+        is_default: false,
+        sample_rate: actual.map_or(0, |device| device.sample_rate),
+    }
 }
 
 fn devices(input: bool) -> Vec<DeviceInfo> {

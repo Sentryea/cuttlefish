@@ -17,8 +17,65 @@ fn set_product_version() {
     println!("cargo:rustc-env=CUTTLEFISH_PRODUCT_VERSION={product}");
 }
 
+fn build_windows_legacy_io() {
+    use std::{env, path::PathBuf, process::Command};
+
+    assert_eq!(
+        env::var("CARGO_CFG_TARGET_ENV").as_deref(),
+        Ok("msvc"),
+        "windows-legacy-io requires a Windows MSVC Rust target and the Windows SDK"
+    );
+    let script = "build/windows/build-legacy-io.ps1";
+    println!("cargo:rerun-if-changed={script}");
+    println!("cargo:rerun-if-env-changed=CUTTLEFISH_PORTAUDIO_ARCHIVE");
+    if let Some(archive) = env::var_os("CUTTLEFISH_PORTAUDIO_ARCHIVE") {
+        println!("cargo:rerun-if-changed={}", PathBuf::from(archive).display());
+    }
+    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    let prepared = Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-File", script, "-OutputDirectory"])
+        .arg(&out)
+        .status()
+        .expect("could not launch PowerShell to prepare PortAudio for windows-legacy-io");
+    assert!(prepared.success(), "PortAudio preparation failed. To build offline, set CUTTLEFISH_PORTAUDIO_ARCHIVE to the pinned v19.7.0 source archive");
+
+    let source = out.join("portaudio-19.7.0");
+    let common = source.join("src/common");
+    let windows = source.join("src/os/win");
+    let mut build = cc::Build::new();
+    build
+        .include(source.join("include"))
+        .include(&common)
+        .include(&windows)
+        .define("WIN32", None)
+        .define("UNICODE", None)
+        .define("_UNICODE", None)
+        .define("NDEBUG", None)
+        .define("PA_USE_WMME", "1")
+        .define("PA_USE_WDMKS", "1")
+        .define("PA_GIT_REVISION", "147dd722548358763a8b649b3e4b41dfffbcfbb6")
+        .warnings(false)
+        .file(source.join("src/hostapi/wdmks/pa_win_wdmks.c"))
+        .file(source.join("src/hostapi/wmme/pa_win_wmme.c"));
+    for unit in ["allocation", "converters", "cpuload", "debugprint", "dither", "front", "process", "ringbuffer", "stream", "trace"] {
+        build.file(common.join(format!("pa_{unit}.c")));
+    }
+    for unit in ["pa_win_hostapis", "pa_win_util", "pa_win_waveformat", "pa_x86_plain_converters"] {
+        build.file(windows.join(format!("{unit}.c")));
+    }
+    build.compile("cuttlefish_portaudio");
+    for library in ["winmm", "setupapi", "ole32", "uuid", "bcrypt"] {
+        println!("cargo:rustc-link-lib={library}");
+    }
+}
+
 fn main() {
     set_product_version();
+    if std::env::var_os("CARGO_FEATURE_WINDOWS_LEGACY_IO").is_some()
+        && std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows")
+    {
+        build_windows_legacy_io();
+    }
     if std::env::var_os("CARGO_FEATURE_DESKTOP").is_some()
         && std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows")
     {

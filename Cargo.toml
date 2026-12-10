@@ -15,6 +15,9 @@ desktop = ["dep:tauri", "dep:tauri-build", "dep:base64", "dep:tauri-plugin-globa
 bundled-ui = ["desktop", "tauri/custom-protocol"]
 windows-desktop = ["bundled-ui"]
 windows-cli = ["dep:tauri-winres"]
+windows-uac2-preview = []
+windows-asio = ["cpal/asio", "dep:asio-sys"]
+windows-legacy-io = []
 
 [dependencies]
 tauri = { version = "2", optional = true }
@@ -43,6 +46,7 @@ libloading = "0.8.9"
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
+asio-sys = { version = "0.4", optional = true }
 cuttlefish-uac2 = { path = "native/windows/uac2" }
 sha2 = { version = "0.10", optional = true }
 widestring = "1"
