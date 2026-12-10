@@ -318,6 +318,247 @@ fn crossed_audio(c: &mut Controller, a: &Pair, b: &Pair) -> bool {
     a_passed && b_passed
 }
 
+const FORMAT_TONES: [f64; 8] = [400., 650., 900., 1150., 1400., 1650., 1900., 2150.];
+
+type CaptureBlock = (Vec<f32>, bool);
+
+fn exact_wasapi(
+    pair: &Pair,
+    channels: usize,
+    packets: mpsc::SyncSender<CaptureBlock>,
+    stop: mpsc::Receiver<()>,
+) -> windows::core::Result<()> {
+    use cuttlefish_uac2::ChannelLayout;
+    use std::{ptr, slice};
+    use windows::{
+        core::{GUID, PCWSTR},
+        Win32::{
+            Media::Audio::{
+                IAudioCaptureClient, IAudioClient, IAudioRenderClient, IMMDeviceEnumerator,
+                MMDeviceEnumerator, WAVEFORMATEX, WAVEFORMATEXTENSIBLE, WAVEFORMATEXTENSIBLE_0,
+                AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY, AUDCLNT_BUFFERFLAGS_SILENT,
+                AUDCLNT_SHAREMODE_EXCLUSIVE,
+            },
+            System::Com::{
+                CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
+                COINIT_MULTITHREADED,
+            },
+        },
+    };
+
+    struct Apartment;
+    impl Drop for Apartment {
+        fn drop(&mut self) {
+            unsafe { CoUninitialize() };
+        }
+    }
+
+    unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok()? };
+    let _apartment = Apartment;
+    let layout = ChannelLayout::from_channels(channels).unwrap();
+    let frame_bytes = channels * 3;
+    let format = WAVEFORMATEXTENSIBLE {
+        Format: WAVEFORMATEX {
+            wFormatTag: 0xfffe,
+            nChannels: channels as u16,
+            nSamplesPerSec: RATE,
+            nAvgBytesPerSec: RATE * frame_bytes as u32,
+            nBlockAlign: frame_bytes as u16,
+            wBitsPerSample: 24,
+            cbSize: 22,
+        },
+        Samples: WAVEFORMATEXTENSIBLE_0 { wValidBitsPerSample: 24 },
+        dwChannelMask: layout.channel_mask(),
+        SubFormat: GUID::from_u128(0x00000001_0000_0010_8000_00aa00389b71),
+    };
+    let endpoints: IMMDeviceEnumerator = unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)? };
+    let open = |id: &DeviceId| unsafe {
+        let raw: Vec<_> = id.id().encode_utf16().chain([0]).collect();
+        let client = endpoints.GetDevice(PCWSTR(raw.as_ptr()))?.Activate::<IAudioClient>(CLSCTX_ALL, None)?;
+        let mix = client.GetMixFormat()?;
+        let (mix_channels, mix_rate) = ((*mix).nChannels, (*mix).nSamplesPerSec);
+        CoTaskMemFree(Some(mix.cast()));
+        println!("{id}: shared mix {mix_channels} ch / {mix_rate} Hz; opening {channels} ch / {RATE} Hz in exclusive mode");
+        client.IsFormatSupported(AUDCLNT_SHAREMODE_EXCLUSIVE, &raw const format.Format, None).ok()?;
+        client.Initialize(AUDCLNT_SHAREMODE_EXCLUSIVE, 0, 400_000, 0, &raw const format.Format, None)?;
+        Ok::<_, windows::core::Error>(client)
+    };
+    let output = open(&pair.render)?;
+    let input = open(&pair.capture)?;
+    unsafe {
+        let render = output.GetService::<IAudioRenderClient>()?;
+        let capture = input.GetService::<IAudioCaptureClient>()?;
+        let capacity = output.GetBufferSize()?;
+        let mut frame_index = 0;
+        let mut write = |frames: u32| -> windows::core::Result<()> {
+            let buffer = render.GetBuffer(frames)?;
+            let samples = slice::from_raw_parts_mut(buffer, frames as usize * frame_bytes);
+            for frame in samples.chunks_exact_mut(frame_bytes) {
+                let phase = TAU * f64::from(frame_index) / f64::from(RATE);
+                for (sample, tone) in frame.chunks_exact_mut(3).zip(FORMAT_TONES) {
+                    let pcm = ((phase * tone).sin() * 0.08 * 8_388_608.).round() as i32;
+                    sample.copy_from_slice(&pcm.to_le_bytes()[..3]);
+                }
+                frame_index = (frame_index + 1) % RATE;
+            }
+            render.ReleaseBuffer(frames, 0)
+        };
+        write(capacity)?;
+        input.Start()?;
+        output.Start()?;
+        while stop.try_recv() == Err(mpsc::TryRecvError::Empty) {
+            let available = capacity.saturating_sub(output.GetCurrentPadding()?);
+            if available > 0 {
+                write(available)?;
+            }
+            loop {
+                let (mut data, mut frames, mut flags) = (ptr::null_mut(), 0, 0);
+                capture.GetBuffer(&mut data, &mut frames, &mut flags, None, None)?;
+                if frames == 0 {
+                    break;
+                }
+                let count = frames as usize * channels;
+                let block = if flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0 {
+                    vec![0.; count]
+                } else {
+                    slice::from_raw_parts(data, count * 3).chunks_exact(3).map(|sample| {
+                        let pcm = i32::from_le_bytes([0, sample[0], sample[1], sample[2]]) >> 8;
+                        pcm as f32 / 8_388_608.
+                    }).collect()
+                };
+                capture.ReleaseBuffer(frames)?;
+                let discontinuity = flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY.0 as u32 != 0;
+                let _ = packets.try_send((block, discontinuity));
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+        output.Stop()?;
+        input.Stop()?;
+    }
+    Ok(())
+}
+
+fn check_layout_audio(
+    channels: usize,
+    buffer_frames: u32,
+    read: &mpsc::Receiver<CaptureBlock>,
+) {
+    let warmup = RATE as usize / 2;
+    let window = RATE as usize / 50;
+    let deadline = Instant::now() + TIMEOUT;
+    let mut samples = Vec::new();
+    let mut xruns = 0;
+    while samples.len() < channels * (warmup + RATE as usize) {
+        let (block, discontinuity) = read
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .expect("timed out waiting for WASAPI capture");
+        assert_eq!(block.len() % channels, 0);
+        xruns += usize::from(discontinuity && samples.len() >= channels * warmup);
+        samples.extend(block);
+        assert!(Instant::now() < deadline, "WASAPI capture did not advance");
+    }
+    let basis: Vec<_> = FORMAT_TONES[..channels].iter().map(|tone| {
+        (0..window)
+            .map(|frame| (TAU * tone * frame as f64 / f64::from(RATE)).sin_cos())
+            .collect::<Vec<_>>()
+    }).collect();
+    for channel in 0..channels {
+        let peaks: Vec<_> = basis.iter().map(|tone| {
+            let power: f64 = samples[channels * warmup..][..channels * RATE as usize]
+                .chunks_exact(channels * window)
+                .map(|block| {
+                    let (mut re, mut im) = (0., 0.);
+                    for (frame, &(sin, cos)) in block.chunks_exact(channels).zip(tone) {
+                        let sample = f64::from(frame[channel]);
+                        re += sample * cos;
+                        im += sample * sin;
+                    }
+                    (2. * re.hypot(im) / window as f64).powi(2)
+                })
+                .sum();
+            (power / 50.).sqrt()
+        }).collect();
+        let expected = channel ^ 1;
+        let peak = peaks[expected];
+        println!("{channels} ch / {buffer_frames} frames, capture channel {}: {peaks:?} FS, measurement XRUNs={xruns}", channel + 1);
+        assert!(peak > 0.025);
+        assert!(peaks.iter().enumerate().all(|(tone, level)| tone == expected || *level < peak * 0.05));
+    }
+    assert_eq!(xruns, 0, "WASAPI capture discontinuities at {channels} ch / {buffer_frames} frames");
+}
+
+#[test]
+#[ignore = "requires the USB/IP controller in a disposable Windows x64 guest"]
+fn windows_uac2_multichannel_wasapi() {
+    assert_eq!(std::env::var("CUTTLEFISH_WINDOWS_BACKEND").as_deref(), Ok("uac2"));
+    let dir = Sandbox::new();
+    let file = dir.file();
+    let mut offline = Controller::open(&file, false).unwrap();
+    let id = offline.status()["devices"][0]["id"].as_u64().unwrap();
+    let state = edit(&mut offline, json!({"op":"device.update","id":id,"patch":{
+        "name":A,"enabled":false,"channels":4,"format":{"sample_rate":RATE,"buffer_frames":512}
+    }})).unwrap();
+    let uid = state["devices"][0]["io_uid"].clone();
+    let source = add(&mut offline, json!({"op":"source.add","source_kind":"device","uid":uid}));
+    let monitor = add(&mut offline, json!({"op":"monitor.add","uid":uid}));
+    edit(&mut offline, json!({"op":"profile.rate","id":1,"sample_rate":RATE})).unwrap();
+    drop(offline);
+
+    let before = inventory();
+    let mut controller = Controller::open(&file, true).unwrap();
+    ready(&mut controller, &["disabled"]);
+    let mut last_pair = None;
+    for (channels, previously_wired) in [(4, 0), (8, 4)] {
+        let state = edit(&mut controller, json!({"op":"device.update","id":id,"patch":{
+            "enabled":true,"channels":channels,"format":{"sample_rate":RATE,"buffer_frames":512}
+        }})).unwrap();
+        assert_eq!(state["devices"][0]["id"], id);
+        assert_eq!(state["devices"][0]["io_uid"], uid);
+        for channel in previously_wired..channels {
+            wire(&mut controller, &source, channel, &monitor, channel ^ 1);
+        }
+        if previously_wired == 0 {
+            edit(&mut controller, json!({"op":"profile.start","id":1})).unwrap();
+        }
+        ready(&mut controller, &["ready"]);
+        let pair = new_pair(&format!("{channels}-channel WASAPI endpoints"), &before);
+        thread::scope(|scope| {
+            let (keep_open, stop) = mpsc::channel();
+            let (send, samples) = mpsc::sync_channel(512);
+            let endpoints = &pair;
+            let worker = scope.spawn(move || {
+                exact_wasapi(endpoints, channels, send, stop).expect("exclusive WASAPI loopback failed");
+            });
+            for buffer_frames in [512, 128, 256, 1024] {
+                if buffer_frames != 512 {
+                    edit(&mut controller, json!({"op":"device.update","id":id,"patch":{
+                        "format":{"sample_rate":RATE,"buffer_frames":buffer_frames}
+                    }})).unwrap();
+                }
+                await_state("both virtual bridge streams running at the requested format", || {
+                    let telemetry = controller.request(json!({"op":"sync"})).unwrap()["telemetry"].clone();
+                    let streams = telemetry["streams"].as_array().unwrap();
+                    (telemetry["adjustable_format"] == true && streams.len() == 2
+                        && streams.iter().all(|stream| {
+                            stream["state"] == "running"
+                                && stream["channels"] == channels
+                                && stream["sample_rate"] == RATE
+                                && stream["buffer_frames"] == buffer_frames
+                        })).then(|| println!("bridge streams: {streams:?}"))
+                });
+                assert_present(&pair);
+                samples.try_iter().for_each(drop);
+                check_layout_audio(channels, buffer_frames, &samples);
+            }
+            drop(keep_open);
+            worker.join().unwrap();
+        });
+        last_pair = Some(pair);
+    }
+    drop(controller);
+    absent(&last_pair.unwrap());
+}
+
 fn measure_callback_delay(render: &DeviceId, record: &DeviceId) {
     use std::sync::{atomic::{AtomicBool, Ordering}, Arc};
 

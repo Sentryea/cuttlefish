@@ -1,9 +1,9 @@
-use crate::audio::PACKET_BYTES;
 use crate::busclock::current_bus_time;
 use crate::event::Event;
 use crate::protocol::*;
 use crate::uac2::{
-    Endpoint, REQUEST_CLEAR_FEATURE, REQUEST_SET_CONFIGURATION, REQUEST_SET_INTERFACE, parse_setup,
+    ChannelLayout, Endpoint, REQUEST_CLEAR_FEATURE, REQUEST_SET_CONFIGURATION, REQUEST_SET_INTERFACE,
+    parse_setup,
 };
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpStream};
@@ -12,8 +12,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 const MAX_TRANSFERS: usize = 64;
-const MAX_PACKETS: u32 = 255;
-const MAX_BYTES: usize = 128 * 1024;
+const MAX_BYTES: usize = 160 * 1024;
 
 struct Transfer {
     request: SubmitRequest,
@@ -104,7 +103,10 @@ impl Session {
         }
         let start = self.next[ep].max(current_bus_time().frame() + 1);
         transfer.request.start_frame = start as u32;
-        transfer.end_frame = start + u64::from(req.number_of_packets);
+        let bus_frames = req
+            .number_of_packets
+            .div_ceil(device.layout().packets_per_bus_frame());
+        transfer.end_frame = start + u64::from(bus_frames);
         self.next[ep] = transfer.end_frame;
         self.pending.push(transfer);
         Ok(())
@@ -162,12 +164,17 @@ fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
-fn receive(reader: &mut ConnReader<impl Read>, basic: BasicHeader) -> io::Result<Transfer> {
+fn receive(
+    reader: &mut ConnReader<impl Read>,
+    basic: BasicHeader,
+    layout: ChannelLayout,
+) -> io::Result<Transfer> {
     let request = read_submit_body(reader, basic)?;
     let size = request.transfer_buffer_length as usize;
+    let max_packets = if layout.usb_speed() == SPEED_HIGH { 1024 } else { 255 };
     if size > MAX_BYTES
         || basic.direction > DIRECTION_IN
-        || (request.is_isochronous() && request.number_of_packets > MAX_PACKETS)
+        || (request.is_isochronous() && request.number_of_packets > max_packets)
     {
         return Err(invalid("invalid USB transfer size or direction"));
     }
@@ -179,10 +186,17 @@ fn receive(reader: &mut ConnReader<impl Read>, basic: BasicHeader) -> io::Result
     let mut packets = Vec::new();
     read_iso_packets(reader, request.number_of_packets, &mut packets)?;
     let mut previous_end = 0;
+    let packet_bytes = layout.packet_bytes();
+    let frame_bytes = layout.frame_bytes();
     for packet in &packets {
         let offset = packet.offset as usize;
         let count = packet.length as usize;
-        if count > PACKET_BYTES || offset < previous_end || offset > size || count > size - offset {
+        if count > packet_bytes
+            || count % frame_bytes != 0
+            || offset < previous_end
+            || offset > size
+            || count > size - offset
+        {
             return Err(invalid("invalid USB audio packet layout"));
         }
         previous_end = offset + count;
@@ -284,7 +298,7 @@ pub(crate) fn run(stream: TcpStream, device: Arc<Endpoint>) -> io::Result<()> {
             let basic = read_basic_header(&mut reader)?;
             match basic.command {
                 CMD_SUBMIT => {
-                    let transfer = receive(&mut reader, basic)?;
+                    let transfer = receive(&mut reader, basic, device.layout())?;
                     session.lock().unwrap().submit(transfer, &device)?;
                 }
                 CMD_UNLINK => {

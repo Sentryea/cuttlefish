@@ -1,22 +1,23 @@
 //! One timed PCM exchange per published logical device, shared by its graph streams.
 
 use super::super::Frames;
-use super::{Lease, FRAMES, SAMPLES};
+use super::{Device, Format, Lease};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-const PERIOD: Duration = Duration::from_nanos(
-    (FRAMES as u64 * 1_000_000_000).div_ceil(crate::virtual_audio::RATE as u64),
-);
-// Keep at most three due deadlines after this exchange, within the driver's
-// four-block ring. Short delays keep their original clock phase.
-const CATCH_UP: Duration = PERIOD.saturating_mul(2);
+fn block_period(format: Format) -> Duration {
+    Duration::from_nanos(
+        (u64::from(format.buffer_frames) * 1_000_000_000).div_ceil(u64::from(format.sample_rate)),
+    )
+}
 
-fn bound_deadline(next: Instant, now: Instant) -> Instant {
-    if now.saturating_duration_since(next) > CATCH_UP {
-        now - CATCH_UP
+// Keep at most three due deadlines after this exchange, within the four-block ring.
+fn bound_deadline(next: Instant, now: Instant, period: Duration) -> Instant {
+    let catch_up = period.saturating_mul(2);
+    if now.saturating_duration_since(next) > catch_up {
+        now - catch_up
     } else {
         next
     }
@@ -65,8 +66,8 @@ pub(super) trait Transport: Send + Sync {
         &self,
         id: u64,
         read: bool,
-        write: Option<&[f32; SAMPLES]>,
-        input: &mut [f32; SAMPLES],
+        write: Option<&[f32]>,
+        input: &mut [f32],
     ) -> Result<(), String>;
 }
 
@@ -79,8 +80,8 @@ impl Transport for Lease {
         &self,
         id: u64,
         read: bool,
-        write: Option<&[f32; SAMPLES]>,
-        input: &mut [f32; SAMPLES],
+        write: Option<&[f32]>,
+        input: &mut [f32],
     ) -> Result<(), String> {
         self.exchange(id, read, write, input)
     }
@@ -88,20 +89,28 @@ impl Transport for Lease {
 
 pub(super) struct Endpoint {
     id: u64,
+    channels: usize,
+    format: Format,
     transport: Weak<dyn Transport>,
     slot: Mutex<Slot>,
 }
 
 impl Endpoint {
-    pub(super) fn new(id: u64, transport: Weak<dyn Transport>) -> Self {
+    pub(super) fn new(device: &Device, transport: Weak<dyn Transport>) -> Self {
         Self {
-            id,
+            id: device.id,
+            channels: device.channels,
+            format: device.format,
             transport,
             slot: Mutex::new(Slot {
                 active: true,
                 worker: None,
             }),
         }
+    }
+
+    pub(super) fn matches_format(&self, channels: usize, format: Format) -> bool {
+        self.channels == channels && self.format == format
     }
 
     pub(super) fn subscribe(
@@ -141,9 +150,10 @@ impl Endpoint {
                 let state = Arc::new(WorkerState::default());
                 state.listeners.lock().unwrap().push(Arc::clone(&listener));
                 let (id, transport, run) = (self.id, self.transport.clone(), Arc::clone(&state));
+                let (channels, format) = (self.channels, self.format);
                 let thread = thread::Builder::new()
                     .name(format!("windows-virtual-{id}"))
-                    .spawn(move || run_worker(id, &transport, &run))
+                    .spawn(move || run_worker(id, channels, format, &transport, &run))
                     .map_err(|error| format!("无法启动 Windows 虚拟设备音频线程。{error}"))?;
                 vacant.insert(Worker { state, thread })
             }
@@ -201,10 +211,18 @@ impl Drop for Stream {
     }
 }
 
-fn run_worker(id: u64, transport: &Weak<dyn Transport>, state: &WorkerState) {
+fn run_worker(
+    id: u64,
+    channels: usize,
+    format: Format,
+    transport: &Weak<dyn Transport>,
+    state: &WorkerState,
+) {
+    let samples = channels * format.buffer_frames as usize;
+    let period = block_period(format);
     let mut deadline = Instant::now();
     let mut listeners = Vec::new();
-    let (mut mixed, mut scratch, mut captured) = ([0.; SAMPLES], [0.; SAMPLES], [0.; SAMPLES]);
+    let (mut mixed, mut scratch, mut captured) = (vec![0.; samples], vec![0.; samples], vec![0.; samples]);
     #[cfg(test)]
     let (mut first, mut last, mut count, mut max_work, mut max_gap, mut clamps) = (
         deadline,
@@ -246,7 +264,7 @@ fn run_worker(id: u64, transport: &Weak<dyn Transport>, state: &WorkerState) {
             .upgrade()
             .ok_or_else(|| "Windows 虚拟驱动连接已关闭。".to_owned())
             .and_then(|transport| {
-                transport.transfer(id, read, write.then_some(&mixed), &mut captured)
+                transport.transfer(id, read, write.then_some(mixed.as_slice()), &mut captured)
             });
         if let Err(error) = result {
             let _ = state.failure.set(error);
@@ -256,8 +274,8 @@ fn run_worker(id: u64, transport: &Weak<dyn Transport>, state: &WorkerState) {
             listener.frames(Some(&captured), None);
         }
         let now = Instant::now();
-        let next = deadline + PERIOD;
-        deadline = bound_deadline(next, now);
+        let next = deadline + period;
+        deadline = bound_deadline(next, now, period);
         #[cfg(test)]
         {
             if count == 0 {
@@ -273,7 +291,7 @@ fn run_worker(id: u64, transport: &Weak<dyn Transport>, state: &WorkerState) {
     }
     #[cfg(test)]
     if count > 1 {
-        let rate = ((count - 1) * FRAMES as u64) as f64 / (last - first).as_secs_f64();
+        let rate = ((count - 1) * u64::from(format.buffer_frames)) as f64 / (last - first).as_secs_f64();
         eprintln!("bridge {id}: {count} exchanges, {rate:.1} frames/s, max callback and exchange {max_work:?}, max gap {max_gap:?}, {clamps} deadline clamps");
     }
 }
@@ -284,26 +302,29 @@ mod tests {
 
     #[test]
     fn short_bridge_delays_recover_at_the_original_cadence() {
+        let period = block_period(Format { buffer_frames: 128, ..Format::default() });
+        assert_eq!(period, Duration::from_nanos(2_666_667));
         let first = Instant::now();
-        let now = first + PERIOD.saturating_mul(2);
-        let next = bound_deadline(first + PERIOD, now);
-        assert_eq!(next, first + PERIOD);
-        let next = bound_deadline(next + PERIOD, now);
+        let now = first + period.saturating_mul(2);
+        let next = bound_deadline(first + period, now, period);
+        assert_eq!(next, first + period);
+        let next = bound_deadline(next + period, now, period);
         assert_eq!(next, now);
-        assert_eq!(bound_deadline(next + PERIOD, now), now + PERIOD);
+        assert_eq!(bound_deadline(next + period, now, period), now + period);
     }
 
     #[test]
     fn a_bridge_stall_carries_at_most_three_pending_exchanges() {
+        let period = block_period(Format::default());
         let first = Instant::now();
         let now = first + Duration::from_secs(1);
-        let mut next = bound_deadline(first + PERIOD, now);
+        let mut next = bound_deadline(first + period, now, period);
         let mut due = 0;
         while next <= now {
             due += 1;
-            next = bound_deadline(next + PERIOD, now);
+            next = bound_deadline(next + period, now, period);
         }
         assert_eq!(due, 3);
-        assert_eq!(next, now + PERIOD);
+        assert_eq!(next, now + period);
     }
 }

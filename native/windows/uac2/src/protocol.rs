@@ -18,6 +18,7 @@ pub const DIRECTION_OUT: u32 = 0;
 pub const DIRECTION_IN: u32 = 1;
 
 pub const SPEED_FULL: u32 = 2;
+pub const SPEED_HIGH: u32 = 3;
 
 /// The USB/IP wire protocol uses 0xffffffff for non-isochronous URBs. It is
 /// not an error and must never be interpreted as a negative count.

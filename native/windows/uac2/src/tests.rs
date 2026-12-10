@@ -67,28 +67,39 @@ fn enable(stream: &mut TcpStream) {
 }
 
 fn iso(stream: &mut TcpStream, playback: Option<&[u8]>) -> Vec<u8> {
+    iso_transfer(stream, playback, 6, 1)
+}
+
+fn iso_transfer(
+    stream: &mut TcpStream,
+    playback: Option<&[u8]>,
+    packet_bytes: u32,
+    packets: u32,
+) -> Vec<u8> {
     let capture = playback.is_none();
-    let size = 6;
+    let size = packet_bytes * packets;
     let mut wire = submit(
         42,
         u32::from(capture),
         if capture { 2 } else { 1 },
         [0; 8],
         size,
-        1,
+        packets,
     );
     wire.extend_from_slice(playback.unwrap_or(&[]));
-    for field in [0, size, 0, 0] {
-        wire.extend_from_slice(&field.to_be_bytes());
+    for packet in 0..packets {
+        for field in [packet * packet_bytes, packet_bytes, 0, 0] {
+            wire.extend_from_slice(&field.to_be_bytes());
+        }
     }
     stream.write_all(&wire).unwrap();
     let actual = if capture { size as usize } else { 0 };
-    let frame = reply(stream, 42, actual + 16);
+    let frame = reply(stream, 42, actual + 16 * packets as usize);
     assert_eq!(&frame[24..28], &size.to_be_bytes());
-    assert_eq!(
-        &frame[48 + actual + 8..48 + actual + 12],
-        &size.to_be_bytes()
-    );
+    for descriptor in frame[48 + actual..].chunks_exact(16) {
+        assert_eq!(&descriptor[8..12], &packet_bytes.to_be_bytes());
+        assert_eq!(&descriptor[12..16], &[0; 4]);
+    }
     frame[48..48 + actual].to_vec()
 }
 
@@ -100,6 +111,7 @@ fn two_usb_devices_exchange_through_the_graph_only() {
     let (mut left, status, desc) = import(&host, first.bus_id());
     assert_eq!(status, 0);
     assert_eq!(&desc[300..304], &[0xff, 0xff, 0xc7, 0xf0]);
+    assert_eq!(&desc[296..300], &SPEED_FULL.to_be_bytes());
     let (mut right, status, _) = import(&host, second.bus_id());
     assert_eq!(status, 0);
     enable(&mut left);
@@ -143,6 +155,48 @@ fn two_usb_devices_exchange_through_the_graph_only() {
 }
 
 #[test]
+fn high_speed_duplex_transfers_preserve_each_pcm_channel() {
+    let mut host = Host::start().unwrap();
+    for (layout, channels, packet_bytes) in [
+        (ChannelLayout::Quad, 4, 72),
+        (ChannelLayout::Surround, 8, 144),
+    ] {
+        let endpoint = host.publish_layout(7, "DAW", layout).unwrap();
+        let (mut peer, status, desc) = import(&host, endpoint.bus_id());
+        assert_eq!(status, 0);
+        assert_eq!(&desc[296..300], &SPEED_HIGH.to_be_bytes());
+        assert_eq!(control(&mut peer, [0x80, 6, 0, 6, 0, 0, 10, 0], &[])[1], 6);
+        enable(&mut peer);
+
+        let samples: Vec<_> = (0..48 * channels)
+            .map(|sample| ((sample % 127) as f32 - 63.0) / 64.0)
+            .collect();
+        let pcm = |samples: &[f32]| -> Vec<u8> {
+            samples.iter().flat_map(|sample| {
+                let word = (sample * 8_388_608.0) as i32;
+                let [low, mid, high, _] = word.to_le_bytes();
+                [low, mid, high]
+            }).collect()
+        };
+        iso_transfer(&mut peer, Some(&pcm(&samples)), packet_bytes, 8);
+        assert!(iso_transfer(&mut peer, None, packet_bytes, 8).iter().all(|&byte| byte == 0));
+        let mut input = vec![0.; 128 * channels];
+        let mut output = vec![0.; 128 * channels];
+        for (input, output) in samples.chunks_exact(channels).zip(output.chunks_exact_mut(channels)) {
+            for (from, to) in input.iter().zip(output.iter_mut().rev()) {
+                *to = *from;
+            }
+        }
+        assert!(endpoint.exchange(Some(&mut input[..channels + 1]), None).is_err());
+        endpoint.exchange(Some(&mut input), Some(&output)).unwrap();
+        assert_eq!(&input[..samples.len()], &samples);
+        assert!(input[samples.len()..].iter().all(|&sample| sample == 0.0));
+        assert_eq!(iso_transfer(&mut peer, None, packet_bytes, 8), pcm(&output[..samples.len()]));
+        host.withdraw(7);
+    }
+}
+
+#[test]
 fn imports_are_private_exclusive_and_withdrawal_is_scoped() {
     let mut host = Host::start().unwrap();
     let first = host.publish(1, "One").unwrap();
@@ -170,7 +224,7 @@ fn imports_are_private_exclusive_and_withdrawal_is_scoped() {
     assert!(first.exchange(None, None).is_err());
     assert_ne!(import(&host, first.bus_id()).1, 0);
     enable(&mut survivor);
-    let new = host.publish(1, "Renamed").unwrap();
+    let new = host.publish_layout(1, "Renamed", ChannelLayout::Surround).unwrap();
     assert_ne!(first.bus_id(), new.bus_id());
     assert_eq!(first.descriptors.strings[&3], new.descriptors.strings[&3]);
     assert_ne!(second.descriptors.strings[&3], new.descriptors.strings[&3]);
@@ -205,13 +259,31 @@ fn unlink_suppresses_pending_completion() {
 }
 
 #[test]
-fn ring_overrun_preserves_recent_stereo_and_saturates_pcm() {
-    let mut audio = audio::Duplex::default();
-    let mut output = vec![0.; 512 * 8];
-    output.extend([2.0, -3.0]);
+fn ring_overrun_drops_whole_frames_and_saturates_pcm() {
+    let mut audio = audio::Duplex::new(8);
+    let frame = [2.0, -3.0, 0.25, -0.5, 0.125, -0.25, 0.5, -0.125];
+    let mut output = vec![0.25; 8];
+    output.extend(vec![0.; 2047 * 8]);
+    output.extend(frame);
     audio.exchange(None, Some(&output));
-    let mut bytes = vec![1; 512 * 4 * 6];
+    let mut bytes = vec![1; 2048 * 24];
     audio.pop_capture(&mut bytes, 1.0);
-    assert!(bytes[..bytes.len() - 6].iter().all(|b| *b == 0));
-    assert_eq!(&bytes[bytes.len() - 6..], &[255, 255, 127, 0, 0, 128]);
+    let expected = [
+        255, 255, 127, 0, 0, 128, 0, 0, 0x20, 0, 0, 0xc0,
+        0, 0, 0x10, 0, 0, 0xe0, 0, 0, 0x40, 0, 0, 0xf0,
+    ];
+    assert!(bytes[..bytes.len() - 24].iter().all(|b| *b == 0));
+    assert_eq!(&bytes[bytes.len() - 24..], &expected);
+
+    let mut playback = vec![1; 24];
+    playback.extend(bytes);
+    audio.push_playback(&playback, 1.0);
+    let mut input = vec![1.0; 2049 * 8];
+    audio.exchange(Some(&mut input), None);
+    assert!(input[..2047 * 8].iter().all(|&sample| sample == 0.0));
+    let mut clipped = frame;
+    clipped[0] = 8_388_607.0 / 8_388_608.0;
+    clipped[1] = -1.0;
+    assert_eq!(&input[2047 * 8..2048 * 8], &clipped);
+    assert_eq!(&input[2048 * 8..], &[0.0; 8]);
 }

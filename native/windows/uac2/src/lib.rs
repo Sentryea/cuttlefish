@@ -13,7 +13,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use protocol::*;
-pub use uac2::Endpoint;
+pub use uac2::{ChannelLayout, Endpoint, SAMPLE_RATE};
 
 pub fn serial(id: u64) -> String {
     format!("CF-UAC2-{id:016X}")
@@ -59,6 +59,15 @@ impl Host {
     }
 
     pub fn publish(&mut self, id: u64, name: &str) -> Result<Arc<Endpoint>, String> {
+        self.publish_layout(id, name, ChannelLayout::Stereo)
+    }
+
+    pub fn publish_layout(
+        &mut self,
+        id: u64,
+        name: &str,
+        layout: ChannelLayout,
+    ) -> Result<Arc<Endpoint>, String> {
         let mut registry = self.registry.lock().unwrap();
         if registry.devices.contains_key(&id) {
             return Err("USB audio endpoint already published".into());
@@ -74,7 +83,7 @@ impl Host {
         let mut nonce = [0u8; 14];
         getrandom::fill(&mut nonce).map_err(|e| e.to_string())?;
         let bus_id = nonce.iter().map(|b| format!("{b:02x}")).collect();
-        let device = Arc::new(Endpoint::new(number, bus_id, &serial(id), name)?);
+        let device = Arc::new(Endpoint::new(number, bus_id, &serial(id), name, layout)?);
         registry.devices.insert(
             id,
             Export {
@@ -224,7 +233,7 @@ fn append_usb_device(b: &mut Vec<u8>, d: &Endpoint) {
     let le16 = |at: usize| u16::from_le_bytes([dev[at], dev[at + 1]]);
     b.extend_from_slice(&1u32.to_be_bytes()); // bus number
     b.extend_from_slice(&d.number.to_be_bytes()); // device number
-    b.extend_from_slice(&SPEED_FULL.to_be_bytes()); // USB full speed
+    b.extend_from_slice(&d.layout().usb_speed().to_be_bytes());
     b.extend_from_slice(&le16(8).to_be_bytes());
     b.extend_from_slice(&le16(10).to_be_bytes());
     b.extend_from_slice(&le16(12).to_be_bytes());

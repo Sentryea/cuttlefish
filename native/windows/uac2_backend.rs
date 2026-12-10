@@ -1,8 +1,10 @@
 use super::{
-    awaiting, bridge, endpoints::Active, validate_device, BridgeAccess, Device, Status, SyncReport,
-    PUBLICATION_TIMEOUT, SAMPLES, STABLE_FOR,
+    awaiting, bridge,
+    endpoints::{Active, Pair},
+    validate_identity, BridgeAccess, Device, Status, SyncReport, PUBLICATION_TIMEOUT, STABLE_FOR,
 };
-use cuttlefish_uac2::{Endpoint, Host};
+use super::super::{enumerator, Apartment};
+use cuttlefish_uac2::{ChannelLayout, Endpoint, Host, SAMPLE_RATE};
 use std::{
     collections::BTreeMap,
     os::windows::io::{FromRawHandle, OwnedHandle},
@@ -12,10 +14,17 @@ use std::{
     time::{Duration, Instant},
 };
 use windows::{
-    core::w,
+    core::{w, GUID, PCWSTR},
     Win32::{
         Foundation::{GetLastError, ERROR_ALREADY_EXISTS},
-        System::Threading::CreateMutexW,
+        Media::Audio::{
+            IAudioClient, WAVEFORMATEX, WAVEFORMATEXTENSIBLE, WAVEFORMATEXTENSIBLE_0,
+            AUDCLNT_SHAREMODE_EXCLUSIVE,
+        },
+        System::{
+            Com::{CoTaskMemFree, CLSCTX_ALL},
+            Threading::CreateMutexW,
+        },
     },
 };
 
@@ -45,17 +54,14 @@ impl bridge::Transport for Endpoint {
         &self,
         _: u64,
         read: bool,
-        write: Option<&[f32; SAMPLES]>,
-        input: &mut [f32; SAMPLES],
+        write: Option<&[f32]>,
+        input: &mut [f32],
     ) -> Result<(), String> {
         if !self.is_attached() {
             return Err("UAC2 导入已断开。".into());
         }
-        self.exchange(
-            read.then_some(input.as_mut_slice()),
-            write.map(|block| block.as_slice()),
-        )
-        .map_err(|error| format!("UAC2 音频交换失败：{error}"))
+        self.exchange(read.then_some(input), write)
+            .map_err(|error| format!("UAC2 音频交换失败：{error}"))
     }
 }
 
@@ -96,18 +102,74 @@ struct Session {
     stale: BTreeMap<u64, Instant>,
     stops: BTreeMap<Target, Stop>,
     observed: Active,
+    check_format: fn(&Pair, ChannelLayout) -> Result<(), String>,
 }
 
-fn validate(device: &Device) -> Result<(), &'static str> {
-    validate_device(device)?;
+fn validate(device: &Device) -> Result<ChannelLayout, &'static str> {
+    validate_identity(device)?;
     if device.name.encode_utf16().count() > 126 {
         return Err("UAC2 名称超过 USB 字符串描述符的长度上限（126 个 UTF-16 单元）。");
     }
-    Ok(())
+    let layout = ChannelLayout::from_channels(device.channels);
+    match layout {
+        Some(layout) if device.format.sample_rate == SAMPLE_RATE && device.format.valid() => Ok(layout),
+        _ => Err("USB 音频实验后端仅支持 2/4/8 通道、48 kHz 和 128/256/512/1024 帧桥接缓冲。"),
+    }
+}
+
+fn check_windows_format(pair: &Pair, layout: ChannelLayout) -> Result<(), String> {
+    let channels = layout.channels() as u16;
+    let block_align = channels * 3;
+    let format = WAVEFORMATEXTENSIBLE {
+        Format: WAVEFORMATEX {
+            wFormatTag: 0xfffe,
+            nChannels: channels,
+            nSamplesPerSec: SAMPLE_RATE,
+            nAvgBytesPerSec: SAMPLE_RATE * u32::from(block_align),
+            nBlockAlign: block_align,
+            wBitsPerSample: 24,
+            cbSize: 22,
+        },
+        Samples: WAVEFORMATEXTENSIBLE_0 { wValidBitsPerSample: 24 },
+        dwChannelMask: layout.channel_mask(),
+        SubFormat: GUID::from_u128(0x00000001_0000_0010_8000_00aa00389b71),
+    };
+    let probe = || -> windows::core::Result<bool> {
+        let _apartment = Apartment::enter()?;
+        let devices = enumerator()?;
+        for raw in [&pair.render, &pair.capture].into_iter().flatten() {
+            let id: Vec<_> = raw.encode_utf16().chain([0]).collect();
+            let matches = unsafe {
+                let client = devices.GetDevice(PCWSTR(id.as_ptr()))?.Activate::<IAudioClient>(CLSCTX_ALL, None)?;
+                let mix = client.GetMixFormat()?;
+                let shared = (*mix).nChannels == channels && (*mix).nSamplesPerSec == SAMPLE_RATE;
+                CoTaskMemFree(Some(mix.cast()));
+                shared || client.IsFormatSupported(AUDCLNT_SHAREMODE_EXCLUSIVE, &raw const format.Format, None).is_ok()
+            };
+            if !matches {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    };
+    match probe() {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(format!("Windows 尚未为 USB 音频端点提供 {channels} 通道、48 kHz 格式。")),
+        Err(error) => Err(format!("无法检查 Windows USB 音频端点格式：{error}")),
+    }
 }
 
 impl Session {
+    #[cfg(test)]
     fn new(host: Host, access: BridgeAccess) -> Self {
+        Self::with_format_check(host, access, |_, _| Ok(()))
+    }
+
+    fn with_format_check(
+        host: Host,
+        access: BridgeAccess,
+        check_format: fn(&Pair, ChannelLayout) -> Result<(), String>,
+    ) -> Self {
         Self {
             host,
             access,
@@ -115,6 +177,7 @@ impl Session {
             stale: BTreeMap::new(),
             stops: BTreeMap::new(),
             observed: Active::new(),
+            check_format,
         }
     }
 
@@ -201,7 +264,10 @@ impl Session {
             .filter_map(|(&id, cable)| {
                 (!devices
                     .iter()
-                    .any(|d| d.id == id && d.name == cable.name && validate(d).is_ok()))
+                    .any(|d| {
+                        d.id == id && d.name == cable.name
+                            && validate(d) == Ok(cable.endpoint.layout())
+                    }))
                 .then_some(id)
             })
             .collect();
@@ -213,10 +279,13 @@ impl Session {
             .retain(|id, _| devices.iter().any(|d| d.id == *id));
         for device in devices {
             let id = device.id;
-            if let Err(error) = validate(device) {
-                report.errors.push((id, error.into()));
-                continue;
-            }
+            let layout = match validate(device) {
+                Ok(layout) => layout,
+                Err(error) => {
+                    report.errors.push((id, error.into()));
+                    continue;
+                }
+            };
             let visible = match &active {
                 Ok(snapshot) => snapshot.get(&id),
                 Err(_)
@@ -236,6 +305,15 @@ impl Session {
                 }
             };
             if !self.cables.contains_key(&id) {
+                if let Some(stop) = self.stops.values().find(|stop| stop.id == id) {
+                    if let Some(error) = &stop.error {
+                        report.errors.push((id, error.clone()));
+                    } else {
+                        awaiting(&mut report, id, stop.started, now,
+                            "Windows 尚未撤下此虚拟设备的旧端点。等待系统更新后将自动重试。");
+                    }
+                    continue;
+                }
                 if visible.is_some() {
                     let since = *self.stale.entry(id).or_insert(now);
                     awaiting(
@@ -248,7 +326,7 @@ impl Session {
                     continue;
                 }
                 self.stale.remove(&id);
-                let endpoint = match self.host.publish(id, &device.name) {
+                let endpoint = match self.host.publish_layout(id, &device.name, layout) {
                     Ok(endpoint) => endpoint,
                     Err(error) => {
                         report.errors.push((id, format!("UAC2 发布失败：{error}")));
@@ -307,17 +385,17 @@ impl Session {
             if !visible.is_some_and(|pair| pair.complete()) || visible != self.observed.get(&id) {
                 cable.invalidate(id, &self.access, now);
             }
-            if visible.is_some_and(|pair| pair.complete()) {
+            if let Some(pair) = visible.filter(|pair| pair.complete()) {
                 if now.duration_since(*cable.stable.get_or_insert(now)) >= STABLE_FOR {
                     if !cable.ready {
-                        let transport = Arc::downgrade(&cable.endpoint);
-                        self.access
-                            .0
-                            .lock()
-                            .unwrap()
-                            .insert(id, Arc::new(bridge::Endpoint::new(id, transport)));
+                        if let Err(error) = (self.check_format)(pair, layout) {
+                            awaiting(&mut report, id, cable.waiting, now, &error);
+                            continue;
+                        }
                         cable.ready = true;
                     }
+                    let transport = Arc::downgrade(&cable.endpoint);
+                    self.access.expose(device, transport);
                     continue;
                 }
             }
@@ -364,7 +442,7 @@ fn report(status: Status) -> SyncReport {
         status,
         errors: Vec::new(),
         checking: Vec::new(),
-        adjustable_format: false,
+        adjustable_format: true,
     }
 }
 
@@ -404,7 +482,7 @@ impl Publisher {
             || {
                 let guard = exclusive()?;
                 let host = Host::start().map_err(|error| format!("无法启动本机 UAC2 Host：{error}"))?;
-                Ok((Session::new(host, self.access.clone()), guard))
+                Ok((Session::with_format_check(host, self.access.clone(), check_windows_format), guard))
             },
             identity::active,
             |request, deadline| self.client.run(request, deadline),
@@ -480,5 +558,122 @@ impl Publisher {
 impl Drop for Publisher {
     fn drop(&mut self) {
         self.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod format_tests {
+    use super::*;
+    use crate::virtual_audio::Format;
+    use std::{
+        io::{Read, Write},
+        net::{Ipv4Addr, TcpStream},
+        sync::{atomic::{AtomicBool, Ordering}, mpsc},
+    };
+
+    #[test]
+    fn buffer_edits_keep_the_import_and_channel_edits_wait_for_the_new_format() {
+        static NEW_FORMAT: AtomicBool = AtomicBool::new(false);
+        let access = BridgeAccess::default();
+        let mut session = Session::with_format_check(Host::start().unwrap(), access.clone(), |_, layout| {
+            if layout == ChannelLayout::Surround && !NEW_FORMAT.load(Ordering::Relaxed) {
+                return Err("stale WASAPI format".into());
+            }
+            Ok(())
+        });
+        let mut device = Device {
+            id: 31,
+            name: "Format test".into(),
+            channels: 4,
+            format: Format::default(),
+        };
+        let id = device.id;
+        let visible = Active::from([(id, Pair {
+            render: Some("render".into()),
+            capture: Some("capture".into()),
+        })]);
+        let import = |session: &Session| {
+            let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, session.host.port())).unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let mut request = [0; 40];
+            request[..4].copy_from_slice(&[1, 0x11, 0x80, 3]);
+            let bus = session.cables[&id].endpoint.bus_id().as_bytes();
+            request[8..8 + bus.len()].copy_from_slice(bus);
+            stream.write_all(&request).unwrap();
+            let mut reply = [0; 320];
+            stream.read_exact(&mut reply).unwrap();
+            assert_eq!(&reply[..8], &[1, 0x11, 0, 3, 0, 0, 0, 0]);
+            stream
+        };
+        let open = |device: &Device| {
+            let (sent, blocks) = mpsc::sync_channel(1);
+            let stream = access.open(id, true, device.channels, device.format, Box::new(move |input, _| {
+                let _ = sent.try_send(input.unwrap().len());
+            })).unwrap();
+            assert_eq!(blocks.recv_timeout(Duration::from_secs(2)).unwrap(),
+                device.channels * device.format.buffer_frames as usize);
+            stream
+        };
+        let attach = |request: Request<'_>| {
+            assert!(matches!(request, Request::Attach(_)));
+            Ok(String::new())
+        };
+        let no_command = |_: Request<'_>| panic!("a ready import must stay attached");
+        let now = Instant::now();
+        session.sync(std::slice::from_ref(&device), Ok(Active::new()), now, attach);
+        let _old_peer = import(&session);
+        let old_endpoint = Arc::clone(&session.cables[&id].endpoint);
+        let old_target = session.cables[&id].target.clone();
+        session.sync(std::slice::from_ref(&device), Ok(visible.clone()), now, no_command);
+        let settled = now + STABLE_FOR;
+        session.sync(std::slice::from_ref(&device), Ok(visible.clone()), settled, no_command);
+        let mut current = open(&device);
+        for frames in [128, 256, 1024] {
+            let previous = device.format;
+            device.format.buffer_frames = frames;
+            let ready = session.sync(std::slice::from_ref(&device), Ok(visible.clone()), settled, no_command);
+            assert!(ready.errors.is_empty() && ready.checking.is_empty());
+            assert!(Arc::ptr_eq(&old_endpoint, &session.cables[&id].endpoint));
+            assert_eq!(session.cables[&id].target, old_target);
+            assert!(current.error().is_some());
+            assert!(access.open(id, true, device.channels, previous, Box::new(|_, _| {})).is_err());
+            current = open(&device);
+        }
+
+        device.channels = 8;
+        let changed = settled + STABLE_FOR;
+        let mut stopped = false;
+        for instant in [changed, changed + STABLE_FOR] {
+            let report = session.sync(std::slice::from_ref(&device), Ok(visible.clone()), instant, |request| {
+                match request {
+                    Request::Ports => {},
+                    Request::Stop(target) => {
+                        assert_eq!(*target, old_target);
+                        stopped = true;
+                    }
+                    Request::Attach(_) => panic!("old endpoints are still active"),
+                }
+                Ok(String::new())
+            });
+            assert_eq!(report.checking, [id]);
+            assert!(!session.cables.contains_key(&id));
+            assert!(access.0.lock().unwrap().is_empty());
+        }
+        assert!(stopped && old_endpoint.exchange(None, None).is_err() && current.error().is_some());
+
+        let republished = changed + 2 * STABLE_FOR;
+        session.sync(std::slice::from_ref(&device), Ok(Active::new()), republished, attach);
+        let _new_peer = import(&session);
+        let replacement = &session.cables[&id];
+        assert_ne!(replacement.target, old_target);
+        assert_eq!(replacement.endpoint.layout(), ChannelLayout::Surround);
+        session.sync(std::slice::from_ref(&device), Ok(visible.clone()), republished, no_command);
+        let stale = session.sync(std::slice::from_ref(&device), Ok(visible.clone()), republished + STABLE_FOR, no_command);
+        assert_eq!(stale.checking, [id]);
+        assert!(access.0.lock().unwrap().is_empty());
+        NEW_FORMAT.store(true, Ordering::Relaxed);
+        let ready = session.sync(std::slice::from_ref(&device), Ok(visible), republished + STABLE_FOR, no_command);
+        assert!(ready.errors.is_empty() && ready.checking.is_empty());
+        assert_eq!(open(&device).error(), None);
     }
 }

@@ -1,8 +1,5 @@
 pub const RATE: u32 = 48_000;
 
-#[cfg(windows)]
-pub const WINDOWS_FORMAT_LIMIT: &str = "cuttlefish Windows 虚拟驱动仅支持双声道、48 kHz、512 帧。请手动调整设备格式。";
-
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]

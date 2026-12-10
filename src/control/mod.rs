@@ -288,7 +288,7 @@ impl Controller {
 
     fn status(&self) -> Value {
         #[cfg(windows)]
-        let windows_backend = self.publish.then(virtual_audio::Publisher::configured_backend);
+        let windows_backend = Some(virtual_audio::Publisher::configured_backend());
         #[cfg(not(windows))]
         let windows_backend = None::<&str>;
         json!({"revision":self.saved.revision(),"pid":std::process::id(),"active_id":self.model.id,

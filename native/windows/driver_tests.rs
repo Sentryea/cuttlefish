@@ -137,27 +137,27 @@ fn abi_v1_keeps_exact_codes_utf16_and_exchange_byte_lengths() {
 
     let sim = Arc::new(Mutex::new(Simulated::default()));
     let lease = Lease::new(Box::new(Fake(Arc::clone(&sim))));
-    let mut capture = [0.; SAMPLES];
-    let mut playback = [0.; SAMPLES];
-    playback[..4].copy_from_slice(&[-1.0, 1.0, 0.25, -0.5]);
-    lease.exchange(id, true, None, &mut capture).unwrap();
-    assert!(capture.chunks_exact(2).all(|frame| frame == [0.5, -0.25]));
-    lease
-        .exchange(id, false, Some(&playback), &mut capture)
-        .unwrap();
-    lease
-        .exchange(id, true, Some(&playback), &mut capture)
-        .unwrap();
-    let sim = sim.lock().unwrap();
-    for (index, (code, request, reply_len)) in sim.calls.iter().enumerate() {
-        assert_eq!(*code, EXCHANGE);
-        assert_eq!(&request[..8], &[1, 2, 3, 4, 5, 6, 7, 8]);
-        assert_eq!(&request[8..12], &[0, 2, 0, 0]);
-        assert_eq!(&request[12..16], &[index as u8 + 1, 0, 0, 0]);
-        assert_eq!(*reply_len, if index == 1 { 0 } else { 2048 });
-        assert_eq!(request.len(), if index == 0 { 16 } else { 2064 });
-        if index > 0 {
-            assert_eq!(&request[16..24], &[0, 0x80, 0xff, 0x7f, 0, 0x20, 0, 0xc0]);
+    for frames in [128u32, 256, 512] {
+        let mut capture = vec![0.; frames as usize * 2];
+        let mut playback = vec![0.; frames as usize * 2];
+        playback[..4].copy_from_slice(&[-1.0, 1.0, 0.25, -0.5]);
+        lease.exchange(id, true, None, &mut capture).unwrap();
+        assert!(capture.chunks_exact(2).all(|frame| frame == [0.5, -0.25]));
+        lease.exchange(id, false, Some(&playback), &mut capture).unwrap();
+        lease.exchange(id, true, Some(&playback), &mut capture).unwrap();
+        let mut sim = sim.lock().unwrap();
+        let bytes = frames as usize * 4;
+        assert_eq!(sim.calls.len(), 3);
+        for (index, (code, request, reply_len)) in sim.calls.drain(..).enumerate() {
+            assert_eq!(code, EXCHANGE);
+            assert_eq!(&request[..8], &[1, 2, 3, 4, 5, 6, 7, 8]);
+            assert_eq!(&request[8..12], &frames.to_le_bytes());
+            assert_eq!(&request[12..16], &[index as u8 + 1, 0, 0, 0]);
+            assert_eq!(reply_len, if index == 1 { 0 } else { bytes });
+            assert_eq!(request.len(), if index == 0 { 16 } else { 16 + bytes });
+            if index > 0 {
+                assert_eq!(&request[16..24], &[0, 0x80, 0xff, 0x7f, 0, 0x20, 0, 0xc0]);
+            }
         }
     }
 }
@@ -178,8 +178,8 @@ fn manifest_preserves_the_id_on_rename_and_only_updates_changes() {
     manifest[0].format.sample_rate = 44_100;
     let report = sync(&mut publisher, &manifest, &sim);
     assert_eq!(report.status, Status::Ready);
-    assert_eq!(report.errors, [(1, WINDOWS_FORMAT_LIMIT.to_owned())]);
-    assert!(!report.adjustable_format);
+    assert_eq!(report.errors, [(1, PORTCLS_FORMAT_LIMIT.to_owned())]);
+    assert!(report.adjustable_format);
     assert_eq!(manifest[0].format.sample_rate, 44_100);
     let registered = sim.lock().unwrap().registered.clone();
     assert_eq!(registered, BTreeSet::from([2]));
@@ -205,6 +205,40 @@ fn manifest_preserves_the_id_on_rename_and_only_updates_changes() {
     assert_eq!(&writes[0].1[..8], &1u64.to_le_bytes());
     assert_eq!(&writes[2].1[..8], &1u64.to_le_bytes());
     assert_eq!(writes[3].1, 1u64.to_le_bytes());
+}
+
+#[test]
+fn bridge_buffer_changes_keep_portcls_registration_and_invalidate_old_streams() {
+    let sim = Arc::new(Mutex::new(Simulated::default()));
+    let access = BridgeAccess::default();
+    let mut publisher = Publisher::new(access.clone());
+    let mut manifest = [device(1, "Studio")];
+    sync(&mut publisher, &manifest, &sim);
+    let open = |format| {
+        let (send, receive) = mpsc::sync_channel(1);
+        let stream = access.open(1, true, 2, format, Box::new(move |input, _| {
+            let _ = send.try_send(input.unwrap().len());
+        }));
+        (stream, receive)
+    };
+    let (old, old_samples) = open(Format::default());
+    let old = old.unwrap();
+    assert_eq!(old_samples.recv_timeout(Duration::from_secs(3)).unwrap(), 1024);
+
+    manifest[0].format.buffer_frames = 128;
+    assert!(sync(&mut publisher, &manifest, &sim).errors.is_empty());
+    assert!(old.error().is_some());
+    assert!(open(Format::default()).0.is_err());
+    let (new, new_samples) = open(manifest[0].format);
+    let _new = new.unwrap();
+    assert_eq!(new_samples.recv_timeout(Duration::from_secs(3)).unwrap(), 256);
+    let sim = sim.lock().unwrap();
+    assert_eq!(sim.registered, BTreeSet::from([1]));
+    assert_eq!(sim.calls.iter().filter(|(code, _, _)| matches!(*code, UPSERT | REMOVE)).count(), 1);
+
+    let format = Format { buffer_frames: 1024, ..Format::default() };
+    assert!(check_format(2, format).is_err());
+    assert!(check_format(4, Format::default()).is_err());
 }
 
 #[test]
@@ -531,21 +565,19 @@ fn virtual_graph_retries_failed_streams_and_bridges_at_the_negotiated_rate() {
     }));
     let access = BridgeAccess::default();
     let mut publisher = Publisher::new(access.clone());
+    let mut devices = [device(1, "Source"), device(2, "Sink")];
+    devices[0].format.buffer_frames = 128;
+    devices[1].format.buffer_frames = 256;
     assert_eq!(
-        sync(
-            &mut publisher,
-            &[device(1, "Source"), device(2, "Sink")],
-            &sim
-        )
-        .status,
+        sync(&mut publisher, &devices, &sim).status,
         Status::Ready
     );
     let engine = Engine::at_rate(44_100, Some(access));
-    let target = |id| {
+    let target = |device: &Device| {
         Some(Target::Virtual {
-            id,
-            channels: 2,
-            format: Format::default(),
+            id: device.id,
+            channels: device.channels,
+            format: device.format,
         })
     };
     engine.configure(Plan {
@@ -561,8 +593,8 @@ fn virtual_graph_retries_failed_streams_and_bridges_at_the_negotiated_rate() {
             master: 1.0,
             ..Graph::default()
         },
-        sources: vec![target(1)],
-        outputs: vec![target(2)],
+        sources: vec![target(&devices[0])],
+        outputs: vec![target(&devices[1])],
     });
     until(|| {
         let info = engine.snapshot();
@@ -588,9 +620,9 @@ fn virtual_graph_retries_failed_streams_and_bridges_at_the_negotiated_rate() {
         })
     });
     let info = engine.snapshot();
-    for stream in [&info.sources[0], &info.monitors[0]] {
+    for (stream, frames) in [(&info.sources[0], 128), (&info.monitors[0], 256)] {
         assert_eq!(stream.state, StreamState::Running);
         assert_eq!(stream.sample_rate, Some(48_000));
-        assert_eq!(stream.buffer_frames, Some(512));
+        assert_eq!(stream.buffer_frames, Some(frames));
     }
 }

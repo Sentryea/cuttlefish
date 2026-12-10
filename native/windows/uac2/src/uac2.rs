@@ -1,10 +1,13 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
 
-use crate::audio::{Duplex, PACKET_BYTES};
+use crate::audio::{Duplex, SAMPLE_BYTES};
+use crate::protocol::{SPEED_FULL, SPEED_HIGH};
 
 pub const DESCRIPTOR_DEVICE: u8 = 0x01;
 pub const DESCRIPTOR_CONFIGURATION: u8 = 0x02;
+const DESCRIPTOR_DEVICE_QUALIFIER: u8 = 0x06;
+const DESCRIPTOR_OTHER_SPEED_CONFIGURATION: u8 = 0x07;
 pub const DESCRIPTOR_STRING: u8 = 0x03;
 pub const DESCRIPTOR_INTERFACE: u8 = 0x04;
 pub const DESCRIPTOR_ENDPOINT: u8 = 0x05;
@@ -31,15 +34,66 @@ const RECORDING_OUTPUT_TERMINAL: u8 = 6;
 /// The cable's only sample rate.
 pub const SAMPLE_RATE: u32 = 48000;
 
-/// Describes one full-speed USB Audio Class 2.0 cable.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChannelLayout {
+    Stereo = 2,
+    Quad = 4,
+    Surround = 8,
+}
+
+impl ChannelLayout {
+    pub fn from_channels(channels: usize) -> Option<Self> {
+        match channels {
+            2 => Some(Self::Stereo),
+            4 => Some(Self::Quad),
+            8 => Some(Self::Surround),
+            _ => None,
+        }
+    }
+
+    pub fn channels(self) -> usize {
+        self as usize
+    }
+
+    pub fn channel_mask(self) -> u32 {
+        match self {
+            Self::Stereo => 0x0003,
+            Self::Quad => 0x0033,
+            Self::Surround => 0x063f,
+        }
+    }
+
+    pub(crate) fn usb_speed(self) -> u32 {
+        match self {
+            Self::Stereo => SPEED_FULL,
+            Self::Quad | Self::Surround => SPEED_HIGH,
+        }
+    }
+
+    pub(crate) fn packets_per_bus_frame(self) -> u32 {
+        if self.usb_speed() == SPEED_HIGH { 8 } else { 1 }
+    }
+
+    pub(crate) fn frame_bytes(self) -> usize {
+        self.channels() * SAMPLE_BYTES
+    }
+
+    pub(crate) fn packet_bytes(self) -> usize {
+        self.frame_bytes() * (SAMPLE_RATE / 1000 / self.packets_per_bus_frame()) as usize
+    }
+}
+
+/// Describes one USB Audio Class 2.0 cable.
 pub struct Descriptors {
     pub device: Vec<u8>,
     pub config: Vec<u8>,
     pub strings: HashMap<u8, Vec<u8>>,
+    other_speed: Option<Vec<u8>>,
 }
 
 impl Descriptors {
-    fn named(serial: &str, name: &str) -> Result<Descriptors, String> {
+    fn named(serial: &str, name: &str, layout: ChannelLayout) -> Result<Descriptors, String> {
         if name.encode_utf16().count() > 126 {
             return Err("USB 设备名称不能超过 126 个 UTF-16 代码单元。".into());
         }
@@ -48,10 +102,16 @@ impl Descriptors {
         strings.insert(1, string_descriptor("cuttlefish"));
         strings.insert(2, string_descriptor(name));
         strings.insert(3, string_descriptor(serial));
+        let other_speed = (layout.usb_speed() == SPEED_HIGH).then(|| {
+            let mut descriptor = configuration_descriptor(ChannelLayout::Stereo);
+            descriptor[1] = DESCRIPTOR_OTHER_SPEED_CONFIGURATION;
+            descriptor
+        });
         let d = Descriptors {
             device: device_descriptor(),
-            config: configuration_descriptor(),
+            config: configuration_descriptor(layout),
             strings,
+            other_speed,
         };
         d.validate()?;
         Ok(d)
@@ -61,6 +121,13 @@ impl Descriptors {
         match descriptor_type {
             DESCRIPTOR_DEVICE if index == 0 => Some(self.device.clone()),
             DESCRIPTOR_CONFIGURATION if index == 0 => Some(self.config.clone()),
+            DESCRIPTOR_DEVICE_QUALIFIER if index == 0 && self.other_speed.is_some() => {
+                let mut qualifier = vec![10, DESCRIPTOR_DEVICE_QUALIFIER];
+                qualifier.extend_from_slice(&self.device[2..8]);
+                qualifier.extend_from_slice(&[1, 0]);
+                Some(qualifier)
+            }
+            DESCRIPTOR_OTHER_SPEED_CONFIGURATION if index == 0 => self.other_speed.clone(),
             DESCRIPTOR_STRING => self.strings.get(&index).cloned(),
             _ => None,
         }
@@ -96,8 +163,6 @@ fn device_descriptor() -> Vec<u8> {
     let mut b = vec![0u8; 18];
     b[0] = 18;
     b[1] = DESCRIPTOR_DEVICE;
-    // USB 2.0, full speed only: the device qualifier request is stalled, and
-    // there is no BOS descriptor before 2.01.
     b[2..4].copy_from_slice(&0x0200u16.to_le_bytes());
     // Miscellaneous / common class / interface association: the audio
     // function's interfaces are grouped by an interface association
@@ -116,12 +181,12 @@ fn device_descriptor() -> Vec<u8> {
     b
 }
 
-fn configuration_descriptor() -> Vec<u8> {
+fn configuration_descriptor(layout: ChannelLayout) -> Vec<u8> {
     let mut b: Vec<u8> = Vec::new();
     let c = DESCRIPTOR_CS_INTERFACE;
     let le16 = |v: u16| v.to_le_bytes();
-    // Stereo: front left and front right.
-    let channels: [u8; 4] = 0x0000_0003u32.to_le_bytes();
+    let channel_count = layout as u8;
+    let channel_mask = layout.channel_mask().to_le_bytes();
 
     // Configuration header; wTotalLength is patched after construction.
     b.extend_from_slice(&[9, DESCRIPTOR_CONFIGURATION, 0, 0, 3, 1, 0, 0x80, 50]);
@@ -161,12 +226,13 @@ fn configuration_descriptor() -> Vec<u8> {
     // (4.7.2.8) with master mute and volume -> speaker output terminal (4.7.2.5).
     b.extend_from_slice(&[17, c, 0x02, PLAYBACK_INPUT_TERMINAL]);
     b.extend_from_slice(&le16(0x0101));
-    b.extend_from_slice(&[0, CLOCK_SOURCE, 2]);
-    b.extend_from_slice(&channels);
+    b.extend_from_slice(&[0, CLOCK_SOURCE, channel_count]);
+    b.extend_from_slice(&channel_mask);
     b.extend_from_slice(&[0, 0, 0, 0]);
     b.extend_from_slice(&feature_unit(
         PLAYBACK_FEATURE_UNIT,
         PLAYBACK_INPUT_TERMINAL,
+        channel_count,
     ));
     b.extend_from_slice(&[12, c, 0x03, PLAYBACK_OUTPUT_TERMINAL]);
     b.extend_from_slice(&le16(0x0301));
@@ -175,12 +241,13 @@ fn configuration_descriptor() -> Vec<u8> {
     // output terminal.
     b.extend_from_slice(&[17, c, 0x02, RECORDING_INPUT_TERMINAL]);
     b.extend_from_slice(&le16(0x0201));
-    b.extend_from_slice(&[0, CLOCK_SOURCE, 2]);
-    b.extend_from_slice(&channels);
+    b.extend_from_slice(&[0, CLOCK_SOURCE, channel_count]);
+    b.extend_from_slice(&channel_mask);
     b.extend_from_slice(&[0, 0, 0, 0]);
     b.extend_from_slice(&feature_unit(
         RECORDING_FEATURE_UNIT,
         RECORDING_INPUT_TERMINAL,
+        channel_count,
     ));
     b.extend_from_slice(&[12, c, 0x03, RECORDING_OUTPUT_TERMINAL]);
     b.extend_from_slice(&le16(0x0101));
@@ -189,7 +256,7 @@ fn configuration_descriptor() -> Vec<u8> {
     b[header + 6..header + 8].copy_from_slice(&le16(ac_length));
 
     // AudioStreaming interfaces: alternate setting 0 has no endpoint;
-    // alternate setting 1 streams stereo 24-bit PCM at 48 kHz.
+    // alternate setting 1 streams 24-bit PCM at 48 kHz.
     for (interface, terminal, endpoint) in [
         (1, PLAYBACK_INPUT_TERMINAL, 0x01),
         (2, RECORDING_OUTPUT_TERMINAL, 0x82),
@@ -219,16 +286,14 @@ fn configuration_descriptor() -> Vec<u8> {
         // AS general (4.9.2): Type I PCM.
         b.extend_from_slice(&[16, c, 0x01, terminal, 0x00, 0x01]);
         b.extend_from_slice(&0x0000_0001u32.to_le_bytes());
-        b.extend_from_slice(&[2]);
-        b.extend_from_slice(&channels);
+        b.extend_from_slice(&[channel_count]);
+        b.extend_from_slice(&channel_mask);
         b.extend_from_slice(&[0]);
         // Type I format (FMT-2 2.3.1.6): 3-byte subslots, 24 bits.
         b.extend_from_slice(&[6, c, 0x02, 0x01, 3, 24]);
-        // Isochronous data endpoint, synchronous to the bus frame clock that
-        // also clocks the delay line: exactly one 48-frame packet per frame
-        // each way, with no feedback endpoint.
+        // Synchronous isochronous: one packet per frame or microframe.
         b.extend_from_slice(&[7, DESCRIPTOR_ENDPOINT, endpoint, 0x0D]);
-        b.extend_from_slice(&le16(PACKET_BYTES as u16));
+        b.extend_from_slice(&le16(layout.packet_bytes() as u16));
         b.extend_from_slice(&[1]);
         // Class-specific endpoint (4.10.1.2).
         b.extend_from_slice(&[8, DESCRIPTOR_CS_ENDPOINT, 0x01, 0x00, 0x00, 0x00, 0, 0]);
@@ -239,13 +304,13 @@ fn configuration_descriptor() -> Vec<u8> {
     b
 }
 
-/// A UAC2 feature unit (ADC-2 4.7.2.8) on a stereo stream, with host
+/// A UAC2 feature unit (ADC-2 4.7.2.8), with host
 /// programmable mute and volume on the master channel only.
-fn feature_unit(id: u8, source: u8) -> Vec<u8> {
-    let mut b = vec![18, DESCRIPTOR_CS_INTERFACE, 0x06, id, source];
+fn feature_unit(id: u8, source: u8, channels: u8) -> Vec<u8> {
+    let length = 10 + 4 * channels;
+    let mut b = vec![length, DESCRIPTOR_CS_INTERFACE, 0x06, id, source];
     b.extend_from_slice(&0x0000_000Fu32.to_le_bytes()); // master: mute and volume
-    b.extend_from_slice(&[0; 8]); // left and right: none
-    b.push(0);
+    b.resize(length as usize, 0);
     b
 }
 
@@ -314,6 +379,7 @@ pub struct Endpoint {
     pub(crate) number: u32,
     pub(crate) bus_id: String,
     pub(crate) descriptors: Descriptors,
+    pub(crate) layout: ChannelLayout,
     state: Mutex<DeviceState>,
 }
 
@@ -350,15 +416,17 @@ impl Endpoint {
         bus_id: String,
         serial: &str,
         name: &str,
+        layout: ChannelLayout,
     ) -> Result<Self, String> {
         Ok(Self {
             number,
             bus_id,
-            descriptors: Descriptors::named(serial, name)?,
+            descriptors: Descriptors::named(serial, name, layout)?,
+            layout,
             state: Mutex::new(DeviceState {
                 retired: false,
                 attached: false,
-                audio: Duplex::default(),
+                audio: Duplex::new(layout.channels()),
                 configuration: 0,
                 alt_setting: HashMap::from([(0, 0), (1, 0), (2, 0)]),
                 features: [FeatureUnit::default(); 2],
@@ -368,6 +436,10 @@ impl Endpoint {
 
     pub fn bus_id(&self) -> &str {
         &self.bus_id
+    }
+
+    pub fn layout(&self) -> ChannelLayout {
+        self.layout
     }
 
     pub fn is_attached(&self) -> bool {
@@ -406,10 +478,11 @@ impl Endpoint {
         if state.retired {
             return Err("USB audio endpoint withdrawn".into());
         }
-        if input.as_ref().is_some_and(|buf| buf.len() % 2 != 0)
-            || output.is_some_and(|buf| buf.len() % 2 != 0)
+        let channels = self.layout.channels();
+        if input.as_ref().is_some_and(|buf| buf.len() % channels != 0)
+            || output.is_some_and(|buf| buf.len() % channels != 0)
         {
-            return Err("expected interleaved stereo frames".into());
+            return Err("expected whole interleaved audio frames".into());
         }
         let recording = state.alt_setting[&2] == 1;
         state.audio.exchange(input, output.filter(|_| recording));
@@ -475,7 +548,6 @@ impl Endpoint {
                     }
                 }
                 REQUEST_GET_STATUS => (truncate(vec![0, 0], setup.length), 0),
-                // Full-speed isochronous endpoints use one frame per millisecond.
                 // A stable zero frame is sufficient for this synthetic device and is
                 // preferable to stalling a host-side synchronization query.
                 REQUEST_SYNCH_FRAME => (truncate(vec![0, 0], setup.length), 0),
@@ -620,7 +692,7 @@ mod tests {
 
     #[test]
     fn descriptors_validate() {
-        let d = Descriptors::named("test-serial", "Studio").unwrap();
+        let d = Descriptors::named("test-serial", "Studio", ChannelLayout::Stereo).unwrap();
         d.validate().unwrap();
         assert_eq!(le16(&d.config[2..4]) as usize, d.config.len());
         assert_eq!(le16(&d.device[2..4]), 0x0200, "bcdUSB");
@@ -635,7 +707,7 @@ mod tests {
     /// needs the interface association to see them as one function.
     #[test]
     fn audio_function_is_uac2() {
-        let d = Descriptors::named("test-serial", "Studio").unwrap();
+        let d = Descriptors::named("test-serial", "Studio", ChannelLayout::Stereo).unwrap();
         let all = descriptors(&d);
         let association = all[1];
         assert_eq!(
@@ -665,7 +737,7 @@ mod tests {
     /// and every terminal is clocked by the one clock source.
     #[test]
     fn audio_control_topology() {
-        let d = Descriptors::named("test-serial", "Studio").unwrap();
+        let d = Descriptors::named("test-serial", "Studio", ChannelLayout::Stereo).unwrap();
         let all = descriptors(&d);
         let start = all
             .iter()
@@ -705,7 +777,7 @@ mod tests {
 
     #[test]
     fn audio_endpoint_descriptors() {
-        let d = Descriptors::named("test-serial", "Studio").unwrap();
+        let d = Descriptors::named("test-serial", "Studio", ChannelLayout::Stereo).unwrap();
         let endpoints: Vec<_> = descriptors(&d)
             .into_iter()
             .filter(|b| b[1] == DESCRIPTOR_ENDPOINT)
@@ -716,14 +788,14 @@ mod tests {
         for ep in endpoints {
             assert_eq!(ep.len(), 7, "standard endpoint descriptor");
             assert_eq!(ep[3], 0x0D, "isochronous, synchronous");
-            assert_eq!(le16(&ep[4..6]) as usize, PACKET_BYTES, "wMaxPacketSize");
+            assert_eq!(le16(&ep[4..6]), 288, "wMaxPacketSize");
             assert_eq!(ep[6], 1, "bInterval");
         }
     }
 
     #[test]
     fn audio_format_is_24bit_pcm() {
-        let d = Descriptors::named("test-serial", "Studio").unwrap();
+        let d = Descriptors::named("test-serial", "Studio", ChannelLayout::Stereo).unwrap();
         let all = descriptors(&d);
         let general: Vec<_> = all
             .iter()
@@ -751,8 +823,45 @@ mod tests {
     }
 
     #[test]
+    fn multichannel_terminals_match_streams_feature_units_and_packets() {
+        for (layout, count, mask, bytes) in [
+            (ChannelLayout::Quad, 4, 0x0033u32, 72),
+            (ChannelLayout::Surround, 8, 0x063f_u32, 144),
+        ] {
+            let desc = Descriptors::named("test-serial", "Studio", layout).unwrap();
+            let all = descriptors(&desc);
+            let terminals: Vec<_> = all.iter().filter(|b| b[1..3] == [0x24, 0x02] && b.len() == 17).collect();
+            let streams: Vec<_> = all.iter().filter(|b| b[1..3] == [0x24, 0x01] && b.len() == 16).collect();
+            let features: Vec<_> = all.iter().filter(|b| b[1..3] == [0x24, 0x06]).collect();
+            let endpoints: Vec<_> = all.iter().filter(|b| b[1] == DESCRIPTOR_ENDPOINT).collect();
+            assert_eq!((terminals.len(), streams.len(), features.len(), endpoints.len()), (2, 2, 2, 2));
+            for terminal in terminals {
+                assert_eq!(terminal[8], count);
+                assert_eq!(&terminal[9..13], &mask.to_le_bytes());
+            }
+            for stream in streams {
+                assert_eq!(stream[10], count);
+                assert_eq!(&stream[11..15], &mask.to_le_bytes());
+            }
+            for feature in features {
+                assert_eq!(feature.len(), 10 + usize::from(count) * 4);
+                assert_eq!(feature[5..9], [0x0f, 0, 0, 0]);
+                assert!(feature[9..].iter().all(|&control| control == 0));
+            }
+            for ep in endpoints {
+                assert_eq!((le16(&ep[4..6]), ep[6]), (bytes, 1));
+            }
+            let qualifier = desc.get_descriptor(DESCRIPTOR_DEVICE_QUALIFIER, 0).unwrap();
+            assert_eq!(qualifier, [10, 6, 0, 2, 0xef, 2, 1, 64, 1, 0]);
+            let other_speed = desc.get_descriptor(DESCRIPTOR_OTHER_SPEED_CONFIGURATION, 0).unwrap();
+            assert_eq!(other_speed[1], DESCRIPTOR_OTHER_SPEED_CONFIGURATION);
+            assert_eq!(le16(&other_speed[2..4]) as usize, other_speed.len());
+        }
+    }
+
+    #[test]
     fn get_device_descriptor_and_stall_qualifier() {
-        let d = Endpoint::new(1, "bus".into(), "test-serial", "Studio").unwrap();
+        let d = Endpoint::new(1, "bus".into(), "test-serial", "Studio", ChannelLayout::Stereo).unwrap();
         let get = |kind: u8, length| {
             let setup = SetupPacket {
                 request_type: 0x80,
@@ -774,7 +883,7 @@ mod tests {
 
     #[test]
     fn set_and_get_interface() {
-        let d = Endpoint::new(1, "bus".into(), "test-serial", "Studio").unwrap();
+        let d = Endpoint::new(1, "bus".into(), "test-serial", "Studio", ChannelLayout::Stereo).unwrap();
         let control = |request_type, request, index, value, length| {
             d.handle_control(
                 SetupPacket {
@@ -797,7 +906,7 @@ mod tests {
     /// usbaudio2.sys needs, and reports itself valid.
     #[test]
     fn clock_source_requests() {
-        let d = Endpoint::new(1, "bus".into(), "test-serial", "Studio").unwrap();
+        let d = Endpoint::new(1, "bus".into(), "test-serial", "Studio", ChannelLayout::Stereo).unwrap();
         let clock = (CLOCK_SOURCE as u16) << 8;
         let request = |request_type, request, control: u8, length, data: &[u8]| {
             let setup = SetupPacket {

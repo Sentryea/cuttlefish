@@ -1,6 +1,6 @@
 //! The exclusive Windows control lease and its ABI v1 manifest.
 
-use super::super::{Device, Format, Status, SyncReport, WINDOWS_FORMAT_LIMIT};
+use super::super::{Device, Format, Status, SyncReport};
 use super::Frames;
 use ::windows::Win32::{
     Foundation::{
@@ -15,7 +15,7 @@ use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 #[path = "driver_bridge.rs"]
@@ -32,9 +32,11 @@ pub(super) use bridge::Stream;
 
 const PATH: &str = r"\\.\CuttlefishVirtualAudio";
 const ABI: u32 = 1;
-const FRAMES: usize = 512;
+const MAX_FRAMES: usize = 512;
 const CHANNELS: usize = 2;
-const SAMPLES: usize = FRAMES * CHANNELS;
+const PCM_BYTES: usize = MAX_FRAMES * CHANNELS * 2;
+const PORTCLS_FORMAT_LIMIT: &str =
+    "PortCls ABI 1 仅支持双声道、48 kHz 和 128/256/512 帧桥接缓冲。";
 const READ: u32 = 1;
 const WRITE: u32 = 2;
 const fn ioctl(function: u32, access: u32) -> u32 {
@@ -47,7 +49,6 @@ const EXCHANGE: u32 = ioctl(0x803, READ | WRITE);
 const NAME_UNITS: usize = 129;
 const UPSERT_BYTES: usize = 8 + (NAME_UNITS + 3) * 2;
 const HEADER_BYTES: usize = 16;
-const PCM_BYTES: usize = SAMPLES * 2;
 
 trait Control: Send {
     fn call(&mut self, code: u32, input: &[u8], output: &mut [u8]) -> io::Result<usize>;
@@ -182,12 +183,16 @@ impl Lease {
         &self,
         id: u64,
         read: bool,
-        write: Option<&[f32; SAMPLES]>,
-        input: &mut [f32; SAMPLES],
+        write: Option<&[f32]>,
+        input: &mut [f32],
     ) -> Result<(), String> {
+        let frames = input.len() / CHANNELS;
+        let pcm_bytes = input.len() * 2;
+        debug_assert!((1..=MAX_FRAMES).contains(&frames) && input.len() % CHANNELS == 0);
+        debug_assert!(write.is_none_or(|output| output.len() == input.len()));
         let mut request = [0; HEADER_BYTES + PCM_BYTES];
         request[..8].copy_from_slice(&id.to_le_bytes());
-        request[8..12].copy_from_slice(&(FRAMES as u32).to_le_bytes());
+        request[8..12].copy_from_slice(&(frames as u32).to_le_bytes());
         let flags = (if read { READ } else { 0 }) | (if write.is_some() { WRITE } else { 0 });
         request[12..16].copy_from_slice(&flags.to_le_bytes());
         let request = if let Some(samples) = write {
@@ -196,12 +201,12 @@ impl Lease {
                 let pcm = (sample * 32768.0).round() as i16;
                 word.copy_from_slice(&pcm.to_le_bytes());
             }
-            &request[..]
+            &request[..HEADER_BYTES + pcm_bytes]
         } else {
             &request[..HEADER_BYTES]
         };
         let mut reply = [0; PCM_BYTES];
-        let reply = if read { &mut reply[..] } else { &mut [] };
+        let reply = if read { &mut reply[..pcm_bytes] } else { &mut [] };
         if let Err(fault) = self.call(EXCHANGE, request, reply) {
             if fault.disconnected() || matches!(fault, Fault::ReplySize { .. }) {
                 let _ = self.failure.set(fault.status("音频交换"));
@@ -218,16 +223,15 @@ impl Lease {
 fn check_format(channels: usize, format: Format) -> Result<(), &'static str> {
     if channels == CHANNELS
         && format.sample_rate == super::super::RATE
-        && format.buffer_frames as usize == FRAMES
+        && matches!(format.buffer_frames, 128 | 256 | 512)
     {
         Ok(())
     } else {
-        Err(WINDOWS_FORMAT_LIMIT)
+        Err(PORTCLS_FORMAT_LIMIT)
     }
 }
 
-fn validate_device(device: &Device) -> Result<(), &'static str> {
-    check_format(device.channels, device.format)?;
+fn validate_identity(device: &Device) -> Result<(), &'static str> {
     if device.id == 0 {
         return Err("Windows 虚拟设备 ID 必须非零。");
     }
@@ -238,7 +242,8 @@ fn validate_device(device: &Device) -> Result<(), &'static str> {
 }
 
 fn upsert_request(device: &Device) -> Result<[u8; UPSERT_BYTES], &'static str> {
-    validate_device(device)?;
+    validate_identity(device)?;
+    check_format(device.channels, device.format)?;
     let mut request = [0; UPSERT_BYTES];
     request[..8].copy_from_slice(&device.id.to_le_bytes());
     // Up to 64 surrogate pairs, then a NUL and three reserved UTF-16 words.
@@ -263,6 +268,19 @@ impl BridgeAccess {
         }
     }
 
+    fn expose(&self, device: &Device, transport: Weak<dyn bridge::Transport>) {
+        if self.0.lock().unwrap().get(&device.id).is_some_and(|endpoint| {
+            endpoint.matches_format(device.channels, device.format)
+        }) {
+            return;
+        }
+        self.retire(device.id);
+        self.0.lock().unwrap().insert(
+            device.id,
+            Arc::new(bridge::Endpoint::new(device, transport)),
+        );
+    }
+
     pub(super) fn open(
         &self,
         id: u64,
@@ -271,7 +289,6 @@ impl BridgeAccess {
         format: Format,
         callback: Box<Frames>,
     ) -> Result<Stream, String> {
-        check_format(channels, format)?;
         let endpoint = self
             .0
             .lock()
@@ -279,6 +296,9 @@ impl BridgeAccess {
             .get(&id)
             .cloned()
             .ok_or("此引擎未发布该 Windows 虚拟设备。")?;
+        if !endpoint.matches_format(channels, format) {
+            return Err("Windows 虚拟设备尚未应用请求的格式。".into());
+        }
         endpoint.subscribe(input, callback)
     }
 }
@@ -368,7 +388,7 @@ impl Publisher {
             status: Status::Ready,
             errors: Vec::new(),
             checking: Vec::new(),
-            adjustable_format: false,
+            adjustable_format: true,
         };
         if let Err(status) = self.reconcile(devices, connect, observe, clock, &mut report) {
             self.disconnect();
@@ -502,11 +522,7 @@ impl Publisher {
                     let active_since = *pending.active_since.get_or_insert(now);
                     if now.saturating_duration_since(active_since) >= STABLE_FOR {
                         let transport = Arc::downgrade(lease);
-                        self.access
-                            .0
-                            .lock()
-                            .unwrap()
-                            .insert(id, Arc::new(bridge::Endpoint::new(id, transport)));
+                        self.access.expose(device, transport);
                         *state = Publication::Ready(std::mem::take(&mut pending.name));
                         continue;
                     }
@@ -520,6 +536,9 @@ impl Publisher {
                     now,
                     "Windows 虚拟设备的播放与录音端点未就绪。请在声音设置中确认两端均已启用。",
                 );
+            } else if matches!(state, Publication::Ready(_)) {
+                let transport = Arc::downgrade(lease);
+                self.access.expose(device, transport);
             }
         }
         if let Ok(active) = snapshot {
