@@ -99,8 +99,21 @@ pub fn settings() -> String {
 pub enum StreamState {
     #[default]
     Idle,
+    #[cfg(all(windows, feature = "windows-asio"))]
+    Starting,
     Running,
     Failed,
+}
+
+impl StreamState {
+    fn accepts_callbacks(self) -> bool {
+        match self {
+            Self::Running => true,
+            #[cfg(all(windows, feature = "windows-asio"))]
+            Self::Starting => true,
+            _ => false,
+        }
+    }
 }
 
 #[cfg(all(windows, feature = "windows-asio"))]
@@ -176,6 +189,7 @@ pub struct StreamInfo {
 /// Everything the engine tells the window, read in one go.
 #[derive(Clone, Debug, Default)]
 pub struct Shared {
+    pub active_output_clock: Option<usize>,
     pub scope: u64,
     pub sources: Vec<StreamInfo>,
     pub monitors: Vec<StreamInfo>,
@@ -193,6 +207,7 @@ pub struct Shared {
 /// How the board is wired.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Graph {
+    pub output_clock: Option<usize>,
     pub scope: u64,
     pub wires: Vec<Wire>,
     pub effects: Vec<Effect>,
@@ -340,6 +355,7 @@ enum DeviceStream {
     Network(network::Stream),
     Physical {
         _stream: cpal::Stream,
+        errors: Receiver<String>,
         #[cfg(all(windows, feature = "windows-asio"))]
         asio_lease: Option<Arc<()>>,
     },
@@ -347,6 +363,22 @@ enum DeviceStream {
     Native { _stream: crate::virtual_audio::Stream },
     #[cfg(all(windows, feature = "windows-legacy-io"))]
     Legacy { _stream: legacy_io::Stream },
+}
+
+#[derive(Clone, Copy, Default)]
+enum DeviceRetry {
+    #[default]
+    Ready,
+    After(Instant),
+}
+
+impl DeviceRetry {
+    fn ready(&self, now: Instant) -> bool {
+        match self {
+            Self::Ready => true,
+            Self::After(when) => now >= *when,
+        }
+    }
 }
 
 /// What the engine knows about one place of the board.
@@ -358,7 +390,11 @@ struct Slot {
     /// Which open this place is waiting for; every open gets its own number.
     ticket: u64,
     opening: bool,
-    retry: Option<Instant>,
+    retry: DeviceRetry,
+    #[cfg(all(windows, feature = "windows-asio"))]
+    asio_failures: u8,
+    #[cfg(all(windows, feature = "windows-asio"))]
+    asio_recover_group: bool,
     /// The frames the stream had moved at the last look.
     seen: u64,
     silent: f32,
@@ -380,6 +416,7 @@ fn engine_loop(
     let mut monitors: Vec<Slot> = Vec::new();
     let mut mixer = Mixer { flow: flow::Flow::at_rate(rate), ..Mixer::default() };
     let mut clock = MixClock::default();
+    let mut output_clock = OutputClock::default();
     let mut last = Instant::now();
     let mut report_at = last;
     let mut reported = last;
@@ -395,7 +432,7 @@ fn engine_loop(
         // timer-paced Windows graph, the coarse park timeout can exceed the
         // buffer's scheduling reserve. Sleep uses the high-resolution timer.
         #[cfg(windows)]
-        if clock.capture.is_some() {
+        if clock.capture.is_some() || output_clock.driving {
             thread::park_timeout(TICK);
         } else {
             thread::sleep(TICK.saturating_sub(last.elapsed()));
@@ -440,7 +477,15 @@ fn engine_loop(
                 }
             }
         }
-        let (frames, pace) = clock.schedule(&sources, last, timed_frames);
+        let (demand, suspended) = output_clock.schedule(graph.output_clock, &monitors, last);
+        mixer.output_pace = demand.map(|pace| pace.1);
+        mixer.suspended_output = suspended;
+        let (frames, pace) = if let Some((frames, _)) = demand {
+            clock.capture = None;
+            (frames, None)
+        } else {
+            clock.schedule(&sources, last, timed_frames)
+        };
         #[cfg(all(test, windows))]
         let mix_start = Instant::now();
         mix(&sources, &monitors, &graph, &mut mixer, frames, dt, pace);
@@ -482,6 +527,7 @@ fn engine_loop(
                 s.analyzers = mixer.flow.analyzers();
                 report_at = last + Duration::from_millis(32);
             }
+            s.active_output_clock = mixer.output_pace.map(|pace| pace.index);
             for (info, drops) in s.sources.iter_mut().zip(&mixer.source_drop) {
                 info.dropouts = *drops;
             }
@@ -497,6 +543,11 @@ fn engine_loop(
             }
             watch(&mut sources, &mut s.sources, dt);
             watch(&mut monitors, &mut s.monitors, dt);
+            #[cfg(all(windows, feature = "windows-asio"))]
+            {
+                let Shared { sources: source_info, monitors: monitor_info, .. } = &mut *s;
+                recover_asio_groups(&mut sources, source_info, &mut monitors, monitor_info);
+            }
             // The same live rings and DSP instances that render the graph
             // supply the budget; configured block sizes are never substituted
             // for an endpoint that has not delivered a callback yet.
@@ -516,7 +567,7 @@ fn engine_loop(
                     });
                 }
                 s.latency = latency::estimate(&graph, &s, &mixer.flow.latencies(), rate,
-                    if pace.is_some() { 0.0 } else { TICK.as_secs_f64() * 1000.0 });
+                    if pace.is_some() || mixer.output_pace.is_some() { 0.0 } else { TICK.as_secs_f64() * 1000.0 });
             }
         }
         // Devices are opened on threads of their own: opening one can take a
@@ -597,6 +648,8 @@ fn handle(
                 Ok(rt) => {
                     info.pending.resize(rt.channels, 0.0);
                     info.state = StreamState::Running;
+                    #[cfg(all(windows, feature = "windows-asio"))]
+                    if slot.is_asio() { info.state = StreamState::Starting; }
                     info.error.clear();
                     info.frames = 0;
                     info.dropouts = 0;
@@ -606,13 +659,12 @@ fn handle(
                     info.latency = None;
                     slot.seen = 0;
                     slot.silent = 0.0;
-                    slot.retry = None;
+                    slot.retry = DeviceRetry::Ready;
                     slot.rt = Some(rt);
                 }
                 Err(err) => {
-                    info.state = StreamState::Failed;
                     info.error = err;
-                    slot.retry = Some(Instant::now() + RETRY_AFTER);
+                    slot.failed(info);
                 }
             }
         }
@@ -626,6 +678,44 @@ impl Target {
 }
 
 impl Slot {
+    #[cfg(all(windows, feature = "windows-asio"))]
+    fn asio_uid(&self) -> Option<&str> {
+        match &self.target {
+            Some(Target::Device(uid)) if uid.starts_with("asio:") => Some(uid),
+            _ => None,
+        }
+    }
+
+    #[cfg(all(windows, feature = "windows-asio"))]
+    fn is_asio(&self) -> bool { self.asio_uid().is_some() }
+
+    fn failed(&mut self, info: &mut StreamInfo) {
+        self.failed_at(info, Instant::now());
+    }
+
+    fn failed_at(&mut self, info: &mut StreamInfo, now: Instant) {
+        let wait = RETRY_AFTER;
+        #[cfg(all(windows, feature = "windows-asio"))]
+        let wait = if self.is_asio() {
+            self.asio_recover_group = self.rt.is_some();
+            if self.asio_recover_group && info.frames >= 5 * u64::from(info.sample_rate.unwrap_or(u32::MAX)) {
+                self.asio_failures = 0;
+            }
+            // Stay responsive to reconnects without looping aggressively
+            // on a missing endpoint, an unavailable driver, or a reset storm.
+            let delay = wait * (1 << self.asio_failures);
+            self.asio_failures = (self.asio_failures + 1).min(4);
+            delay
+        } else { wait };
+        self.retry = DeviceRetry::After(now + wait);
+        self.rt = None;
+        self.opening = false;
+        self.ticket = 0;
+        info.ticket = 0;
+        info.state = StreamState::Failed;
+        info.latency = None;
+    }
+
     fn channels(&self) -> usize {
         match &self.target {
             Some(Target::MediaInput { file, .. }) => file.channels,
@@ -684,11 +774,10 @@ fn watch(slots: &mut [Slot], infos: &mut [StreamInfo], dt: f32) {
         let gone = if info.state == StreamState::Failed {
             true
         } else if slot.silent >= SILENT_LIMIT && !(cfg!(windows) && matches!(slot.target, Some(Target::System | Target::Application(_)))) {
-            info.state = StreamState::Failed;
             info.error = match &slot.target {
                 #[cfg(all(windows, feature = "windows-asio"))]
                 Some(Target::Device(id)) if id.starts_with("asio:") && info.frames == 0 => {
-                    "ASIO 驱动没有交付音频。请在驱动控制面板启用设备，确认未被其他程序占用，然后重新启动方案。".into()
+                    "ASIO 驱动已打开，但没有返回音频帧。".into()
                 }
                 _ => "the device stopped delivering audio".into(),
             };
@@ -697,10 +786,42 @@ fn watch(slots: &mut [Slot], infos: &mut [StreamInfo], dt: f32) {
             false
         };
         if gone {
-            slot.rt = None;
-            slot.retry = Some(Instant::now() + RETRY_AFTER);
-            info.ticket = 0;
+            slot.failed(info);
         }
+    }
+}
+
+/// ASIO input and output for one UID share a driver instance. Holding its
+/// other lease can otherwise make a recovered direction reuse the old topology.
+#[cfg(all(windows, feature = "windows-asio"))]
+fn recover_asio_groups(
+    sources: &mut [Slot], source_info: &mut [StreamInfo],
+    monitors: &mut [Slot], monitor_info: &mut [StreamInfo],
+) {
+    let mut groups = std::collections::BTreeMap::new();
+    for slot in sources.iter_mut().chain(monitors.iter_mut()) {
+        if !std::mem::take(&mut slot.asio_recover_group) { continue; }
+        let Some(uid) = slot.asio_uid() else { continue };
+        let DeviceRetry::After(when) = slot.retry else { continue };
+        let group = groups.entry(uid.to_owned()).or_insert((when, slot.asio_failures));
+        group.0 = group.0.max(when);
+        group.1 = group.1.max(slot.asio_failures);
+    }
+    if groups.is_empty() { return; }
+    for (slot, info) in sources.iter_mut().zip(source_info).chain(monitors.iter_mut().zip(monitor_info)) {
+        let Some((when, failures)) = slot.asio_uid().and_then(|uid| groups.get(uid)).copied() else { continue };
+        if slot.rt.is_some() || slot.opening {
+            slot.rt = None;
+            slot.opening = false;
+            slot.ticket = 0;
+            info.ticket = 0;
+            info.state = StreamState::Failed;
+            info.error = "ASIO 拓扑已变化，正在重新连接同一驱动的音频流。".into();
+            info.latency = None;
+        }
+        let deadline = match slot.retry { DeviceRetry::After(old) => old.max(when), DeviceRetry::Ready => when };
+        slot.retry = DeviceRetry::After(deadline);
+        slot.asio_failures = slot.asio_failures.max(failures);
     }
 }
 
@@ -721,7 +842,7 @@ fn reopen(
         if target.media_id().is_some() || slot.rt.is_some() || slot.opening {
             continue;
         }
-        if slot.retry.map_or(false, |at| Instant::now() < at) {
+        if !slot.retry.ready(Instant::now()) {
             continue;
         }
         slot.opening = true;
@@ -762,32 +883,42 @@ fn reopen(
                 // The stream stays open on this thread until the engine lets go
                 // of what it was given; then it is closed here.
                 if let Some((stream, live)) = held {
+                    let mut failure = None;
                     while live.load(Ordering::Relaxed) {
-                        let failure = match &stream {
-                            DeviceStream::Network(s) => s.error(),
-                            #[cfg(all(windows, feature = "windows-legacy-io"))]
-                            DeviceStream::Legacy { _stream } => _stream.error(),
-                            #[cfg(any(windows, target_os="linux"))]
-                            DeviceStream::Native { _stream } => _stream.error(),
-                            _ => None,
-                        };
-                        if let Some(error) = failure {
+                        if failure.is_none() {
+                            failure = match &stream {
+                                DeviceStream::Network(s) => s.error(),
+                                DeviceStream::Physical { errors, .. } => errors.try_recv().ok(),
+                                #[cfg(all(windows, feature = "windows-legacy-io"))]
+                                DeviceStream::Legacy { _stream } => _stream.error(),
+                                #[cfg(any(windows, target_os="linux"))]
+                                DeviceStream::Native { _stream } => _stream.error(),
+                                #[cfg(target_os = "macos")]
+                                DeviceStream::Native { .. } => None,
+                            };
+                        }
+                        if let Some(error) = failure.as_ref() {
                             let mut state = shared.lock().unwrap();
                             let list = match side { Side::Source => &mut state.sources, Side::Monitor => &mut state.monitors };
                             if let Some(info) = list.get_mut(index).filter(|i| i.ticket == ticket) {
                                 // If the first exchange fails immediately, let Opened be processed
                                 // first so it cannot overwrite the stream's error.
-                                if info.state != StreamState::Running {
+                                if !info.state.accepts_callbacks() {
                                     drop(state);
                                     thread::sleep(TICK);
                                     continue;
                                 }
                                 info.state = StreamState::Failed;
-                                info.error = error;
+                                info.error = error.clone();
                             }
                             break;
                         }
                         thread::sleep(TICK);
+                    }
+                    #[cfg(all(windows, feature = "windows-asio"))]
+                    if let DeviceStream::Physical { asio_lease: Some(_), .. } = &stream {
+                        asio::close_stream(stream);
+                        return;
                     }
                     drop(stream);
                 }
@@ -856,6 +987,69 @@ impl MixClock {
     }
 }
 
+#[derive(Clone, Copy)]
+struct OutputPace {
+    index: usize,
+    block: f64,
+}
+
+/// Keep the designated playback queue at a fixed lead. The output callback
+/// consumes frames at its own rate and wakes the producer; queue demand, not
+/// wall time, then advances the graph. Opening or stalled outputs cannot halt
+/// the other routes.
+#[derive(Default)]
+struct OutputClock {
+    ticket: Option<u64>,
+    callbacks: u64,
+    last_delivery: Option<Instant>,
+    driving: bool,
+}
+
+impl OutputClock {
+    fn schedule(&mut self, selected: Option<usize>, monitors: &[Slot], now: Instant)
+        -> (Option<(usize, OutputPace)>, Option<usize>)
+    {
+        let selected = selected.and_then(|index| {
+            let slot = monitors.get(index)?;
+            Some((index, slot.ticket, slot.rt.as_ref()?))
+        });
+        let ticket = selected.map(|(_, ticket, _)| ticket);
+        if self.ticket != ticket {
+            if let Some(old) = self.ticket.and_then(|ticket| monitors.iter().find(|slot| slot.ticket == ticket))
+                .and_then(|slot| slot.rt.as_ref()) {
+                old.buf.lock().unwrap().output_wake = None;
+            }
+            *self = Self { ticket, ..Self::default() };
+        }
+        let Some((index, _, rt)) = selected else { return (None, None); };
+        let mut buf = rt.buf.lock().unwrap();
+        buf.output_wake.get_or_insert_with(thread::current);
+        if self.callbacks != buf.played {
+            self.callbacks = buf.played;
+            self.last_delivery = Some(now);
+        }
+        let Some(last_delivery) = self.last_delivery else { return (None, Some(index)); };
+        let timeout = (3.0 * buf.block / buf.writer_rate).max(0.050);
+        if now.duration_since(last_delivery).as_secs_f64() > timeout {
+            if self.driving {
+                // Never replay samples queued before the output stalled.
+                buf.pos = buf.written as f64;
+                buf.drift = 0.0;
+                buf.jump = false;
+                buf.starved = true;
+                buf.fade = 0.0;
+            }
+            self.driving = false;
+            return (None, Some(index));
+        }
+        self.driving = true;
+        buf.drift = 0.0;
+        let depth = buf.written as f64 - buf.pos;
+        let frames = ((buf.output_lead() - depth).ceil() as usize).min(buf.writer_rate as usize / 4);
+        (Some((frames, OutputPace { index, block: buf.block })), None)
+    }
+}
+
 #[derive(Default)]
 struct Mixer {
     inputs: Vec<f32>,
@@ -867,6 +1061,8 @@ struct Mixer {
     source_drop: Vec<u64>,
     mon_peak: Vec<Vec<f32>>,
     mon_drop: Vec<u64>,
+    output_pace: Option<OutputPace>,
+    suspended_output: Option<usize>,
 }
 
 fn mix(sources: &[Slot], monitors: &[Slot], graph: &Graph, mixer: &mut Mixer, frames: usize, dt: f32, pace: Option<CapturePace>) {
@@ -896,8 +1092,9 @@ fn mix(sources: &[Slot], monitors: &[Slot], graph: &Graph, mixer: &mut Mixer, fr
             buffer.peer = PeerBlock::None;
         } else {
             buffer.wake_mixer = None;
-            buffer.peer = pace.map_or(PeerBlock::None, |clock| PeerBlock::Reads(clock.block * buffer.step));
-            buffer.steer(if pace.is_some() { frames as f32 / mixer.flow.rate() as f32 } else { dt });
+            let block = pace.map(|clock| clock.block).or(mixer.output_pace.map(|clock| clock.block));
+            buffer.peer = block.map_or(PeerBlock::None, |block| PeerBlock::Reads(block * buffer.step));
+            buffer.steer(if block.is_some() { frames as f32 / mixer.flow.rate() as f32 } else { dt });
         }
         if frames > 0 { buffer.read(&mut mixer.inputs[from..], frames, stride); }
         mixer.source_drop[index] = buffer.dropouts;
@@ -933,7 +1130,12 @@ fn mix(sources: &[Slot], monitors: &[Slot], graph: &Graph, mixer: &mut Mixer, fr
         let mut buffer = rt.buf.lock().unwrap();
         // A device clock is identified by the endpoint, never merely by an
         // equal nominal rate. App taps and other devices may drift apart.
-        buffer.peer = pace.map_or(PeerBlock::None, |clock| {
+        if mixer.suspended_output == Some(index) {
+            mixer.mon_drop[index] = buffer.dropouts;
+            continue;
+        }
+        buffer.peer = pace.map_or_else(|| mixer.output_pace.filter(|clock| index != clock.index)
+            .map_or(PeerBlock::None, |clock| PeerBlock::Writes(clock.block)), |clock| {
             #[cfg(windows)]
             if matches!((&sources[clock.source].target, &slot.target),
                 (Some(Target::Virtual { id: source, .. }), Some(Target::Virtual { id: output, .. }))
@@ -1137,6 +1339,8 @@ struct Elastic {
     /// Set only on the capture buffer pacing this mixer. Set/read under the
     /// same lock as the samples so a notification cannot outrun a write.
     wake_mixer: Option<thread::Thread>,
+    output_wake: Option<thread::Thread>,
+    played: u64,
     peer: PeerBlock,
     /// How much faster or slower than its step the reader runs.
     drift: f32,
@@ -1174,6 +1378,8 @@ impl Elastic {
             margin,
             block: 0.0,
             wake_mixer: None,
+            output_wake: None,
+            played: 0,
             peer: PeerBlock::None,
             drift: 0.0,
             starved: true,
@@ -1201,7 +1407,14 @@ impl Elastic {
     /// A read must finish its whole request. An independent producer also
     /// sweeps through all callback phases: reserve its mean (half) block
     /// for steering and a whole block when priming from an unknown phase.
+    fn output_lead(&self) -> f64 {
+        (self.margin + 2.0 * self.block).min((CAP - TAPS) as f64)
+    }
+
     fn depth(&self, producer_share: f64) -> f64 {
+        if self.output_wake.is_some() {
+            return self.output_lead();
+        }
         if self.wake_mixer.is_some() {
             return (AHEAD + 1) as f64;
         }
@@ -1240,6 +1453,10 @@ impl Elastic {
     fn steer(&mut self, dt: f32) {
         #[cfg(windows)]
         if matches!(self.peer, PeerBlock::SharedBridgeClock) {
+            self.drift = 0.0;
+            return;
+        }
+        if self.output_wake.is_some() {
             self.drift = 0.0;
             return;
         }
@@ -1310,6 +1527,8 @@ impl Elastic {
     }
 
     fn playback(&mut self, samples: &mut [f32], frames: usize, width: usize) {
+        self.played += frames as u64;
+        if let Some(mixer) = &self.output_wake { mixer.unpark(); }
         self.observe_callback(frames, Side::Monitor);
         self.steer((frames as f64 * self.step / self.writer_rate) as f32);
         self.read(samples, frames, width);
@@ -1459,7 +1678,11 @@ impl Tap {
         let Some(info) = info else {
             return;
         };
-        if info.ticket != self.ticket || info.state != StreamState::Running { return; }
+        if info.ticket != self.ticket || !info.state.accepts_callbacks() { return; }
+        #[cfg(all(windows, feature = "windows-asio"))]
+        if info.state == StreamState::Starting && self.frames > 0 {
+            info.state = StreamState::Running;
+        }
         if self.side == Side::Source && info.pending.len() == self.held.len() {
             for (pending, peak) in info.pending.iter_mut().zip(&self.held) {
                 *pending = pending.max(*peak);
@@ -1471,21 +1694,6 @@ impl Tap {
         self.frames = 0;
     }
 
-    fn fail(&self, error: &str) {
-        let Ok(mut s) = self.shared.try_lock() else {
-            return;
-        };
-        let info = match self.side {
-            Side::Source => s.sources.get_mut(self.index),
-            Side::Monitor => s.monitors.get_mut(self.index),
-        };
-        if let Some(info) = info {
-            if info.ticket == self.ticket && info.state == StreamState::Running {
-                info.state = StreamState::Failed;
-                info.error = error.to_owned();
-            }
-        }
-    }
 }
 
 /// Run something on a tap, unless the stream it belongs to is already gone.
@@ -1730,13 +1938,13 @@ fn open_input(device: &Device, index: usize, ticket: u64, shared: &Arc<Mutex<Sha
     )));
     let live = Arc::new(AtomicBool::new(true));
     let tap = Arc::new(Mutex::new(Tap::new(&buf, shared, Side::Source, index, ticket, &live)));
-    let (on_data, on_error) = (Arc::clone(&tap), Arc::clone(&tap));
+    let (error_tx, errors) = std::sync::mpsc::sync_channel(1);
     let stream = device
         .build_input_stream_raw(
             config,
             format,
-            move |data, _| with(&on_data, |tap| tap.capture(data, format)),
-            move |err| with(&on_error, |tap| tap.fail(&err.to_string())),
+            move |data, _| with(&tap, |tap| tap.capture(data, format)),
+            physical_errors(device, error_tx),
             None,
         )
         .map_err(|err| err.to_string())?;
@@ -1744,6 +1952,7 @@ fn open_input(device: &Device, index: usize, ticket: u64, shared: &Arc<Mutex<Sha
     Ok(Opened {
         stream: DeviceStream::Physical {
             _stream: stream,
+            errors,
             #[cfg(all(windows, feature = "windows-asio"))]
             asio_lease: None,
         },
@@ -1771,13 +1980,13 @@ fn open_output(device: &Device, index: usize, ticket: u64, shared: &Arc<Mutex<Sh
     )));
     let live = Arc::new(AtomicBool::new(true));
     let tap = Arc::new(Mutex::new(Tap::new(&buf, shared, Side::Monitor, index, ticket, &live)));
-    let (on_data, on_error) = (Arc::clone(&tap), Arc::clone(&tap));
+    let (error_tx, errors) = std::sync::mpsc::sync_channel(1);
     let stream = device
         .build_output_stream_raw(
             config,
             format,
-            move |data: &mut cpal::Data, _| with(&on_data, |tap| tap.playback(data, format)),
-            move |err| with(&on_error, |tap| tap.fail(&err.to_string())),
+            move |data: &mut cpal::Data, _| with(&tap, |tap| tap.playback(data, format)),
+            physical_errors(device, error_tx),
             None,
         )
         .map_err(|err| err.to_string())?;
@@ -1785,6 +1994,7 @@ fn open_output(device: &Device, index: usize, ticket: u64, shared: &Arc<Mutex<Sh
     Ok(Opened {
         stream: DeviceStream::Physical {
             _stream: stream,
+            errors,
             #[cfg(all(windows, feature = "windows-asio"))]
             asio_lease: None,
         },
@@ -1796,6 +2006,21 @@ fn open_output(device: &Device, index: usize, ticket: u64, shared: &Arc<Mutex<Sh
             live,
         },
     })
+}
+
+fn physical_errors(_device: &Device, errors: std::sync::mpsc::SyncSender<String>) -> impl FnMut(cpal::Error) + Send + 'static {
+    #[cfg(all(windows, feature = "windows-asio"))]
+    let mut asio = _device.id().ok().filter(|id| id.host() == cpal::HostId::Asio)
+        .map(|id| asio::StreamErrors::new(&id, Instant::now()));
+    move |error| {
+        #[cfg(all(windows, feature = "windows-asio"))]
+        if asio.as_mut().is_some_and(|filter| !filter.should_report(&error, Instant::now())) {
+            return;
+        }
+        // A one-shot reset must survive mixer-lock contention or a driver
+        // reporting it before the engine consumes Opened. Never block the callback.
+        let _ = errors.try_send(error.to_string());
+    }
 }
 
 fn physical_config(
@@ -1905,6 +2130,88 @@ mod tests {
         let stream = &state.sources[0];
         assert_eq!((stream.sample_rate, stream.channels, stream.buffer_frames, stream.frames),
             (Some(48_000), Some(2), Some(256), 384));
+    }
+
+    #[cfg(all(windows, feature = "windows-asio"))]
+    #[test]
+    fn asio_waits_for_audio_and_retries_after_each_failure() {
+        let shared = Arc::new(Mutex::new(Shared::default()));
+        let mut graph = Graph::default();
+        let (mut inputs, mut outputs) = (Vec::new(), Vec::new());
+        let plan = Plan { outputs: vec![Some(Target::Device("asio:fixture".into()))], ..Plan::default() };
+        handle(Cmd::Configure(plan.clone()), &mut graph, &mut inputs, &mut outputs, &shared);
+        for ticket in 1..=2 {
+            let buf = Arc::new(Mutex::new(Elastic::new(2, 1.0, 44_100.0)));
+            let live = Arc::new(AtomicBool::new(true));
+            outputs[0].ticket = ticket;
+            shared.lock().unwrap().monitors[0].ticket = ticket;
+            handle(Cmd::Opened { side: Side::Monitor, index: 0, ticket, result: Ok(Handle {
+                buf: Arc::clone(&buf), live: Arc::clone(&live), channels: 2, sample_rate: 44_100, network_buffer: None,
+            }) }, &mut graph, &mut inputs, &mut outputs, &shared);
+            assert_eq!(shared.lock().unwrap().monitors[0].state, StreamState::Starting);
+            if ticket == 2 {
+                let mut tap = Tap::new(&buf, &shared, Side::Monitor, 0, ticket, &live);
+                tap.playback_samples(&mut [0.0; 1024], true);
+                assert_eq!(shared.lock().unwrap().monitors[0].state, StreamState::Running);
+                watch(&mut outputs, &mut shared.lock().unwrap().monitors, 0.0);
+            }
+            let mut stats = shared.lock().unwrap();
+            watch(&mut outputs, &mut stats.monitors, SILENT_LIMIT);
+            assert_eq!(stats.monitors[0].state, StreamState::Failed);
+            assert!(!live.load(Ordering::Relaxed));
+            let now = Instant::now();
+            assert_eq!(outputs[0].retry.ready(now + RETRY_AFTER), ticket == 1);
+            assert!(outputs[0].retry.ready(now + RETRY_AFTER * 2));
+        }
+        handle(Cmd::Configure(Plan::default()), &mut graph, &mut inputs, &mut outputs, &shared);
+        handle(Cmd::Configure(plan), &mut graph, &mut inputs, &mut outputs, &shared);
+        assert!(outputs[0].retry.ready(Instant::now()));
+        assert_eq!(shared.lock().unwrap().monitors[0].state, StreamState::Idle);
+    }
+
+    #[cfg(all(windows, feature = "windows-asio"))]
+    #[test]
+    fn asio_open_failures_keep_retrying_at_a_capped_delay() {
+        let mut slot = Slot { target: Some(Target::Device("asio:fixture".into())), ..Slot::default() };
+        let mut info = StreamInfo { sample_rate: Some(48_000), frames: 240_000, error: "driver could not reopen".into(), ..StreamInfo::default() };
+        let now = Instant::now();
+        for seconds in [1, 2, 4, 8, 16, 16, 16] {
+            slot.failed_at(&mut info, now);
+            assert!(!slot.retry.ready(now + Duration::from_millis(seconds * 1000 - 1)));
+            assert!(slot.retry.ready(now + Duration::from_secs(seconds)));
+            assert!(!slot.asio_recover_group);
+        }
+    }
+
+    #[cfg(all(windows, feature = "windows-asio"))]
+    #[test]
+    fn asio_reset_releases_both_directions_without_touching_other_devices() {
+        let make = |uid: &str| Slot {
+            target: Some(Target::Device(uid.into())), ticket: 42, opening: true, ..Slot::default()
+        };
+        let mut source = [make("asio:fixture"), make("asio:unrelated")];
+        let mut output = [make("asio:fixture")];
+        let mut input_info = [StreamInfo::default(), StreamInfo::default()];
+        let mut output_info = [StreamInfo::default()];
+        let now = Instant::now();
+        let live = Arc::new(AtomicBool::new(true));
+        source[0].rt = Some(Handle {
+            buf: Arc::new(Mutex::new(Elastic::new(2, 1.0, 48_000.0))),
+            live: Arc::clone(&live), channels: 2, sample_rate: 48_000, network_buffer: None,
+        });
+        source[0].asio_failures = 4;
+        input_info[0].sample_rate = Some(48_000);
+        input_info[0].frames = 240_000;
+        source[0].failed_at(&mut input_info[0], now);
+        recover_asio_groups(&mut source, &mut input_info, &mut output, &mut output_info);
+        assert!(!live.load(Ordering::Relaxed));
+        assert_eq!(output_info[0].state, StreamState::Failed);
+        assert!(!output[0].opening);
+        assert_eq!(output[0].ticket, 0);
+        assert!(!output[0].retry.ready(now));
+        assert!(output[0].retry.ready(now + RETRY_AFTER));
+        assert!(source[1].opening);
+        assert_eq!(source[1].ticket, 42);
     }
 
     /// Prints what this machine has: every capture device, the formats it

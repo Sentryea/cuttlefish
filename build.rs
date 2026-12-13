@@ -69,8 +69,33 @@ fn build_windows_legacy_io() {
     }
 }
 
+fn build_windows_asio() {
+    use std::{env, path::PathBuf};
+
+    println!("cargo:rerun-if-env-changed=CPAL_ASIO_DIR");
+    println!("cargo:rerun-if-changed=native/windows/asio_channels.cpp");
+    let sdk = env::var_os("CPAL_ASIO_DIR").map(PathBuf::from)
+        .unwrap_or_else(|| env::temp_dir().join("asio_sdk"));
+    for header in ["common/asio.h", "common/asiosys.h", "host/asiodrivers.h", "host/pc/asiolist.h"] {
+        let header = sdk.join(header);
+        assert!(header.is_file(), "Set CPAL_ASIO_DIR to the extracted ASIOSDK directory; missing {}", header.display());
+        println!("cargo:rerun-if-changed={}", header.display());
+    }
+    cc::Build::new().cpp(true).std("c++17")
+        .include(sdk.join("common"))
+        .include(sdk.join("host"))
+        .include(sdk.join("host/pc"))
+        .file("native/windows/asio_channels.cpp")
+        .compile("cuttlefish_asio_channels");
+}
+
 fn main() {
     set_product_version();
+    if std::env::var_os("CARGO_FEATURE_WINDOWS_ASIO").is_some()
+        && std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows")
+    {
+        build_windows_asio();
+    }
     if std::env::var_os("CARGO_FEATURE_WINDOWS_LEGACY_IO").is_some()
         && std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows")
     {

@@ -351,3 +351,58 @@ fn independent_clocks_tolerate_phase_sweep_and_callback_jitter_on_both_sides() {
         assert_eq!(buf.dropouts, 0, "skew {skew}");
     }
 }
+
+#[test]
+fn physical_output_demand_tracks_variable_blocks_at_another_rate_and_recovers() {
+    let rate = 48_000.0;
+    let out = Slot {
+        target: Some(Target::Device("speaker".into())),
+        ticket: 43,
+        rt: Some(Handle {
+            channels: 1, sample_rate: 44_100, network_buffer: None,
+            buf: Arc::new(Mutex::new(Elastic::new(1, rate / 44_100.0, rate))),
+            live: Arc::new(AtomicBool::new(true)),
+        }),
+        ..Slot::default()
+    };
+    let outputs = [out];
+    let buf = &outputs[0].rt.as_ref().unwrap().buf;
+    let mut clock = OutputClock::default();
+    let start = Instant::now();
+    let mut now = start;
+    let mut written = 0usize;
+    let mut consumed = 0usize;
+    let mut audible = 0usize;
+    assert_eq!(clock.schedule(Some(0), &outputs, now).1, Some(0), "wait for real callbacks");
+    for tick in 0..4500 {
+        let count = [128, 512, 192, 448][tick % 4];
+        now += Duration::from_secs_f64(count as f64 / 44_100.0);
+        let mut block = vec![0.; count];
+        buf.lock().unwrap().playback(&mut block, count, 1);
+        if tick > 4 { audible += block.iter().filter(|&&sample| sample > 0.15).count(); }
+        let (demand, suspended) = clock.schedule(Some(0), &outputs, now);
+        let (frames, pace) = demand.unwrap();
+        assert_eq!(pace.index, 0);
+        assert_eq!(suspended, None);
+        let mut buffer = buf.lock().unwrap();
+        for _ in 0..frames { buffer.push(&[0.25]); }
+        assert!(buffer.written as f64 - buffer.pos <= buffer.output_lead() + 1.0);
+        drop(buffer);
+        assert_eq!(clock.schedule(Some(0), &outputs, now).0.unwrap().0, 0);
+        consumed += count;
+        written += frames;
+    }
+    assert!(audible > consumed - 4096);
+    assert_eq!(buf.lock().unwrap().dropouts, 0);
+    assert!((written as f64 - consumed as f64 * rate / 44_100.0).abs() < 4096.0);
+
+    let (demand, suspended) = clock.schedule(Some(0), &outputs, now + Duration::from_millis(150));
+    assert!(demand.is_none(), "other routes must fall back instead of blocking");
+    assert_eq!(suspended, Some(0));
+    let mut block = [0.; 192];
+    buf.lock().unwrap().playback(&mut block, 192, 1);
+    assert!(block.iter().all(|&sample| sample == 0.0), "no stale audio after the stall");
+    assert!(clock.schedule(Some(0), &outputs, now + Duration::from_millis(151)).0.is_some());
+    assert!(clock.schedule(None, &outputs, now + Duration::from_millis(152)).0.is_none());
+    assert!(buf.lock().unwrap().output_wake.is_none());
+}

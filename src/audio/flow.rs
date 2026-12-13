@@ -619,6 +619,7 @@ mod tests {
                 widths: &[2],
             };
             let graph = Graph {
+                output_clock: None,
                 scope: 8,
                 wires: vec![
                     Wire {

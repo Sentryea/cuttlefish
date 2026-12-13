@@ -124,6 +124,8 @@ impl VirtualDevice {
 pub struct Profile {
     #[serde(default = "default_rate")]
     pub sample_rate: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_clock: Option<String>,
     pub id: u64,
     pub name: String,
     pub enabled: bool,
@@ -196,13 +198,28 @@ impl DerefMut for Model {
 impl Profile {
     fn new(id: u64, name: String) -> Self {
         Self {
-            id, name, sample_rate: default_rate(), enabled: false, device_id: None, bus_present: false,
+            id, name, sample_rate: default_rate(), output_clock: None, enabled: false, device_id: None, bus_present: false,
             volume: 1.0, muted: false, pending: Vec::new(),
             sources: Vec::new(), monitors: Vec::new(), files: BTreeMap::new(), recorders: BTreeMap::new(), network:BTreeMap::new(), out_channels: 2,
             out_names: default_channel_names(2), wires: Vec::new(),
             effects: Vec::new(), placements: Vec::new(),
             plugins: Vec::new(),
         }
+    }
+
+    /// Present system playback devices only, not virtual bridges, network
+    /// senders or recorders. A missing choice is retained so reconnecting the
+    /// same device never silently changes the reference.
+    pub fn output_clock_candidates(&self) -> impl Iterator<Item=(&str, &str)> {
+        self.monitors.iter().enumerate()
+            .filter(|(i, m)| !self.pending.contains(&Node::Monitor(*i))
+                && virtual_io_id(&m.id).is_none() && !self.network.contains_key(&m.id)
+                && !self.recorders.contains_key(&m.id))
+            .map(|(_, m)| (m.id.as_str(), m.name.as_str()))
+            .chain(self.plugins.iter().filter_map(|p| match (&p.runtime, &p.target) {
+                (PluginRuntime::DeviceOutput, Some(PluginTarget::Device { uid })) => Some((uid.as_str(), p.name.as_str())),
+                _ => None,
+            }))
     }
 
     pub fn plan<'a>(&self, published: impl Fn(u64) -> Option<&'a VirtualDevice>) -> audio::Plan {
@@ -234,6 +251,7 @@ impl Profile {
         }).collect();
         let bus_gain = if self.muted { 0.0 } else { self.volume };
         let graph = audio::Graph {
+            output_clock: None,
             scope: self.id,
             master: if !self.enabled { 0.0 } else if self.bus_present { bus_gain } else { 1.0 },
             out_channels: if self.bus_present { self.out_channels } else { 0 },
@@ -244,6 +262,10 @@ impl Profile {
         };
         let mut plan = audio::Plan { graph, sources, outputs };
         crate::plugins::nodes::compile(self, &mut plan, bridge);
+        if let Some(uid) = &self.output_clock {
+            plan.graph.output_clock = plan.outputs.iter().position(|target|
+                matches!(target, Some(Target::Device(device)) if device == uid));
+        }
         if let Some(bridge) = self.device_id.and_then(bridge) {
             let monitor = plan.outputs.len();
             plan.outputs.push(Some(bridge));
@@ -1030,7 +1052,7 @@ pub fn endpoint(endpoint: Endpoint) -> String {
 }
 
 /// How a device is described under its name.
-fn format_line(sample_rate: u32, channels: usize) -> String {
+pub(crate) fn format_line(sample_rate: u32, channels: usize) -> String {
     format!(
         "{} kHz, {} channel{}",
         sample_rate as f64 / 1000.0,

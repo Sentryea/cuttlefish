@@ -25,7 +25,9 @@ cuttlefish 沿用 OBS 的 **Windows 10 2004（build 19041）** 兼容门槛，�
 
 本地测试 ASIO 时给打包脚本加 `-WithAsio`，设置 `CPAL_ASIO_DIR` 为解压的 Steinberg `ASIOSDK`，`LIBCLANG_PATH` 为 LLVM 的 `libclang.dll` 所在目录。脚本将这一版 SDK 的 `LICENSE.txt` 原样附为 `LICENSE-ASIO-SDK.txt`。用户已安装的驱动由程序读取，包内包含的是宿主支持，不捆绑 ASIO4ALL。公开分发含 ASIO SDK 的二进制前，按 Steinberg ASIO 协议或 GPLv3 确定许可及对应源码交付义务；附上许可文件不代表已取得发布授权。[SDK 与许可](https://www.steinberg.net/developers/) · [ASIO4ALL 设置](https://asio4all.org/)
 
-ASIO4ALL 是用户态 ASIO 与 WDM 设备之间的桥，不会给 Windows 新增 cuttlefish 播放或录音端点，也不能绕过 PortCls 的签名要求。某些设备只允许一个客户端，默认播放或其他音频软件可能已占用它。驱动可枚举、可建流而未交付回调时，节点显示具体错误，需在驱动面板启用可用设备后重启方案；不能把枚举成功视作音频验收。[本机 ASIO、KS、MME 的实测范围](../../docs/VERIFICATION.md#010000--windows-应用混音高级接口与多声道2026-12-11)
+ASIO4ALL 在用户态连接 ASIO 与 WDM 设备。某些设备只允许一个客户端，其他播放器或音频软件可能占用它。cuttlefish 等待首帧后显示已连接，只过滤 ASIO4ALL 开流后两秒内的第一次驱动重置通知。设备错误或无回调时自动重新连接，按 1 至 16 秒退避；同一驱动的输入和输出会共同释放，再从新流取得通道。等待期间显示错误、保留接线。驱动面板只启用需要的端点；若修改未触发重置或断流通知，再手动重启方案。ASIO4ALL 按宿主 EXE 路径保存设置。[设备设置步骤](../../docs/guide.md#在-windows-选择声卡接口)
+
+[`asio_channels.cpp`](asio_channels.cpp) 只向已由 CPAL 加载的驱动查询 `ASIOGetChannelInfo`，与 asio-sys 链接同一份 SDK。探测时保有 CPAL 的枚举迭代器，开流时沿用现有租约和锁，避免为读取名称重复加载或卸载驱动。ANSI 名称转换为 UTF-8，空名保留其通道位置。节点显示的是驱动报告的名称，不从名称推断物理设备、可用状态或声道配对。名称缓存、方向及遥测契约见[引擎参考](../../docs/subsystems/engine.md)。构建这段适配使用 C++17，不增加运行时安装组件。
 
 ## 自有虚拟设备桥接
 
