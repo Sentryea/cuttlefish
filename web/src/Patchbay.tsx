@@ -4,10 +4,10 @@ import { Analyzer, type Reading } from './Analyzer'
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
 import { Background, BaseEdge, getBezierPath, Handle, Panel, Position, ReactFlow, useNodesInitialized, useReactFlow, useStore, useUpdateNodeInternals, type Connection, type Edge, type EdgeProps, type Node, type NodeProps, type Viewport } from '@xyflow/react'
 import { AppWindow, AudioLines, ChevronDown, ChevronUp, Disc3, FileAudio, Headphones, MonitorSpeaker, Activity, Radio, Maximize, Mic, Minus, Plus, Redo2, RotateCcw, Settings2, SlidersHorizontal, Trash2, Undo2, Unplug, Volume2, VolumeX, Waypoints } from 'lucide-react'
-import type { CanvasNode, IODevices, Level, Position as Point, Profile, Status, Telemetry } from './protocol'
-import { NODE_WIDTH, channelName, ink, inputChannels, isAnalyzer, isProcessor, layout, outputChannels, role, wireKey, type Selected } from './graph'
+import type { CanvasNode, IODevices, Level, Position as Point, Profile, Status, StreamStats, Telemetry } from './protocol'
+import { NODE_WIDTH, asioDirection, liveAsioNode, liveAsioWidth, channelName, ink, inputChannels, isAnalyzer, isProcessor, layout, outputChannels, role, wireKey, type Selected } from './graph'
 import type { Commit } from './engine'
-import { NodeControls, type NodeContext } from './NodeControls'
+import { hasWindowsDeviceChoice, NodeControls, NodeDeviceChoice, type NodeContext } from './NodeControls'
 import { NodeLevels } from './NodeLevels'
 import { NodeInfo } from './NodeInfo'
 import { useContextActions, type ContextAction } from './AppContextMenu'
@@ -15,10 +15,12 @@ import '@xyflow/react/dist/style.css'
 
 type TileData = { tile: CanvasNode; reading?: Reading; levels?: Level[]; used: Set<string>; failure?: string; context: NodeContext }
 type PatchNode = Node<TileData, 'patch'>
-const Tile = memo(function Tile({ data: { tile, levels, used, failure, reading, context }, selected }: NodeProps<PatchNode>) {
+const Tile = memo(function Tile({ data: { tile: savedTile, levels, used, failure, reading, context }, selected }: NodeProps<PatchNode>) {
   const [expanded, setExpanded] = useState(true)
   const element = useRef<HTMLDivElement>(null)
   const updateInternals = useUpdateNodeInternals()
+  const stream = context.telemetry?.streams.find(item => item.node === savedTile.id)
+  const tile = context.profile.enabled ? liveAsioNode(savedTile, stream) : savedTile
   const inputs = inputChannels(tile), outputs = outputChannels(tile)
   useLayoutEffect(() => { updateInternals(tile.id) }, [tile.id, inputs, outputs, updateInternals])
   const Icon = tileIcon(tile)
@@ -35,10 +37,10 @@ const Tile = memo(function Tile({ data: { tile, levels, used, failure, reading, 
   })
   return <div ref={element} className={`router-node ${selected ? 'selected' : ''} ${off ? 'muted-node' : ''}`} style={{ '--node-color': ink(tile), width: NODE_WIDTH } as CSSProperties}>
     <div className="tile-heading"><div className="tile-caption">{appIcon ? <img width={15} height={15} src={appIcon} alt="" /> : <Icon size={14} />}<span>{role(tile)}</span><NodeInfo node={tile} context={context} used={used} failure={failure} /><button className="icon-button node-remove nodrag nopan" aria-label={t("移除{name}", { name: nodeName(tile) })} title={t("移除节点")} disabled={context.disabled} onClick={() => void context.commit({ op: 'node.remove', id: context.profile.id, node: tile.id })}><Trash2 size={13} /></button></div>
-    <div className="tile-title"><span title={nodeName(tile)}>{nodeName(tile)}</span><button className="icon-button node-fold nodrag nopan" aria-label={expanded ? t("折叠{name}参数", { name: nodeName(tile) }) : t("展开{name}参数", { name: nodeName(tile) })} title={expanded ? t("折叠参数") : t("展开参数")} aria-expanded={expanded} onClick={() => setExpanded(!expanded)}><ChevronDown size={14} /></button></div></div>
-    <NodeLevels node={tile} levels={levels} rms={reading?.kind === 'level' ? reading.rms : undefined} running={context.profile.enabled && !('enabled' in tile && !tile.enabled) && !('pending' in tile && tile.pending)}
+    <div className="tile-title">{hasWindowsDeviceChoice(tile) ? <NodeDeviceChoice {...context} node={tile} /> : <span title={nodeName(tile)}>{nodeName(tile)}</span>}<button className="icon-button node-fold nodrag nopan" aria-label={expanded ? t("折叠{name}参数", { name: nodeName(tile) }) : t("展开{name}参数", { name: nodeName(tile) })} title={expanded ? t("折叠参数") : t("展开参数")} aria-expanded={expanded} onClick={() => setExpanded(!expanded)}><ChevronDown size={14} /></button></div></div>
+    <NodeLevels node={tile} levels={levels} rms={reading?.kind === 'level' ? reading.rms : undefined} stream={stream} running={context.profile.enabled && !('enabled' in tile && !tile.enabled) && !('pending' in tile && tile.pending)}
       idleLabel={!context.profile.enabled ? t("已停止") : 'pending' in tile && tile.pending ? pendingLabel : t("已停用")} missingLabel={failure ? t("读取失败") : t("等待读数")}
-      ports={ch => <Ports tile={tile} channel={ch} used={used} />} />
+      ports={ch => <Ports tile={tile} channel={ch} used={used} stream={stream} />} />
     {isAnalyzer(tile) && reading && reading.kind !== 'level' && <div className="node-instrument"><Analyzer reading={reading} /></div>}
     <div className="node-parameters" data-expanded={expanded} inert={!expanded} aria-hidden={!expanded} onTransitionEnd={e => { if (e.target === e.currentTarget) updateInternals(tile.id) }}><div className="node-parameters-inner"><NodeControls {...context} node={tile} /></div></div>
   </div>
@@ -51,13 +53,16 @@ function tileIcon(tile: CanvasNode) {
   if (tile.kind === 'monitor') return tile.recorder ? Disc3 : tile.network ? Radio : Headphones
   return { network: Radio, file: FileAudio, system: MonitorSpeaker, application: AppWindow, passthru: Waypoints, device: Mic }[tile.source_kind]
 }
-function Ports({ tile, channel, used }: { tile: CanvasNode; channel: number; used: Set<string> }) {
+function Ports({ tile, channel, used, stream }: { tile: CanvasNode; channel: number; used: Set<string>; stream?: StreamStats }) {
   const sidechain = tile.kind === 'effect' && tile.sidechain && channel === tile.channels
-  const name = channelName(tile, channel)
-  const input = `${nodeName(tile)} · ${name} · ${sidechain ? t("侧链输入，控制增益") : t("输入")}`
-  const output = t("{name} · {name2} · 输出", { name: nodeName(tile), name2: name })
-  return <>{channel < inputChannels(tile) && <Handle type="target" position={Position.Left} id={`i${channel}`} title={input} aria-label={input} className={used.has(`i${channel}`) ? 'port wired' : 'port'} style={{ top:'50%', left:-1 }} />}
-    {channel < outputChannels(tile) && !sidechain && <Handle type="source" position={Position.Right} id={`o${channel}`} title={output} aria-label={output} className={used.has(`o${channel}`) ? 'port wired' : 'port'} style={{ top:'50%', right:-1 }} />}</>
+  const name = channelName(tile, channel, stream)
+  const direction = asioDirection(tile)
+  const live = liveAsioWidth(tile, stream)
+  const availability = live !== undefined && channel >= live ? { isConnectable: false } : {}
+  const input = `${nodeName(tile)} · ${name} · ${direction === 'output' ? t("ASIO 输出 · 向驱动播放") : sidechain ? t("侧链输入，控制增益") : t("输入")}`
+  const output = direction === 'input' ? `${nodeName(tile)} · ${name} · ${t("ASIO 输入 · 从驱动采集")}` : t("{name} · {name2} · 输出", { name: nodeName(tile), name2: name })
+  return <>{channel < inputChannels(tile) && <Handle {...availability} type="target" position={Position.Left} id={`i${channel}`} title={input} aria-label={input} className={used.has(`i${channel}`) ? 'port wired' : 'port'} style={{ top:'50%', left:-1 }} />}
+    {channel < outputChannels(tile) && !sidechain && <Handle {...availability} type="source" position={Position.Right} id={`o${channel}`} title={output} aria-label={output} className={used.has(`o${channel}`) ? 'port wired' : 'port'} style={{ top:'50%', right:-1 }} />}</>
 }
 const nodeTypes = { patch: Tile }
 const PatchWire = memo(function PatchWire({ selected, style, interactionWidth, ...points }: EdgeProps) {
@@ -84,15 +89,16 @@ export function Patchbay({ state, io, profile, telemetry, selected, select, disa
   const route = useMemo(() => {
     const ports = new Map(profile.nodes.map(n => [n.id, new Set<string>()]))
     const tiles = new Map(profile.nodes.map(n => [n.id, n]))
+    const streams = new Map(telemetry?.streams.map(stream => [stream.node, stream]))
     const edges: Edge[] = profile.wires.map(w => {
       const source = tiles.get(w.from.node)!, target = tiles.get(w.to.node)!
       ports.get(w.from.node)!.add(`o${w.from.channel}`); ports.get(w.to.node)!.add(`i${w.to.channel}`)
       return { id: wireKey(w), type: 'patch', source: w.from.node, target: w.to.node, sourceHandle: `o${w.from.channel}`, targetHandle: `i${w.to.channel}`, interactionWidth: 18,
-        ariaLabel: `${nodeName(source)} ${channelName(source, w.from.channel)} → ${nodeName(target)} ${channelName(target, w.to.channel)}`,
+        ariaLabel: `${nodeName(source)} ${channelName(source, w.from.channel, streams.get(source.id))} → ${nodeName(target)} ${channelName(target, w.to.channel, streams.get(target.id))}`,
         selected: selected?.kind === 'wire' && selected.id === wireKey(w), style: { stroke: ink(source), strokeWidth: 2 } }
     })
     return { ports, edges }
-  }, [profile, selected, locale])
+  }, [profile, selected, locale, telemetry?.streams])
   const nodes: PatchNode[] = profile.nodes.map(tile => ({
     id: tile.id, type: 'patch', position: drag?.id === tile.id ? { x: drag.x, y: drag.y } : positions.get(tile.id)!, selected: selected?.kind === 'node' && selected.id === tile.id,
     width: NODE_WIDTH, dragHandle: '.tile-heading', measured: dimensions.get(tile.id), ariaLabel: `${role(tile)}：${nodeName(tile)}`, data: { tile, context: { profile, state, telemetry, io, commit, disabled, selectNode: id => select({ kind: 'node', id }) }, reading: telemetry?.analyzers?.find(s => s.node === tile.id)?.reading, used: route.ports.get(tile.id)!,

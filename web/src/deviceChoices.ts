@@ -4,9 +4,17 @@ import type { ChoiceGroup } from './ChoiceSelect'
 import { isWindows } from './platform'
 
 export function deviceLabel(device: PhysicalDevice) {
-  const title = device.id.startsWith('cuttlefish:default-') ? t("跟随系统默认") : device.name
-  const format = device.sample_rate > 0 ? t("{value} kHz · {channels} 通道", { value: device.sample_rate / 1000, channels: device.channels }) : ''
+  const title = deviceTitle(device)
+  const format = deviceFormat(device)
   return format ? `${title} · ${format}` : title
+}
+
+export function deviceTitle(device: PhysicalDevice) {
+  return device.id.startsWith('cuttlefish:default-') ? t("跟随系统默认") : device.name
+}
+
+export function deviceFormat({ sample_rate, channels }: Pick<PhysicalDevice, 'sample_rate' | 'channels'>) {
+  return sample_rate > 0 ? t("{value} kHz · {channels} 通道", { value: sample_rate / 1000, channels }) : ''
 }
 
 /** The direction is relative to the canvas. Outside applications see the opposite side. */

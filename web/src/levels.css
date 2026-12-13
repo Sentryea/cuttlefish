@@ -1,5 +1,14 @@
 .router-node .channel-bank { padding:4px 0 0; }
 .router-node .node-channel { position:relative; height:var(--channel-height); padding:0 14px; gap:0; }
+.asio-channel-heading { display:flex; flex-wrap:wrap; justify-content:space-between; gap:0 8px; margin:5px 14px 1px; color:var(--secondary); font-size:calc(11px * var(--text-scale)); line-height:17px; }
+.asio-channel-heading small { color:var(--muted); font-size:inherit; font-variant-numeric:tabular-nums; }
+.router-node .channel-bank[data-asio] .node-channel { gap:8px; }
+.asio-channel-label { flex:1; min-width:0; display:grid; grid-template-columns:2ch minmax(0,1fr); gap:5px; align-items:center; font-size:calc(11px * var(--text-scale)); font-variant-numeric:tabular-nums; }
+.asio-channel-number { color:var(--muted); text-align:right; }
+.asio-channel-name,.asio-channel-fallback { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.asio-channel-fallback { grid-column:1/-1; }
+.channel-bank[data-asio] .channel-meter { flex:0 0 64px; width:64px; }
+.channel-bank[data-asio=output] .asio-channel-label { order:1; }
 .channel-meter { position:relative; width:100%; height:8px; overflow:hidden; border-radius:2px; background:var(--line); }
 .channel-meter-bed,.channel-meter-fill { position:absolute; inset:0; background:linear-gradient(to right,var(--meter-green) 0 70%,var(--meter-yellow) 70% 90%,var(--meter-orange) 90% 95%,var(--meter-red) 95% 100%); }
 .channel-meter-bed { opacity:.17; }

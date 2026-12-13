@@ -6,6 +6,8 @@ import { Dialog, Notice } from './controls'
 import { ChoiceSelect } from './ChoiceSelect'
 import { deviceChoices } from './deviceChoices'
 import { messageOf, request, type Commit } from './engine'
+import { isWindows } from './platform'
+import { WindowsDeviceSelect } from './WindowsDeviceSelect'
 import type { IODevices, Template, Status } from './protocol'
 
 const templates: Record<Template, string> = {
@@ -32,6 +34,7 @@ export function CreateProfile({ state, commit, disabled, close, created }: { sta
   const createDisabled = disabled || (needsInput && !uid) || (needsApp && (!app || !!appCaptureError))
   const sources = io?.inputs.filter(d => choice !== 'swap' || d.channels >= 2) ?? []
   const virtualInputs = state.devices.filter(d => d.io_uid && (choice !== 'swap' || d.channels >= 2))
+  const inputPlaceholder = choice === 'swap' ? t("选择双通道输入…") : t("选择输入设备…")
   useEffect(() => {
     if (!template) return
     let current = true
@@ -59,8 +62,11 @@ export function CreateProfile({ state, commit, disabled, close, created }: { sta
       ...(state.presets ? [{ label: t("接线模板"), options: Object.entries(templates).map(([value, label]) => ({ value, label: t(label) })) }] : []),
       ...(state.presets?.length ? [{ label: t("我的预设"), options: state.presets.map(label => ({ value: `saved:${label}`, label })) }] : []),
     ]} /></label>
-    {needsInput && <label className="form-field">{t("输入设备")}<ChoiceSelect label={t("输入设备")} value={uid || null} onChange={setUid}
-      placeholder={choice === 'swap' ? t("选择双通道输入…") : t("选择输入设备…")} options={deviceChoices(sources, virtualInputs, true)} /></label>}
+    {needsInput && <label className="form-field">{t("输入设备")}
+      {isWindows ? <WindowsDeviceSelect key={choice} label={t("输入设备")} io={io} devices={virtualInputs} input uid={uid || undefined} onChange={setUid}
+        minimumChannels={choice === 'swap' ? 2 : 1} placeholder={inputPlaceholder} disabled={disabled || !io && !virtualInputs.length} />
+        : <ChoiceSelect label={t("输入设备")} value={uid || null} onChange={setUid} placeholder={inputPlaceholder} options={deviceChoices(sources, virtualInputs, true)} />}
+    </label>}
     {needsApp && <label className="form-field">{t("应用音频")}
       <ChoiceSelect label={t("应用音频")} value={app} onChange={setApp} disabled={!!appCaptureError} options={[
         { value: '', label: io && !appCaptureError && !io.applications.length ? t("请先让一个应用播放音频") : t("选择应用…") },
@@ -68,8 +74,11 @@ export function CreateProfile({ state, commit, disabled, close, created }: { sta
       ]} />
       {appCaptureError && <span className="warning" role="status">{message(appCaptureError)}</span>}
     </label>}
-    {template && <label className="form-field">{t("输出设备")}<ChoiceSelect label={t("输出设备")} value={output} onChange={setOutput}
-      options={[{ value: '', label: t("不添加输出设备") }, ...deviceChoices(io?.outputs ?? [], state.devices, false)]} /></label>}
+    {template && <label className="form-field">{t("输出设备")}
+      {isWindows ? <WindowsDeviceSelect key={choice} label={t("输出设备")} io={io} devices={state.devices} input={false} uid={output} onChange={setOutput}
+        noDeviceLabel={t("不添加输出设备")} disabled={disabled} />
+        : <ChoiceSelect label={t("输出设备")} value={output} onChange={setOutput} options={[{ value: '', label: t("不添加输出设备") }, ...deviceChoices(io?.outputs ?? [], state.devices, false)]} />}
+    </label>}
     {error && <Notice message={error} />}<label className="form-field">{t("方案名称")}<input autoFocus maxLength={64} placeholder={suggestedName} value={name} onChange={e => setName(e.target.value)} /></label>
     {remove && <p className="message">{t("删除预设「{saved}」？已经创建的方案会保留。", { saved: saved ?? '' })}</p>}
     <div className="dialog-actions">{saved && <button type="button" className="icon-button danger-text first" aria-label={t("删除预设")} title={t("删除预设")} disabled={disabled} onClick={() => setRemove(true)}><Trash2 size={15} /></button>}

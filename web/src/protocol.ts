@@ -30,6 +30,7 @@ export type CanvasNode =
 
 export interface Profile {
   id: number; name: string; enabled: boolean; sample_rate?: number; device_id: number | null
+  output_clock?: string | null; clock_outputs?: { uid: string; name: string }[]
   nodes: CanvasNode[]; wires: Wire[]
 }
 export interface DeviceFormat { sample_rate: number; buffer_frames: number }
@@ -54,7 +55,8 @@ export interface BackupPreview {
 }
 export interface PhysicalDevice { id: string; name: string; channels: number; sample_rate: number; is_default: boolean }
 export interface AsioDriver { id: string; name: string }
-export type AsioProbe = { busy: true } | { busy: false; input: PhysicalDevice | null; output: PhysicalDevice | null }
+export interface AsioChannels { input: string[]; output: string[] }
+export type AsioProbe = { busy: true } | { busy: false; input: PhysicalDevice | null; output: PhysicalDevice | null; channel_names: AsioChannels }
 export type LegacyIO = { busy: true } | { busy: false; inputs: PhysicalDevice[]; outputs: PhysicalDevice[] }
 export interface AudioApplication { id: string; name: string; icon?: string | null }
 export interface AudioApplications { applications: AudioApplication[]; application_capture_error?: string | null }
@@ -80,7 +82,8 @@ export interface Level { peak: number; hold: number; mark: number; clip: number 
 export interface ChannelStats { wave: [number, number][]; peak: number; rms: number; clips: number }
 export interface StreamStats {
   media?: MediaProgress; node: NodeId | null; name: string; direction: 'source' | 'monitor' | 'virtual'
-  state: 'idle' | 'running' | 'failed'; error: string; frames: number; dropouts: number; levels: Level[]
+  state: 'idle' | 'starting' | 'running' | 'failed'; error: string; frames: number; dropouts: number; levels: Level[]
+  asio_channels?: AsioChannels
   /** Negotiated sample rate and latest observed callback size. Null until observed. */
   sample_rate: number | null; buffer_frames: number | null; channels: number | null
 }
@@ -95,7 +98,7 @@ export interface Latency {
   path: NodeId[]; unknowns: { node: NodeId; reason: LatencyUnknown }[]; exclusions: LatencyExclusion[]
 }
 export interface Telemetry {
-  profile_id: number; sample_rate: number; bin_frames: number; max_bins: number; frames: number
+  profile_id: number; sample_rate: number; bin_frames: number; max_bins: number; frames: number; output_clock_active?: boolean
   channels: ChannelStats[]; bus: Level[]; streams: StreamStats[]; effect_errors: { node: NodeId; error: string }[]
   node_levels?: { node: NodeId; levels: Level[] }[]
   analyzers?: { node: NodeId; reading: Reading }[]
@@ -127,6 +130,7 @@ export type EditRequest = Edit & Placed<
   | { op: 'preset.create'; template: Template; input?: string; application?: string; output?: string; name?: string }
   | ({ op: 'profile.rename'; name: string } & Target)
   | ({ op: 'profile.rate'; sample_rate: number } & Target)
+  | ({ op: 'profile.clock'; uid: string | null } & Target)
   | ({ op: 'profile.bind'; device_id: number | null } & Target)
   | ({ op: 'bus.add' } & Target)
   | ({ op: 'device.select'; node: NodeId; uid: string } & Target)

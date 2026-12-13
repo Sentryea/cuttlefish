@@ -1,10 +1,39 @@
 import { t } from './i18n'
-import type { CanvasNode, Profile, Wire } from './protocol'
+import type { AsioChannels, CanvasNode, Profile, StreamStats, Wire } from './protocol'
 
 export type Selected = { kind: 'node' | 'wire'; id: string } | { kind: 'profile' } | null
 export const wireKey = (w: Wire) => JSON.stringify([w.from.node, w.from.channel, w.to.node, w.to.channel])
-export function channelName(node: CanvasNode, channel: number) {
+export function asioDirection(node: CanvasNode): 'input' | 'output' | null {
+  if (!('uid' in node) || !node.uid?.startsWith('asio:')) return null
+  if (node.kind === 'source' && node.source_kind === 'device' || node.kind === 'plugin' && node.runtime === 'device_input') return 'input'
+  if (node.kind === 'monitor' && !node.recorder && !node.network || node.kind === 'plugin' && node.runtime === 'device_output') return 'output'
+  return null
+}
+// Driver labels may survive a disconnect. Only a negotiated, running stream
+// can expose new ports. Keep the saved width as a floor for existing wires.
+export function liveAsioWidth(node: CanvasNode, stream?: StreamStats) {
+  const direction = asioDirection(node)
+  if (!direction || !('enabled' in node) || !node.enabled || stream?.node !== node.id ||
+      stream.state !== 'running' || stream.direction !== (direction === 'input' ? 'source' : 'monitor')) return
+  const width = stream.channels
+  return width && width > 0 && width <= 32 && Number.isInteger(width) ? width : undefined
+}
+export function liveAsioNode(node: CanvasNode, stream?: StreamStats): CanvasNode {
+  const width = liveAsioWidth(node, stream)
+  if (!width || width <= node.channels) return node
+  if (node.kind === 'plugin') return node.runtime === 'device_input'
+    ? { ...node, channels: width, output_channels: width }
+    : { ...node, channels: width, input_channels: width }
+  return { ...node, channels: width }
+}
+export function channelName(node: CanvasNode, channel: number, metadata?: StreamStats | AsioChannels) {
   if (node.kind === 'effect' && node.sidechain && channel === node.channels) return t('侧链')
+  const direction = asioDirection(node)
+  if (direction && metadata) {
+    const channels = 'input' in metadata ? metadata : metadata.asio_channels
+    const name = channels?.[direction][channel]
+    if (name?.trim()) return t('通道 {channel} · {name}', { channel: channel + 1, name })
+  }
   if (node.kind === 'bus') {
     const name = node.channel_names[channel]
     if (name) {
