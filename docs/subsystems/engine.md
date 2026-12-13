@@ -34,6 +34,12 @@ Windows 应用混音使用 `io.applications` 刷新活动应用。`application.r
 
 `io.list` 返回 Windows 的 WASAPI 端点、可跟随默认设备的 UID 和高级接口能力。客户端按需轮询 `io.legacy` 或 `io.asio`，取得两方向的格式后再使用 `device.select`。`busy: true` 表示探测线程尚未完成。`io.legacy` 可传 `refresh: true`，`io.asio` 需要传已注册驱动的 `uid`。[音频接口](../../native/windows/README.md#高级音频接口)
 
+`io.asio` 完成时附带 `channel_names: {input: string[], output: string[]}`，数组索引与零起始的驱动通道一致，各方向最多 32 项。空字符串表示没有名称，不删除或合并空名、重名通道。名称通过同版 SDK 的 `ASIOGetChannelInfo` 在 CPAL 保有当前驱动时读取；所有读取沿用 ASIO 设备锁，不在音频回调或状态轮询中调用驱动，也不另外创建驱动管理器。
+
+探测和开流按驱动 UID 缓存名称；遥测 `streams[].asio_channels` 仅在当前节点绑定匹配时附带相同结构，停止或禁用节点后仍可用于接线。重新加载时保留已有标签，取得新快照后一次替换，避免开流期间闪回编号；驱动加载或名称查询失败时清空该驱动缓存并省略字段。缓存属于引擎进程，名称变化不写接线存档、不改变通道索引或修订号；重新启动引擎后由下一次探测或开流填充。
+
+ASIO 流打开后先报告 `starting`，收到第一批音频帧后切换为 `running`。方案运行中，设备错误或停止交付帧将触发自动重试：间隔为 1、2、4、8、16 秒，之后保持 16 秒，稳定交付五秒后恢复默认间隔。已打开的 ASIO 流失效时，同一驱动的输入和输出一起释放再打开，以重新取得通道布局；其他驱动不受影响。等待期间保留错误和原有接线，暂停方案会停止重试。
+
 订阅首帧带完整 `state`；其后配置未变时 `state` 为 `null`，`telemetry` 仍包含当前方案的波形包络、电平与流信息。`telemetry.node_levels` 按画布节点 ID 返回逐通道数字峰值。客户端掉线不停止音频。重连的第一帧重新提供状态和 PID。截图使用只读模型，不连接运行中的引擎，不打开流或写存档。
 
 方案采样率通过 `profile.rate` 保存，运行中须先停止。媒体、网络、效果预设和插件参数同样走修订号协议；字段以 [protocol.ts](../../web/src/protocol.ts) 为准，使用例见[媒体](media.md)、[网络](network.md)和[插件](plugins.md)。`effect.parameters` 和插件扫描是异步读取，返回 `busy` 时继续轮询对应读取操作。`device.volume` 读写系统设备音量，独立于存档中的节点增益；只有显式带 `volume` 才写入系统。
@@ -77,3 +83,9 @@ JSON envelope 使用 `format: "cuttlefish.config-backup"`、`version: 1`，包�
 自动备份默认为开启、保留 20 份。引擎按操作系统本地日历日，在每日首次有效配置更改前备份当时的已提交配置；备份的创建时间与文件名仍使用 UTC。首次建立存档、无效请求、无变化编辑及修订冲突不产生自动备份。成功日期随设置持久化，重启或更换备份目录不会在同日重复创建；备份已写入而设置保存失败时，也会从本模块生成的备份按本地日期找回标记。失败在当前进程当日不重复尝试，编辑仍按原保存契约继续，原因由 `backup.status.error` 返回；编辑本身保存失败时仍返回该编辑错误。自动保留策略仅删除超过 `keep` 的有效自动备份，手动和恢复前安全备份长期保留，其他文件与符号链接不参与清理。
 
 业务回归使用独立 Sandbox，不发布系统端点：`cargo test --locked --no-default-features control::tests::backup`。保存事务与历史回归使用 `cargo test --locked --no-default-features control::tests`。
+
+### 主输出时钟
+
+默认「自动」保留原有的输入或定时调度。停止方案后可在「方案设置 → 主输出时钟」中选择本方案的播放设备（包括 WASAPI 或 ASIO；不含应用自有虚拟端点、录音文件及网络发送）。设备的实际回调驱动混音器补足这个输出队列；方案采样率不变，其他输入、输出仍用独立缓冲与自适应重采样。选定输出未开始回调或掉线时，其他路径自动恢复原调度；回调恢复后自动接回，丢弃暂停期间的旧输出。没有必要为了启用这个功能而改变 Windows 默认端点，也不会让两个独立音频设备共享硬件时钟。
+
+协议：`profile.clock` 使用 `uid: string | null`，空值回到自动；状态报告 `output_clock`、`clock_outputs` 和 `sync.telemetry.output_clock_active`。选择按播放设备 UID 保存；临时不可用时保留选择。
