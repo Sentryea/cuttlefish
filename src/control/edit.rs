@@ -18,6 +18,7 @@ pub(super) fn apply(
     req: &Value,
     plugins: &Library,
     apps: &[Application],
+    runtime: Option<&crate::runtime::Service>,
 ) -> Result<(), String> {
     if matches!(op, "device.create" | "device.update" | "device.delete") {
         return device_edit(model, op, req);
@@ -102,6 +103,16 @@ pub(super) fn apply(
             if !crate::model::valid_rate(rate) { return Err("方案采样率须在 44100–192000 Hz 之间。".into()); }
             if model.enabled { return Err("请先停止方案，再调整采样率。".into()); }
             model.sample_rate = rate;
+        }
+        "profile.clock" => {
+            let uid: Option<String> = field(req, "uid")?;
+            if model.output_clock != uid {
+                if model.enabled { return Err("停止方案后可调整主输出时钟。".into()); }
+                if uid.as_deref().is_some_and(|uid| !model.output_clock_candidates().any(|(device, _)| device == uid)) {
+                    return Err("请选择方案中的播放设备。".into());
+                }
+                model.output_clock = uid;
+            }
         }
         "profile.bind" => {
             let id: Option<u64> = field(req, "device_id")?;
@@ -333,6 +344,13 @@ pub(super) fn apply(
             let from = field::<Port>(req, "from")?.endpoint(model, true)?;
             let to = field::<Port>(req, "to")?.endpoint(model, false)?;
             if op == "wire.connect" {
+                if model.enabled && (!model.valid_endpoint(from) || !model.valid_endpoint(to)) {
+                    if let Some(runtime) = runtime {
+                        let snapshot = runtime.snapshot();
+                        super::asio_ports::adopt_port(model, from, &snapshot);
+                        super::asio_ports::adopt_port(model, to, &snapshot);
+                    }
+                }
                 if !model.connect(from, to) {
                     return Err("无法接线：通道无效、接线已存在或会形成反馈回路。".into());
                 }

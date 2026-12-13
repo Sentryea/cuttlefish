@@ -355,3 +355,25 @@ fn legacy_bus_and_pass_thru_only_change_directional_ownership_on_explicit_edits(
     assert_eq!(independent.sources, legacy.sources);
     assert!(independent.outputs.is_empty());
 }
+
+#[test]
+fn main_output_clock_is_saved_and_rejects_changes_while_running() {
+    let dir = Sandbox::new();
+    let mut c = Controller::open(&dir.file(), false).unwrap();
+    inventory(&mut c);
+    assert!(edit(&mut c, json!({"op":"profile.clock","id":1,"uid":"missing"})).is_err());
+    edit(&mut c, json!({"op":"monitor.add","id":1,"uid":"two-out"})).unwrap();
+    let state = edit(&mut c, json!({"op":"profile.clock","id":1,"uid":"two-out"})).unwrap();
+    assert_eq!(first_profile(&state)["output_clock"], "two-out");
+    assert_eq!(first_profile(&state)["clock_outputs"][0]["uid"], "two-out");
+    assert_eq!(c.model.profiles[0].plan(|_| None).graph.output_clock, Some(0));
+    let saved = Controller::preview(&dir.file()).unwrap().status();
+    assert_eq!(first_profile(&saved)["output_clock"], "two-out");
+    edit(&mut c, json!({"op":"profile.start","id":1})).unwrap();
+    assert!(edit(&mut c, json!({"op":"history.undo","id":1})).is_err());
+    assert!(edit(&mut c, json!({"op":"profile.clock","id":1,"uid":null})).is_err());
+    edit(&mut c, json!({"op":"profile.stop","id":1})).unwrap();
+    let reset = edit(&mut c, json!({"op":"profile.clock","id":1,"uid":null})).unwrap();
+    assert!(first_profile(&reset)["output_clock"].is_null());
+    assert!(c.model.profiles[0].plan(|_| None).graph.output_clock.is_none());
+}

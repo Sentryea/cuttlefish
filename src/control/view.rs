@@ -162,7 +162,11 @@ pub(super) fn profile(p: &Profile) -> Value {
         .iter()
         .map(|w| json!({"from":Port::new(p,w.from),"to":Port::new(p,w.to)}))
         .collect();
-    json!({"id":p.id,"name":p.name,"sample_rate":p.sample_rate,"enabled":p.enabled,"device_id":p.device_id,"nodes":nodes,"wires":wires})
+    let mut seen = std::collections::BTreeSet::new();
+    let clock_outputs: Vec<_> = p.output_clock_candidates().filter(|(uid, _)| seen.insert(*uid))
+        .map(|(uid, name)| json!({"uid": uid, "name": name})).collect();
+    json!({"id":p.id,"name":p.name,"sample_rate":p.sample_rate,"enabled":p.enabled,"device_id":p.device_id,
+        "output_clock":p.output_clock,"clock_outputs":clock_outputs,"nodes":nodes,"wires":wires})
 }
 
 pub(super) fn telemetry(
@@ -206,12 +210,13 @@ pub(super) fn telemetry(
                 }
         });
         levels(Node::Source(i), info.filter(|s| s.state == StreamState::Running)
-            .map_or(&[], |s| s.source_levels.as_slice()), s.channels);
+            .map_or(&[], |s| s.source_levels.as_slice()), super::asio_ports::live_width(info).unwrap_or(s.channels));
         streams.push(stream(
             info,
             Some(node_id(p, Node::Source(i))),
             &s.name,
             "source",
+            (s.kind == SourceKind::Device).then_some(s.id.as_str()),
         ));
     }
     for (i, m) in p.monitors.iter().enumerate() {
@@ -223,13 +228,14 @@ pub(super) fn telemetry(
             _ => false,
         });
         levels(Node::Monitor(i), info.filter(|s| s.state == StreamState::Running)
-            .map_or(&[], |s| s.levels.as_slice()), m.channels);
+            .map_or(&[], |s| s.levels.as_slice()), super::asio_ports::live_width(info).unwrap_or(m.channels));
         let last = if info.is_none() { recorder.and_then(|r| audio::media::last_take(p.id, &m.id, &r.path)) } else { None };
         streams.push(stream(
             info.or(last.as_ref()),
             Some(node_id(p, Node::Monitor(i))),
             &m.name,
             "monitor",
+            (recorder.is_none() && !p.network.contains_key(&m.id)).then_some(m.id.as_str()),
         ));
     }
     for effect in &p.effects {
@@ -248,8 +254,9 @@ pub(super) fn telemetry(
                     .filter(|info| target.is_some() && info.target == target);
                 let values = info.filter(|info| info.state == StreamState::Running)
                     .map_or(&[][..], |info| if input { info.source_levels.as_slice() } else { info.levels.as_slice() });
-                levels(editor, values, plugin.channels());
-                streams.push(stream(info, Some(node_id(p, editor)), &plugin.name, if input { "source" } else { "monitor" }));
+                levels(editor, values, super::asio_ports::live_width(info).unwrap_or_else(|| plugin.channels()));
+                let uid = match &target { Some(Target::Device(uid)) => Some(uid.as_str()), _ => None };
+                streams.push(stream(info, Some(node_id(p, editor)), &plugin.name, if input { "source" } else { "monitor" }, uid));
             }
             Node::Effect(id) => {
                 let reading = audio.effect_levels.iter().find(|(effect, _)| *effect == id);
@@ -269,6 +276,7 @@ pub(super) fn telemetry(
             None,
             &d.name,
             "virtual",
+            None,
         ));
     }
     let report = &audio.telemetry;
@@ -293,7 +301,7 @@ pub(super) fn telemetry(
     let latency_matches = audio.latency.sample_rate == p.sample_rate
         && audio.latency.graph.as_ref().is_some_and(|graph| graph.scope == plan.graph.scope
             && graph.wires == plan.graph.wires && graph.effects == plan.graph.effects
-            && graph.out_channels == plan.graph.out_channels)
+            && graph.out_channels == plan.graph.out_channels && graph.output_clock == plan.graph.output_clock)
         && audio.sources.iter().map(|i| &i.target).eq(plan.sources.iter())
         && audio.monitors.iter().map(|i| &i.target).eq(plan.outputs.iter());
     let fallback_latency;
@@ -367,7 +375,10 @@ pub(super) fn telemetry(
     let driver_status = Value::Null;
     json!({"profile_id":p.id,"sample_rate":p.sample_rate,"bin_frames":audio::WAVE_BIN_FRAMES,"max_bins":audio::WAVE_BINS,
         "frames":report.frames,"channels":channels,"bus":&audio.bus[..audio.bus.len().min(bus_width)],"streams":streams,"node_levels":node_levels,"effect_errors":errors,"analyzers":analyzers,
-        "device_statuses":statuses,"driver_status":driver_status,"adjustable_format":snapshot.adjustable_format,"runtime":runtime,"latency":latency})
+        "device_statuses":statuses,"driver_status":driver_status,"adjustable_format":snapshot.adjustable_format,"runtime":runtime,"latency":latency,
+        "output_clock_active":p.enabled && audio.active_output_clock.is_some()
+            && audio.active_output_clock == plan.graph.output_clock
+            && plan.graph.output_clock.is_some_and(|i| audio.monitors.get(i).is_some_and(|stream| stream.target == plan.outputs[i]))})
 }
 
 fn publication_status(status: &virtual_audio::Status) -> (&'static str, Option<&str>) {
@@ -381,17 +392,23 @@ fn publication_status(status: &virtual_audio::Status) -> (&'static str, Option<&
     }
 }
 
-fn stream(info: Option<&StreamInfo>, node: Option<String>, name: &str, direction: &str) -> Value {
+fn stream(info: Option<&StreamInfo>, node: Option<String>, name: &str, direction: &str, _device_uid: Option<&str>) -> Value {
     let idle = StreamInfo::default();
     let i = info.unwrap_or(&idle);
     let state = match i.state {
         StreamState::Idle => "idle",
+        #[cfg(all(windows, feature = "windows-asio"))]
+        StreamState::Starting => "starting",
         StreamState::Running => "running",
         StreamState::Failed => "failed",
     };
     let mut row = json!({"node":node,"name":name,"direction":direction,"state":state,"error":i.error,"frames":i.frames,"dropouts":i.dropouts,
         "levels":i.levels,"sample_rate":i.sample_rate,"buffer_frames":i.buffer_frames,"channels":i.channels,"latency":i.latency});
     if let Some(media) = &i.media { row["media"] = json!(media); }
+    #[cfg(all(windows, feature = "windows-asio"))]
+    if let Some(names) = _device_uid.and_then(crate::audio::asio::cached_channels) {
+        row["asio_channels"] = json!(names);
+    }
     row
 }
 
@@ -399,6 +416,16 @@ fn stream(info: Option<&StreamInfo>, node: Option<String>, name: &str, direction
 mod tests {
     use super::*;
     use crate::profile::{PluginCategory, Stage};
+
+    #[cfg(all(windows, feature = "windows-asio"))]
+    #[test]
+    fn unprobed_devices_have_no_asio_channel_metadata() {
+        let device = stream(None, Some("source:device".into()), "Device", "source", Some("wasapi:unprobed"));
+        assert!(device.get("asio_channels").is_none());
+        let asio = stream(None, Some("monitor:device".into()), "Driver", "monitor", Some("asio:unprobed-test-driver"));
+        assert!(asio.get("asio_channels").is_none());
+        assert_eq!(asio["state"], "idle");
+    }
 
     #[test]
     fn enabled_empty_canvas_serializes_its_clock_without_opening_an_audio_engine() {

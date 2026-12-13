@@ -1,6 +1,7 @@
 //! One configuration owner for local clients. Mutations reach the mixer only after
 //! their complete candidate configuration has been committed to Boards.ron.
 
+mod asio_ports;
 mod backup;
 mod edit;
 pub(crate) mod effect_presets;
@@ -195,7 +196,7 @@ impl Controller {
                     available.retain(|device| device.id != uid);
                     available.extend(format.clone());
                 }
-                return Ok(json!({"busy": false, "input": formats.input, "output": formats.output}));
+                return Ok(json!({"busy": false, "input": formats.input, "output": formats.output, "channel_names": formats.channel_names}));
             }
             "backup.configure" => {
                 return self.backups.configure(
@@ -289,7 +290,7 @@ impl Controller {
             if matches!(op, "effect.add" | "plugin.add") {
                 self.library.poll(&self.model.plugin_paths);
             }
-            edit::apply(&mut next, op, &request, &self.library, &self.apps)?;
+            edit::apply(&mut next, op, &request, &self.library, &self.apps, self.runtime.as_ref())?;
         }
         for profile in &next.profiles { profile.check_bus_io()?; }
         let mut boards = Boards::from_model_with_revision(&next, revision);

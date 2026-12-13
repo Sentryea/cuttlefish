@@ -45,6 +45,9 @@ impl History {
         if current.enabled && current.sample_rate != previous.sample_rate {
             return Err("请先停止方案，再撤销或重做采样率更改。".into());
         }
+        if current.enabled && current.output_clock != previous.output_clock {
+            return Err("停止方案后可调整主输出时钟。".into());
+        }
         let running = current.enabled;
         *current = previous.clone();
         current.enabled = running;
