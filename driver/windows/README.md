@@ -2,7 +2,7 @@
 
 cuttlefish 的 PortCls 驱动为每台逻辑设备提供一对播放／录音端点，不更改系统默认设备。普通 WASAPI 输入输出与驱动安装无关。单独分发驱动时，使用 Windows 发行目录的 `cuttlefish-virtual-audio-0.1.0000-x64.zip`，完整解压后运行安装器。
 
-本页适用于 **PortCls 普通包**。`windows-uac2-preview` 目录内的桌面使用已签名的上游共享总线，具体操作见[USB 音频预览指南](../../native/windows/uac2/README.md#使用预览包)。
+本页适用于 **PortCls 普通包**。带 `UAC2-PREVIEW.md` 的预览包使用已签名的上游共享总线，具体操作见[USB 音频预览指南](../../native/windows/uac2/README.md#使用预览包)。
 
 ## cuttlefish 自有驱动
 

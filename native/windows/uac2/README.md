@@ -6,7 +6,7 @@
 
 ## 使用预览包
 
-运行 `build/windows/build.ps1 -Uac2Installer <原版安装器路径>` 组装预览包。在 Windows x64 测试环境中解压整个目录，双击 **cuttlefish.exe**，进入 **虚拟设备 → USB 音频实验后端**。如果旧版正在运行，先从旧窗口正常退出，再打开更新后的预览版。`-OutputDirectory` 可指定新的打包目录，兼容旧参数名 `-PreviewOutputDirectory`。两种 Windows 包默认包含 KS／MME；需要测试 ASIO 时加 `-WithAsio`，工具链和 SDK 许可见[高级音频接口](../README.md#高级音频接口)。
+运行 `build/windows/build.ps1 -Uac2Installer <原版安装器路径>` 组装预览包。默认替换 `dist/<版本>/windows/` 中的上一份 Windows 包（也包括普通包），存档目录不变。在 Windows x64 测试环境中解压整个目录，双击 **cuttlefish.exe**，进入 **虚拟设备 → USB 音频实验后端**。如果旧版正在运行，先从旧窗口正常退出，再打开更新后的预览版。`-OutputDirectory` 可指定新的打包目录，兼容旧参数名 `-PreviewOutputDirectory`。两种 Windows 包默认包含 KS／MME；需要测试 ASIO 时加 `-WithAsio`，工具链和 SDK 许可见[高级音频接口](../README.md#高级音频接口)。
 
 - **安装共享总线**：桌面核对包内原版安装器的长度、固定 SHA-256 及 Windows 签名信任，然后打开系统授权。可取消；如果提示重启，请重启后再检测。应用不安装根证书，也不改变签名策略。已有其他版本或安装不完整时，不覆盖它。
 - **停用发布／启用发布**：只改变当前用户的发布开关。停用撤下 cuttlefish 的全部 USB 音频端点，保留逐设备开关、接线、其他应用的导入及共享总线；重新启用后按原 ID 发布。单独停用某台设备仍用该行的开关。日常操作不需要管理员令牌。

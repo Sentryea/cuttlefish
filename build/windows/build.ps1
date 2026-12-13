@@ -20,7 +20,30 @@ if ($preview) {
     $installer = Get-Item -LiteralPath $Uac2Installer
     if ($installer -isnot [IO.FileInfo]) { throw '-Uac2Installer must name the original x64 installer file.' }
 }
+# Only replace generated packages, including for an explicit QA directory.
+# Reject links and unrelated user files before moving anything aside.
+function Assert-PackageDirectory([string]$Path) {
+    $folder = Get-Item -LiteralPath $Path -Force
+    if (!$folder.PSIsContainer -or ($folder.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw "Not a regular package directory: $Path"
+    }
+    foreach ($item in Get-ChildItem -LiteralPath $Path -Force) {
+        if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Unexpected link: $($item.FullName)" }
+        if ($item.PSIsContainer -and $item.Name -eq 'Driver') {
+            foreach ($file in Get-ChildItem -LiteralPath $item.FullName -Force) {
+                if ($file.PSIsContainer -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+                    $file.Name -notmatch '^(USBip-0\.9\.8\.1-x64\.exe|CuttlefishDriverSetup\.exe|CuttlefishVirtualAudio\.(cat|sys|inf)|LICENSE\.sysvad\.txt)$') {
+                    throw "Unexpected driver file: $($file.FullName)"
+                }
+            }
+        } elseif ($item.PSIsContainer -or $item.Name -notmatch '^(cuttlefish(-cli)?\.exe|LICENSE-(Virtual-Cables|PortAudio|ASIO-SDK|usbip-win2)\.txt|UAC2-PREVIEW\.md|cuttlefish-virtual-audio-\d+\.\d+\.\d{4}-x64\.zip)$') {
+            throw "Unexpected file in package directory: $($item.FullName)"
+        }
+    }
+}
+
 $previousSetup = $env:CUTTLEFISH_WINDOWS_SETUP
+$stage = $null
 Push-Location (Join-Path $PSScriptRoot '../..')
 try {
     if ($preview) {
@@ -35,12 +58,12 @@ try {
     }
     $version = node build/release-version.mjs
     if ($LASTEXITCODE) { exit $LASTEXITCODE }
-    $flavor = if ($preview) { 'windows-uac2-preview' } else { 'windows' }
-    $outputPath = if ($OutputDirectory) { $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputDirectory) } else { "dist/$version/$flavor" }
-    $assemblyPath = if ($preview) { "$outputPath.partial" } else { $outputPath }
-    if ($preview -and ((Test-Path -LiteralPath $outputPath) -or (Test-Path -LiteralPath $assemblyPath))) {
-        throw "Move the existing preview or partial assembly at $outputPath or $assemblyPath aside before rebuilding."
-    }
+    # Both backends share a fixed destination. Validate the staged package
+    # before swapping directories, including when switching backends.
+    $destination = if ($OutputDirectory) { $OutputDirectory } else { "dist/$version/windows" }
+    $outputPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($destination).TrimEnd('\', '/')
+    $parent = Split-Path -Parent $outputPath
+    if (!$parent -or !$outputPath -or $outputPath -eq (Get-Location).Path) { throw 'Choose a dedicated package directory.' }
 
     npm.cmd ci --prefix web --no-audit --no-fund
     if ($LASTEXITCODE) { exit $LASTEXITCODE }
@@ -70,10 +93,15 @@ try {
         $productVersion = (Get-Item -LiteralPath $binary).VersionInfo.ProductVersion
         if ($productVersion -cne $version) { throw "Expected Windows ProductVersion $version, got $productVersion in $binary" }
     }
-    $output = New-Item -ItemType Directory -Path $assemblyPath -Force:(!$preview)
+    $null = [IO.Directory]::CreateDirectory($parent)
+    $token = [guid]::NewGuid().ToString('N')
+    $stage = New-Item -ItemType Directory -Path (Join-Path $parent ".cf-stage-$token")
+    $output = $stage
     foreach ($binary in $desktop, $cli) {
         $copy = Copy-Item -LiteralPath $binary -Destination $output.FullName -PassThru
-        if (!$preview) { $copy.FullName }
+        if ((Get-FileHash -LiteralPath $copy.FullName).Hash -ne (Get-FileHash -LiteralPath $binary).Hash) {
+            throw "Staged binary differs from $binary"
+        }
     }
     Copy-Item -LiteralPath 'native/windows/uac2/LICENSE-Virtual-Cables.txt' -Destination $output.FullName
     Copy-Item -LiteralPath 'native/windows/LICENSE-PortAudio.txt' -Destination $output.FullName
@@ -87,15 +115,45 @@ try {
             throw 'The copied USBip installer differs from the validated input; preview not published.'
         }
         Copy-Item -LiteralPath 'native/windows/uac2/LICENSE-usbip-win2.txt', 'native/windows/uac2/UAC2-PREVIEW.md' -Destination $output.FullName
-        Rename-Item -LiteralPath $output.FullName -NewName (Split-Path -Leaf $outputPath) -PassThru | Select-Object -ExpandProperty FullName
-        return
+    } else {
+        $driverFiles = Get-ChildItem -LiteralPath $driverOutput -File
+        $driverFiles | Copy-Item -Destination $driver.FullName
+        $archive = Join-Path $driverOutput "cuttlefish-virtual-audio-$version-x64.zip"
+        Compress-Archive -LiteralPath $driverFiles.FullName -DestinationPath $archive
+        Copy-Item -LiteralPath $archive -Destination $output.FullName
     }
-    $driverFiles = Get-ChildItem -LiteralPath $driverOutput -File
-    $driverFiles | Copy-Item -Destination $driver.FullName
-    $archive = Join-Path $driverOutput "cuttlefish-virtual-audio-$version-x64.zip"
-    Compress-Archive -LiteralPath $driverFiles.FullName -DestinationPath $archive
-    Copy-Item -LiteralPath $archive -Destination $output.FullName -PassThru | Select-Object -ExpandProperty FullName
+    Assert-PackageDirectory $output.FullName
+    $backupPath = Join-Path $parent ".cf-previous-$token"
+    $hadPrevious = Test-Path -LiteralPath $outputPath
+    if ($hadPrevious) {
+        Assert-PackageDirectory $outputPath
+        foreach ($exe in Get-ChildItem -LiteralPath $outputPath -Recurse -File -Filter '*.exe') {
+            # A running image cannot be opened exclusively for writing.
+            $handle = [IO.File]::Open($exe.FullName, 'Open', 'Write', 'None')
+            $handle.Dispose()
+        }
+        [IO.Directory]::Move($outputPath, $backupPath)
+    }
+    try {
+        [IO.Directory]::Move($output.FullName, $outputPath)
+        $stage = $null
+    } catch {
+        if ($hadPrevious) { [IO.Directory]::Move($backupPath, $outputPath) }
+        throw
+    }
+    if ($hadPrevious) {
+        Assert-PackageDirectory $backupPath
+        Remove-Item -LiteralPath $backupPath -Recurse -Force
+    }
+    if ($preview) { $outputPath } else {
+        Join-Path $outputPath 'cuttlefish.exe'
+        Join-Path $outputPath 'cuttlefish-cli.exe'
+        Join-Path $outputPath (Split-Path -Leaf $archive)
+    }
 } finally {
+    if ($stage -and (Test-Path -LiteralPath $stage.FullName)) {
+        Remove-Item -LiteralPath $stage.FullName -Recurse -Force -ErrorAction SilentlyContinue
+    }
     $env:CUTTLEFISH_WINDOWS_SETUP = $previousSetup
     Pop-Location
 }

@@ -25,9 +25,9 @@
 | macOS | `bash build/macos/build.sh` | 构建机原生架构的 `cuttlefish.app` 内含 HAL 安装包和卸载包，另输出独立安装包 `cuttlefish Virtual Audio.pkg`。[载荷与兼容标识](../driver/macos/README.md) |
 | Linux | `bash build/linux/build.sh` | 含前端资源的 `cuttlefish`；需要 WebKitGTK 4.1、ALSA 等系统库，构建依赖见 [CI](../.github/workflows/checks.yml) |
 | Windows | `./build/windows/build.ps1`（PowerShell），回归用 `./build/windows/check.ps1` | `cuttlefish.exe` 需要 WebView2，`cuttlefish-cli.exe` 不需要。缺少 `VCRUNTIME140.dll` 时安装[微软 x64 Visual C++ 运行库](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist)。保留 `Driver/`。默认驱动目录不存在时开发构建会调用 WDK；正式包传 `-DriverPackage` 和 `-RequireSignedDriver`。[驱动构建与签名](../driver/windows/README.md) |
-| Windows x64 USB 音频预览 | `./build/windows/build.ps1 -Uac2Installer <原版安装器路径>` | 独立的 `windows-uac2-preview/`，双击 `cuttlefish.exe`。复用原版 USB/IP 总线和 Windows 自带的 USB 音频驱动。包用于内部测试，实验 USB 标识还未取得公开分配。[安装与发布条件](../native/windows/uac2/README.md) |
+| Windows x64 USB 音频预览 | `./build/windows/build.ps1 -Uac2Installer <原版安装器路径>` | 与普通包共用 `windows/`，双击 `cuttlefish.exe`。复用原版 USB/IP 总线和 Windows 自带的 USB 音频驱动。包用于内部测试，实验 USB 标识还未取得公开分配。[安装与发布条件](../native/windows/uac2/README.md) |
 
-Windows 两套打包命令默认编译 KS／MME。加入 `-WithAsio` 可构建带 ASIO 的本地包，需要 ASIO SDK 和 libclang。[工具链和 SDK 许可](../native/windows/README.md#高级音频接口)
+Windows 两套打包命令默认发布到同一目录 `dist/<版本>/windows/`，新包校验后整体替换旧包。先正常退出旧版，勿将个人文件放入发布目录；如需隔离测试，显式指定 `-OutputDirectory`。两种包默认编译 KS／MME。加入 `-WithAsio` 可构建带 ASIO 的本地包，需要 ASIO SDK 和 libclang。[工具链和 SDK 许可](../native/windows/README.md#高级音频接口)
 
 无界面环境可直接运行 `cargo build --release --locked --no-default-features`。Windows、Linux 的构建入口生产本机可执行文件；虚拟驱动安装和平台签名分别在各自的发布门槛验收。
 
