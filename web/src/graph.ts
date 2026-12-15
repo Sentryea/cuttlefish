@@ -45,6 +45,9 @@ export function channelName(node: CanvasNode, channel: number, metadata?: Stream
   }
   return t('通道 {channel}', { channel: channel + 1 })
 }
+// Extra buses share the engine's processing slots with effects.
+export const processingSlotsFull = (profile: Profile) =>
+  profile.nodes.filter(n => n.kind === 'effect' || n.kind === 'bus' && n.id !== 'bus').length >= 32
 export const nodeCategories = { inputs: '输入', outputs: '输出', monitors: '监测', network: '网络', effects: '效果' } as const
 export const isProcessor = (n: CanvasNode) => n.kind === 'effect' || n.kind === 'plugin' && (n.runtime === 'stages' || n.runtime === 'analyzer')
 export const isAnalyzer = (n: CanvasNode) => n.kind === 'effect' && n.effect_kind === 'analyzer' || n.kind === 'plugin' && n.runtime === 'analyzer'
@@ -79,11 +82,11 @@ export function layout(profile: Profile, dimensions = new Map<string, { width: n
   }
   const columns = new Map<string, number>()
   const nodes = new Map(profile.nodes.map(n => [n.id, n]))
-  const bus = profile.nodes.find(n => n.kind === 'bus')
+  const buses = profile.nodes.filter(n => n.kind === 'bus')
   function column(n: CanvasNode): number {
     if (columns.has(n.id)) return columns.get(n.id)!
     const parents = links.get(n.id)
-    const result = parents?.size ? 1 + Math.max(...[...parents].map(id => column(nodes.get(id)!))) : !inputChannels(n) ? 0 : !outputChannels(n) ? (bus ? column(bus) + 1 : 2) : 1
+    const result = parents?.size ? 1 + Math.max(...[...parents].map(id => column(nodes.get(id)!))) : !inputChannels(n) ? 0 : !outputChannels(n) ? 1 + Math.max(1, ...buses.map(column)) : 1
     columns.set(n.id, result)
     return result
   }

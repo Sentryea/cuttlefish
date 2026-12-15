@@ -9,7 +9,7 @@ import { newNode } from './Inspector'
 import { NetworkAdd } from './NetworkNodes'
 import { MediaAdd } from './MediaAdd'
 import { useLibrary } from './library'
-import { nodeCategories } from './graph'
+import { nodeCategories, processingSlotsFull } from './graph'
 import type { IODevices, Position, Profile } from './protocol'
 
 const groups = [
@@ -38,7 +38,7 @@ export function AddNode({ profile, io, loading, error, refresh, commit, disabled
   const suppressClick = useRef(false)
   const plugins = useLibrary(true)
   const id = profile.id
-  const effectLimit = profile.nodes.filter(n => n.kind === 'effect').length >= 32
+  const effectLimit = processingSlotsFull(profile)
   const pluginLimit = profile.nodes.filter(n => n.kind === 'plugin').length >= 64
   const appCaptureError = io?.application_capture_error ? message(io.application_capture_error) : undefined
   const appUnavailable = (loading && !io) || !!appCaptureError
@@ -49,7 +49,7 @@ export function AddNode({ profile, io, loading, error, refresh, commit, disabled
     { group: 'inputs', label: t("音频文件"), detail: t("从本机文件播放"), icon: FileAudio, search: 'WAV FLAC MP3 file', setup: 'file' },
     { group: 'outputs', label: t("音频输出"), detail: t("扬声器、耳机或虚拟设备"), icon: Headphones, search: 'speaker headphones virtual output 虚拟设备输出', edit: { op: 'monitor.add', id } },
     { group: 'outputs', label: t("录音文件"), detail: t("将接入的通道写入文件"), icon: CircleDot, search: 'recorder', setup: 'record' },
-    { group: 'outputs', label: t("混音总线"), detail: t("汇合通道，调节总增益"), icon: AudioLines, search: 'bus master 输出总线', edit: { op: 'bus.add', id }, exists: profile.nodes.some(n => n.kind === 'bus') },
+    { group: 'outputs', label: t("混音总线"), detail: t("汇合通道，可添加多条总线"), icon: AudioLines, search: 'bus master 输出总线', edit: { op: 'bus.add', id }, unavailable: effectLimit && profile.nodes.some(n => n.id === 'bus') },
     { group: 'network', label: t("网络接收"), detail: t("UDP 输入 · PCM / Opus"), icon: Radio, setup: 'receive' },
     { group: 'network', label: t("网络发送"), detail: t("UDP 输出 · PCM / Opus"), icon: Radio, setup: 'send' },
     ...(plugins.library?.entries.filter(p => p.can_insert).map((p): Entry => {

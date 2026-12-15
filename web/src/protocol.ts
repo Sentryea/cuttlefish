@@ -1,5 +1,5 @@
 /** The engine's JSON payloads. Each request has one result or a transport-reported error. */
-export type Template = 'voice' | 'swap' | 'push-to-talk' | 'clean-mic' | 'voice-ducking' | 'safe-game-audio' | 'full-voice-and-ducking'
+export type Template = 'voice' | 'swap' | 'push-to-talk' | 'clean-mic' | 'voice-ducking' | 'safe-game-audio' | 'full-voice-and-ducking' | 'game-voice-isolation'
 export type NodeId = string
 export type Position = { x: number; y: number }
 /** Zero-based channels. A wire leaves the output side of `from` and enters the input side of `to`. */
@@ -111,7 +111,7 @@ export interface Sync { revision: number; state: Status | null; telemetry: Telem
 /** Echo the revision of the state used to construct an edit. On conflict, sync before editing again. */
 type Edit = { expected_revision: number }
 type Target = { id: number }
-export type NodePatch = Partial<Fader> & { enabled?: boolean; bypass?: boolean; stages?: Stage[] }
+export type NodePatch = Partial<Fader> & { name?: string; enabled?: boolean; bypass?: boolean; stages?: Stage[] }
 export type DevicePatch = Partial<Omit<VirtualDevice, 'id' | 'io_uid'>>
 
 type Placed<T> = T extends { op: 'bus.add' | 'monitor.add' | 'source.add' | 'effect.add' | 'plugin.add' | 'recorder.add' | 'network.add' } ? T & { position?: Position } : T
@@ -127,18 +127,16 @@ export type EditRequest = Edit & Placed<
   | ({ op: 'preset.save'; name: string } & Target)
   | { op: 'preset.delete'; preset: string }
   | { op: 'preset.create'; preset: string; name?: string }
-  | { op: 'preset.create'; template: Template; input?: string; application?: string; output?: string; name?: string }
+  | { op: 'preset.create'; template: Template; playback?: string; gameMic?: string; input?: string; application?: string; output?: string; name?: string }
   | ({ op: 'profile.rename'; name: string } & Target)
   | ({ op: 'profile.rate'; sample_rate: number } & Target)
   | ({ op: 'profile.clock'; uid: string | null } & Target)
-  | ({ op: 'profile.bind'; device_id: number | null } & Target)
   | ({ op: 'bus.add' } & Target)
   | ({ op: 'device.select'; node: NodeId; uid: string } & Target)
-  | ({ op: 'bus.resize'; channels: number } & Target)
-  | ({ op: 'bus.channel.rename'; channel: number; name: string } & Target)
-  | ({ op: 'bus.channel.remove'; channel: number } & Target)
+  | ({ op: 'bus.resize'; node: NodeId; channels: number } & Target)
+  | ({ op: 'bus.channel.rename'; node: NodeId; channel: number; name: string } & Target)
+  | ({ op: 'bus.channel.remove'; node: NodeId; channel: number } & Target)
   | ({ op: 'source.add'; source_kind: 'device' | 'application'; uid?: string } & Target)
-  | ({ op: 'source.add'; source_kind: 'passthru' } & Target)
   | ({ op: 'monitor.add'; uid?: string } & Target)
   | ({ op: 'effect.add'; plugin_id: string; channels?: number; insert_before_bus?: boolean } & Target)
   | ({ op: 'effect.parameter'; node: NodeId; parameter: number; normalized: number } & Target)

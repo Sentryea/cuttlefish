@@ -32,11 +32,7 @@ function destinationNames(profile: Profile, start: string) {
       queued.push(target)
     }
   }
-  const outputs = profile.nodes.filter(node => reached.has(node.id) && isOutput(node)).map(nodeName)
-  const bus = profile.nodes.find(node => node.kind === 'bus' && reached.has(node.id))
-  if (bus && profile.device_id !== null) outputs.push(nodeName(bus))
-  if (outputs.length === 0 && bus) return [nodeName(bus)]
-  return outputs
+  return profile.nodes.filter(node => reached.has(node.id) && isOutput(node)).map(nodeName)
 }
 
 export function ApplicationMixer({ visible, profile, telemetry, commit, disabled, added, onApplications }: {

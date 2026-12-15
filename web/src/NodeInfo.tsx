@@ -9,20 +9,19 @@ import type { CanvasNode } from './protocol'
 const rateText = (rate: number) => `${number(rate / 1000, rate % 10 ? 3 : rate % 100 ? 2 : rate % 1000 ? 1 : 0)}kHz`
 export function NodeInfo({ node, context, used, failure }: { node: CanvasNode; context: NodeContext; used: Set<string>; failure?: string }) {
   const { profile, telemetry } = context
-  const stream = telemetry?.streams.find(s => s.node === node.id || node.kind === 'bus' && profile.device_id !== null && s.direction === 'virtual')
+  const stream = telemetry?.streams.find(s => s.node === node.id)
   const inputs = inputChannels(node), outputs = outputChannels(node)
   const input = !inputs && outputs > 0
   const processor = isProcessor(node)
-  const boundBus = node.kind === 'bus' && profile.device_id !== null
-  const internal = processor || node.kind === 'bus' && !boundBus
+  const internal = processor || node.kind === 'bus'
   const pending = 'pending' in node && node.pending
   const off = 'enabled' in node && !node.enabled
   const muted = 'muted' in node && node.muted
   const incoming = [...used].filter(id => id.startsWith('i')).length
   const outgoing = [...used].filter(id => id.startsWith('o')).length
-  const wired = (!inputs || incoming > 0) && (!outputs || isAnalyzer(node) || boundBus || outgoing > 0)
-  const channels = inputs && outputs && !isAnalyzer(node) && !boundBus ? `${incoming}/${inputs} → ${outgoing}/${outputs}` : inputs ? `${incoming}/${inputs}` : `${outgoing}/${outputs}`
-  const endpointId = node.kind === 'bus' || node.kind === 'source' && node.source_kind === 'passthru' ? profile.device_id : 'virtual_device_id' in node ? node.virtual_device_id : undefined
+  const wired = (!inputs || incoming > 0) && (!outputs || isAnalyzer(node) || outgoing > 0)
+  const channels = inputs && outputs && !isAnalyzer(node) ? `${incoming}/${inputs} → ${outgoing}/${outputs}` : inputs ? `${incoming}/${inputs}` : `${outgoing}/${outputs}`
+  const endpointId = 'virtual_device_id' in node ? node.virtual_device_id : undefined
   const deviceStatus = telemetry?.device_statuses.find(d => d.id === endpointId)
   const error = failure || stream?.error || (deviceStatus?.status === 'failed' || deviceStatus?.status === 'unavailable' ? deviceStatus.error : '')
   const connected = profile.enabled && !pending && !off && !error && wired && (internal || stream?.state === 'running')

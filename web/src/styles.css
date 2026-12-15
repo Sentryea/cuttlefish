@@ -367,7 +367,6 @@ h1,h2,h3,p { margin:0; } h1 { font-size:calc(24px * var(--text-scale)); font-wei
 .node-actions .button { white-space:nowrap; } .node-actions .gain-reset { margin-left:auto; font-variant-numeric:tabular-nums; }
 .node-controls .form-field { margin:1px 0 5px; } .node-controls .choice-trigger,.node-controls .form-field input { height:28px; } .form-field > .choice-trigger { width:100%; }
 .node-section { border-top:1px solid var(--hair); margin:8px 0 0; padding-top:8px; } .node-section > h3 { margin:0 0 7px; color:var(--secondary); font-size:inherit; font-weight:550; }
-.node-binding { margin-top:0; }
 .node-controls .stage-editor { margin:3px 0 0; padding:5px 0 0; } .node-stage-list { max-height:224px; overflow:auto; scrollbar-width:thin; scrollbar-color:var(--line) transparent; }
 .node-player { border-top:1px solid var(--hair); margin-top:7px; padding-top:9px; }
 .node-controls .file-path { overflow-wrap:anywhere; color:var(--secondary); user-select:text; -webkit-user-select:text; }

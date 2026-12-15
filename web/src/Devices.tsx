@@ -81,14 +81,14 @@ export function Devices({ state, telemetry, commit, disabled }: { state: Status;
           {!adjustable && state.publish && isMac && <p className="help-text">{t("安装本版虚拟音频驱动后可调整采样率和缓冲区。")}</p>}
           {!adjustable && (edit.format.sample_rate !== 48000 || edit.format.buffer_frames !== 512) && <button type="button" className="button" disabled={disabled} onClick={() => change({ format: { sample_rate: 48000, buffer_frames: 512 } })}>{t("恢复旧驱动格式 · 48 kHz / 512 帧")}</button>}
         </>}
-        {edit.channels < existing.channels && <p className="warning">{t("使用此设备的节点和总线将断开超出 {channels} 通道的接线。", { channels: edit.channels })}</p>}{changedFormat && (!isWindows || !adjustableWindows) && <p className="help-text">{t("应用格式后，使用此端点的客户端可能需要重新打开音频流。")}</p>}
+        {edit.channels < existing.channels && <p className="warning">{t("使用此设备的节点将断开超出 {channels} 通道的接线。", { channels: edit.channels })}</p>}{changedFormat && (!isWindows || !adjustableWindows) && <p className="help-text">{t("应用格式后，使用此端点的客户端可能需要重新打开音频流。")}</p>}
         {state.revision !== draft.revision && <div className="notice" role="alert">{t("配置已变更。")}<button type="button" className="button" disabled={disabled} onClick={() => open(existing)}>{t("重载设备设置")}</button></div>}
         <div className="dialog-actions"><button type="button" className="icon-button danger-text first" disabled={disabled} title={t("移除设备")} aria-label={t("移除设备")} onClick={() => setRemove(true)}><Trash2 size={16} /></button><button type="button" className="button" onClick={close}>{t("取消")}</button><button className="button primary" disabled={disabled || state.revision !== draft.revision || !edit.name.trim()}>{t("应用设置")}</button></div>
       </form></div>}
       </div></div></div>
     })}</div>
     {remove && draft && edit && existing && <Dialog title={t("移除「{name}」？", { name: existing.name })} close={() => setRemove(false)}>
-      <p>{t("选择此设备的节点会显示离线，接线保留。如果有总线绑定此设备，对应方案会停止并解除绑定。")}</p>{state.revision !== draft.revision && <p className="warning">{t("配置已变更，请返回并重载设备设置。")}</p>}<div className="dialog-actions"><button className="button" autoFocus onClick={() => setRemove(false)}>{t("返回")}</button><button className="button danger" disabled={disabled || state.revision !== draft.revision} onClick={() => void commit({ op: 'device.delete', id: edit.id }, draft.revision).then(s => { if (s) { setRemove(false); setExpanded(false); setDraft(null) } })}>{t("确认移除")}</button></div>
+      <p>{t("选择此设备的节点会显示离线，接线保留。")}</p>{state.revision !== draft.revision && <p className="warning">{t("配置已变更，请返回并重载设备设置。")}</p>}<div className="dialog-actions"><button className="button" autoFocus onClick={() => setRemove(false)}>{t("返回")}</button><button className="button danger" disabled={disabled || state.revision !== draft.revision} onClick={() => void commit({ op: 'device.delete', id: edit.id }, draft.revision).then(s => { if (s) { setRemove(false); setExpanded(false); setDraft(null) } })}>{t("确认移除")}</button></div>
     </Dialog>}
   </section>
 }

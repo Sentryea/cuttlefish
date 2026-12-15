@@ -13,7 +13,7 @@ type WithoutRevision<T> = T extends unknown ? Omit<T, 'expected_revision'> : nev
 export type Edit = WithoutRevision<EditRequest> | { op: 'profile.start' | 'profile.stop'; id: number }
 export type Commit = (edit: Edit, revision?: number) => Promise<Status | null>
 export const activeProfile = (state: Status) => state.profiles.find(p => p.id === state.active_id)!
-export const busOf = (profile: Profile) => profile.nodes.find(n => n.kind === 'bus')
+export const busOf = (profile: Profile) => profile.nodes.filter(n => n.kind === 'bus').find(n => n.id === 'bus')
 
 export function useEngine() {
   const [state, setState] = useState<Status | null>(null)
