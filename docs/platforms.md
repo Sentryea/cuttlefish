@@ -18,7 +18,7 @@
 
 ## 在目标系统上构建
 
-三个平台共享 `src/` 和 `web/`。系统目录、原生调用和相应的测试归 `native/<平台>/`；系统端点归 `driver/<平台>/`；发布入口归 `build/<平台>/`。在目标系统执行对应命令，产物位于 `dist/0.1.0000/<平台>/`。
+三个平台共享 `src/` 和 `web/`。系统目录、原生调用和相应的测试归 `native/<平台>/`；系统端点归 `driver/<平台>/`；发布入口归 `build/<平台>/`。在目标系统执行对应命令，产物位于 `dist/0.1.0001/<平台>/`。
 
 | 平台 | 从仓库根目录运行 | 输出和运行环境 |
 | --- | --- | --- |
@@ -29,9 +29,11 @@
 
 Windows 两套打包命令默认发布到同一目录 `dist/<版本>/windows/`，新包校验后整体替换旧包。先正常退出旧版，勿将个人文件放入发布目录；如需隔离测试，显式指定 `-OutputDirectory`。两种包默认编译 KS／MME。加入 `-WithAsio` 可构建带 ASIO 的本地包，需要 ASIO SDK 和 libclang。[工具链和 SDK 许可](../native/windows/README.md#高级音频接口)
 
+Windows 包内的 `build-manifest.json` 记录产品号、Git 提交与工作区是否有改动（无法读取时为 null）、驱动后端、桌面和 CLI 的 Cargo 功能开关、其余文件的 SHA-256 及打包检查项。构建前后提交号或修改状态不一致时停止发布。要复现源码，请从干净提交构建；有改动时清单不保存差异。打包检查不代表已实测设备或长时间播放。
+
 无界面环境可直接运行 `cargo build --release --locked --no-default-features`。Windows、Linux 的构建入口生产本机可执行文件；虚拟驱动安装和平台签名分别在各自的发布门槛验收。
 
-`node build/release-version.mjs` 核对 npm 包和锁文件的版本，并输出产品编号 `0.1.0000`。Cargo、Tauri 的包元数据和 npm 使用等价的 SemVer `0.1.0`。Linux、Windows 打包时还核对 CLI 的 `--version`，Windows 额外核对可执行文件的 `ProductVersion`。
+`node build/release-version.mjs` 核对 npm 包和锁文件的版本，并输出产品编号 `0.1.0001`。Cargo、Tauri 的包元数据和 npm 使用等价的 SemVer `0.1.1`。Linux、Windows 打包时还核对 CLI 的 `--version`，Windows 额外核对可执行文件的 `ProductVersion`。
 
 `tauri.conf.json` 不写 `version`：Tauri 会用它覆盖 Windows 资源里的产品编号，四位补丁号只能来自 `ProductVersion`。
 

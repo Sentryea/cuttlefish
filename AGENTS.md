@@ -8,7 +8,7 @@ cuttlefish 是本机音频接线台：Rust 引擎持有音频流，Tauri 2 桌�
 - `src/main.rs` 分派桌面、CLI 和 `engine serve`。`src/ipc.rs` 负责本机连接及引擎所有权；`src/desktop.rs` 和 `native/macos/` 管窗口和退出。
 - `src/profile.rs` 定义信号图；`src/model.rs`、`src/config.rs` 管方案、虚拟端点和存档。`src/runtime.rs` 在引擎进程持有混音器和设备同步，`src/audio.rs`、`src/audio/` 管理 I/O、效果和统计。`src/plugins/` 是宿主和扩展实现，`plugins/examples/` 提供可导入示例。
 - `native/{macos,windows,linux}` 放平台适配与测试；`driver/<平台>` 放系统虚拟端点，`build/<平台>` 放构建和打包脚本。macOS 在系统 HAL 目录安装 `cuttlefish.driver`，旧文件名只用于迁移和卸载。保留 HAL UID、bundle ID、安装收据、引擎锁及存档读取规则，见 [macOS 驱动说明](driver/macos/README.md)。
-- 本轮及后续改动沿用产品编号 `0.1.0000`，仅在用户明确要求时升版。四位补丁显示号取自根 `Cargo.toml` 的 `package.metadata.tauri-winres.ProductVersion`。Cargo、npm 和对应锁文件使用等价的 SemVer `0.1.0`。HAL 构建号独立管理。三平台分发到 Git 忽略的 `dist/0.1.0000/<平台>/`。
+- 本轮及后续改动沿用产品编号 `0.1.0001`，仅在用户明确要求时升版。四位补丁显示号取自根 `Cargo.toml` 的 `package.metadata.tauri-winres.ProductVersion`。Cargo、npm 和对应锁文件使用等价的 SemVer `0.1.1`。HAL 构建号独立管理。三平台分发到 Git 忽略的 `dist/0.1.0001/<平台>/`。
 - 更改职责、数据或兼容规则时，更新所属的子系统参考。平台计划和当前验收证据见 [平台路线](docs/platforms.md) 与 [验收记录](docs/VERIFICATION.md)。
 
 ## 构建与验收

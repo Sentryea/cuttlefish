@@ -36,10 +36,25 @@ function Assert-PackageDirectory([string]$Path) {
                     throw "Unexpected driver file: $($file.FullName)"
                 }
             }
-        } elseif ($item.PSIsContainer -or $item.Name -notmatch '^(cuttlefish(-cli)?\.exe|LICENSE-(Virtual-Cables|PortAudio|ASIO-SDK|usbip-win2)\.txt|UAC2-PREVIEW\.md|cuttlefish-virtual-audio-\d+\.\d+\.\d{4}-x64\.zip)$') {
+        } elseif ($item.PSIsContainer -or $item.Name -notmatch '^(build-manifest\.json|cuttlefish(-cli)?\.exe|LICENSE-(Virtual-Cables|PortAudio|ASIO-SDK|usbip-win2)\.txt|UAC2-PREVIEW\.md|cuttlefish-virtual-audio-\d+\.\d+\.\d{4}-x64\.zip)$') {
             throw "Unexpected file in package directory: $($item.FullName)"
         }
     }
+}
+
+# Source archives can be packaged without Git. Never report them as clean.
+function Get-BuildSource {
+    $unknown = [ordered]@{ commit = $null; dirty = $null }
+    if (!(Get-Command git -CommandType Application -ErrorAction SilentlyContinue)) { return $unknown }
+    try {
+        $prefix = git rev-parse --show-prefix 2>$null
+        if ($LASTEXITCODE -or $prefix) { return $unknown }
+        $commit = git rev-parse --verify HEAD 2>$null
+        if ($LASTEXITCODE) { return $unknown }
+        $changes = git --no-optional-locks status --porcelain=v1 --untracked-files=normal 2>$null
+        if ($LASTEXITCODE) { return $unknown }
+        return [ordered]@{ commit = $commit; dirty = [bool]$changes }
+    } catch { return $unknown }
 }
 
 $previousSetup = $env:CUTTLEFISH_WINDOWS_SETUP
@@ -65,6 +80,7 @@ try {
     $parent = Split-Path -Parent $outputPath
     if (!$parent -or !$outputPath -or $outputPath -eq (Get-Location).Path) { throw 'Choose a dedicated package directory.' }
 
+    $source = Get-BuildSource
     npm.cmd ci --prefix web --no-audit --no-fund
     if ($LASTEXITCODE) { exit $LASTEXITCODE }
     npm.cmd run build --prefix web
@@ -81,10 +97,12 @@ try {
     $audioFeatures = @('windows-legacy-io')
     if ($preview) { $audioFeatures += 'windows-uac2-preview' }
     if ($WithAsio) { $audioFeatures += 'windows-asio' }
-    cargo build --release --locked --no-default-features --features ((@('windows-cli') + $audioFeatures) -join ',')
+    $cliFeatures = @('windows-cli') + $audioFeatures
+    $desktopFeatures = @('windows-desktop') + $audioFeatures
+    cargo build --release --locked --no-default-features --features ($cliFeatures -join ',')
     if ($LASTEXITCODE) { exit $LASTEXITCODE }
     Copy-Item -LiteralPath $desktop -Destination $cli
-    cargo build --release --locked --features ((@('windows-desktop') + $audioFeatures) -join ',')
+    cargo build --release --locked --features ($desktopFeatures -join ',')
     if ($LASTEXITCODE) { exit $LASTEXITCODE }
 
     $version = node build/release-version.mjs $cli
@@ -123,6 +141,33 @@ try {
         Copy-Item -LiteralPath $archive -Destination $output.FullName
     }
     Assert-PackageDirectory $output.FullName
+    $after = Get-BuildSource
+    if ($source.commit -ne $after.commit -or $source.dirty -ne $after.dirty) {
+        throw 'Source commit or dirty status changed during the build. Retry with a stable checkout.'
+    }
+    $hashes = [ordered]@{}
+    foreach ($file in Get-ChildItem -LiteralPath $output.FullName -File -Recurse | Sort-Object FullName) {
+        $relative = $file.FullName.Substring($output.FullName.Length + 1).Replace('\', '/')
+        $hashes[$relative] = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+    }
+    $checks = @('release-version', 'cli-version', 'desktop-and-cli-product-version', 'desktop-and-cli-copy-sha256')
+    if ($preview) { $checks += 'usbip-sha256-authenticode-version-and-copy' }
+    $manifest = [ordered]@{
+        schemaVersion = 1
+        productVersion = $version
+        source = $source
+        backend = if ($preview) { 'uac2-preview' } else { 'portcls' }
+        cargo = [ordered]@{
+            profile = 'release'
+            locked = $true
+            desktop = [ordered]@{ defaultFeatures = $true; features = $desktopFeatures }
+            cli = [ordered]@{ defaultFeatures = $false; features = $cliFeatures }
+        }
+        sha256 = $hashes
+        packagingChecks = $checks
+    }
+    $json = $manifest | ConvertTo-Json -Depth 6
+    [IO.File]::WriteAllText((Join-Path $output.FullName 'build-manifest.json'), $json, [Text.UTF8Encoding]::new($false))
     $backupPath = Join-Path $parent ".cf-previous-$token"
     $hadPrevious = Test-Path -LiteralPath $outputPath
     if ($hadPrevious) {
