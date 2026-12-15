@@ -406,3 +406,68 @@ fn physical_output_demand_tracks_variable_blocks_at_another_rate_and_recovers() 
     assert!(clock.schedule(None, &outputs, now + Duration::from_millis(152)).0.is_none());
     assert!(buf.lock().unwrap().output_wake.is_none());
 }
+
+#[test]
+fn stalled_primary_keeps_an_independent_mix_audible_and_rejoins_without_replay() {
+    const RATE: u32 = 48_000;
+    const N: usize = 240; // 5 ms: the mixer's watchdog tick
+    let slot = |ticket| {
+        let mut slot = input_slot(RATE as f64, 1);
+        slot.ticket = ticket;
+        *slot.rt.as_ref().unwrap().buf.lock().unwrap() = Elastic::new(1, 1.0, RATE as f64);
+        slot
+    };
+    // Two live inputs force the timer fallback, not a capture-paced graph.
+    let sources = [slot(1), slot(2)];
+    let outputs = [slot(3), slot(4)];
+    let graph = Graph {
+        wires: (0..2).map(|device| Wire {
+            from: Source { device: 0, channel: 0 },
+            to: Monitor { device, channel: 0 },
+        }).collect(),
+        source_gain: vec![1.0; 2],
+        monitor_gain: vec![1.0; 2],
+        master: 1.0,
+        out_channels: 2,
+        ..Graph::default()
+    };
+    let mut mixer = Mixer { flow: flow::Flow::at_rate(RATE), ..Default::default() };
+    let (mut output, mut fallback) = (OutputClock::default(), MixClock::default());
+    let start = Instant::now();
+    let primary = &outputs[0].rt.as_ref().unwrap().buf;
+    let peer = &outputs[1].rt.as_ref().unwrap().buf;
+    for tick in 0..300 {
+        let now = start + TICK * tick;
+        let mut input = sources[0].rt.as_ref().unwrap().buf.lock().unwrap();
+        input.observe_callback(N, Side::Source);
+        for _ in 0..N { input.push(&[if tick < 100 { -0.25 } else { 0.5 }]); }
+        drop(input);
+        // Include a second, shorter gap that ends before the loss timeout.
+        if tick % 2 == 0 && !(100..130).contains(&tick) && !(200..206).contains(&tick) {
+            let mut samples = [0.0; 2 * N];
+            primary.lock().unwrap().playback(&mut samples, 2 * N, 1);
+            if tick == 130 { assert!(samples.iter().all(|&v| v == 0.0)); }
+            if tick >= 130 { assert!(samples.iter().all(|&v| v >= -0.01)); }
+            if tick >= 150 { assert!(samples.iter().all(|&v| (v - 0.5).abs() < 0.01)); }
+        }
+        let mut samples = [0.0; N];
+        peer.lock().unwrap().playback(&mut samples, N, 1);
+        if tick >= 80 {
+            // A sign change passes through zero in the resampling kernel.
+            assert!(samples.iter().filter(|&&v| v.abs() > 0.21).count() > N - 8,
+                "peer went quiet at tick {tick}");
+        }
+        let (demand, suspended) = output.schedule(Some(0), &outputs, now);
+        if tick == 100 { assert_eq!(demand.unwrap().0, 2 * N, "cover the missed callback"); }
+        if tick == 101 { assert_eq!(demand.unwrap().0, N, "coast before loss timeout"); }
+        if tick == 110 { assert!(demand.is_none() && suspended == Some(0)); }
+        if tick == 130 { assert!(demand.unwrap().0 <= 2 * N, "no graph-wide prefill burst"); }
+        mixer.output_pace = demand.map(|(_, pace)| pace);
+        mixer.suspended_output = suspended;
+        let (frames, pace) = demand.map(|(frames, _)| (frames, None))
+            .unwrap_or_else(|| fallback.schedule(&sources, now, N));
+        mix(&sources, &outputs, &graph, &mut mixer, frames, 0.005, pace);
+    }
+    assert_eq!(peer.lock().unwrap().dropouts, 0);
+    assert!(output.driving);
+}

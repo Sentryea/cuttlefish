@@ -473,7 +473,7 @@ mod tests {
     #[test]
     fn device_exclusive_profiles_each_own_their_enabled_lifetime() {
         let mut model = model::Model::new();
-        model.bind_device(Some(1));
+        model.add_io(model::DeviceSlot::Output, Some(&model.devices[0].io_uid()), &[]).unwrap();
         model.set_running(true);
         let first = model.id;
         let mut clocks = BTreeMap::new();
@@ -482,7 +482,7 @@ mod tests {
         clocks.get_mut(&first).unwrap().wall_ms = 1;
         clocks.get_mut(&first).unwrap().monotonic = Instant::now() - Duration::from_secs(100);
         assert!(model.add_profile(false));
-        model.bind_device(Some(1));
+        model.add_io(model::DeviceSlot::Output, Some(&model.devices[0].io_uid()), &[]).unwrap();
         model.set_running(true);
         let second = model.id;
         configure_clocks(&mut clocks, &config(&model));

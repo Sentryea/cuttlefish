@@ -37,6 +37,7 @@ struct Block {
 
 enum Processor {
     Dry,
+    Mix(f32),
     Filters(Vec<StageProcessor>),
     Vst3(vst3::Processor),
     Loading(std::sync::mpsc::Receiver<Result<soundrouter_hosted::Processor, String>>),
@@ -51,6 +52,7 @@ impl Processor {
             return Self::Dry;
         }
         match &effect.kind {
+            EffectKind::Mix { volume, muted, .. } => Self::Mix(if *muted { 0.0 } else { *volume }),
             EffectKind::Builtin(stage) => {
                 Self::Filters(vec![StageProcessor::at_rate(stage, effect.channels, rate)])
             }
@@ -98,6 +100,7 @@ impl Processor {
             *self = match rx.try_recv() { Ok(Ok(p))=>Self::Hosted(p), Ok(Err(e))=>Self::Failed(e), Err(Empty)=>return, Err(Disconnected)=>Self::Failed("原生宿主未返回实例。".into()) };
         }
         match self {
+            Self::Mix(gain) => samples.iter_mut().for_each(|sample| *sample *= *gain),
             Self::Loading(_) => unreachable!(),
             Self::Hosted(p) => { if let Err(e)=p.process(samples) { *self=Self::Failed(e); } },
             Self::Filters(filters) => {
@@ -133,7 +136,7 @@ impl Flow {
         self.blocks.iter().filter_map(|block| {
             let effect = block.effect.as_ref()?;
             let (frames, unknown) = match &block.processor {
-                Processor::Dry | Processor::Meter(_) => (Some(0), None),
+                Processor::Dry | Processor::Mix(_) | Processor::Meter(_) => (Some(0), None),
                 Processor::Filters(filters) => {
                     let mut frames = 0;
                     let mut unknown = None;
@@ -305,8 +308,7 @@ impl Flow {
         }
     }
 
-    /// Read a physical or virtual sink. Apply the profile master once, even if
-    /// the sink was wired directly to a source rather than through the bus.
+    /// Each bus applies its own gain at its output, never to unrelated branches.
     pub fn monitor(
         &self,
         graph: &Graph,
@@ -315,7 +317,7 @@ impl Flow {
         width: usize,
         samples: &mut [f32],
     ) {
-        let master = graph.master * graph.monitor_gain.get(index).copied().unwrap_or(0.0);
+        let master = graph.monitor_gain.get(index).copied().unwrap_or(0.0);
         if samples.is_empty() || master == 0.0 {
             return;
         }
@@ -395,7 +397,8 @@ fn signal<'a>(
             if channel >= block.width {
                 return None;
             }
-            Some((block.samples.get(channel..)?, block.width, 1.0))
+            let gain = if block.effect.is_none() { graph.master } else { 1.0 };
+            Some((block.samples.get(channel..)?, block.width, gain))
         }
     }
 }
@@ -405,6 +408,37 @@ mod tests {
     use super::*;
     use crate::profile::Stage;
     use Endpoint::*;
+
+    #[test]
+    fn local_mix_gains_do_not_mute_direct_or_parallel_routes() {
+        let mut graph = Graph {
+            master: 0.5, out_channels: 1, source_gain: vec![1.0], monitor_gain: vec![1.0],
+            effects: vec![Effect { id: 1, channels: 1, bypass: false, kind: EffectKind::Mix {
+                name: "B".into(), channel_names: vec!["B1".into()], volume: 0.25, muted: false,
+            }}],
+            wires: vec![
+                Wire { from: Source { device: 0, channel: 0 }, to: OutputIn { channel: 0 } },
+                Wire { from: Source { device: 0, channel: 0 }, to: EffectIn { id: 1, channel: 0 } },
+                Wire { from: Output { channel: 0 }, to: Monitor { device: 0, channel: 0 } },
+                Wire { from: EffectOut { id: 1, channel: 0 }, to: Monitor { device: 0, channel: 1 } },
+                Wire { from: Source { device: 0, channel: 0 }, to: Monitor { device: 0, channel: 2 } },
+            ], ..Default::default()
+        };
+        let input = Input { samples: &[0.5], stride: 1, widths: &[1], offsets: &[0] };
+        let mut flow = Flow::default();
+        let mut render = |g: &Graph| {
+            flow.prepare(g, 1);
+            flow.render(g, &input, 1);
+            let mut out = [0.; 3];
+            flow.monitor(g, &input, 0, 3, &mut out);
+            out
+        };
+        assert_eq!(render(&graph), [0.25, 0.125, 0.5]);
+        graph.master = 0.;
+        assert_eq!(render(&graph), [0., 0.125, 0.5]);
+        if let EffectKind::Mix { muted, .. } = &mut graph.effects[0].kind { *muted = true; }
+        assert_eq!(render(&graph), [0., 0., 0.5]);
+    }
 
     #[test]
     fn serial_stages_report_fixed_sample_delay_and_do_not_count_echo_tails() {

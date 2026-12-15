@@ -1002,6 +1002,7 @@ struct OutputClock {
     ticket: Option<u64>,
     callbacks: u64,
     last_delivery: Option<Instant>,
+    coasted: usize,
     driving: bool,
 }
 
@@ -1027,13 +1028,19 @@ impl OutputClock {
         if self.callbacks != buf.played {
             self.callbacks = buf.played;
             self.last_delivery = Some(now);
+            self.coasted = 0;
         }
         let Some(last_delivery) = self.last_delivery else { return (None, Some(index)); };
+        let elapsed = now.duration_since(last_delivery).as_secs_f64();
         let timeout = (3.0 * buf.block / buf.writer_rate).max(0.050);
-        if now.duration_since(last_delivery).as_secs_f64() > timeout {
+        if elapsed > timeout {
             if self.driving {
-                // Never replay samples queued before the output stalled.
-                buf.pos = buf.written as f64;
+                // Prime just this sink with silence (including sinc history).
+                // Refilling its entire lead from the graph on reconnection
+                // would drain the live sources and interrupt unrelated sinks.
+                for channel in &mut buf.chans { channel.fill(0.0); }
+                buf.pos = (buf.written as f64 - buf.output_lead()).max(BEHIND as f64);
+                buf.last.fill(0.0);
                 buf.drift = 0.0;
                 buf.jump = false;
                 buf.starved = true;
@@ -1046,7 +1053,31 @@ impl OutputClock {
         buf.drift = 0.0;
         let depth = buf.written as f64 - buf.pos;
         let frames = ((buf.output_lead() - depth).ceil() as usize).min(buf.writer_rate as usize / 4);
-        (Some((frames, OutputPace { index, block: buf.block })), None)
+        let pace = OutputPace { index, block: buf.block };
+        // The loss timeout exceeds peer headroom. After one expected
+        // callback period, advance independent routes on elapsed time.
+        // Count only the new deficit (control wakes can be back-to-back).
+        // Allow at most one callback of extra queue, within the peer reserve.
+        // Its next read repays that advance through ordinary queue demand.
+        // Include the missed period itself: otherwise each outage depletes
+        // the peer by another block before its drift servo can catch up.
+        let due = (elapsed * buf.writer_rate) as usize;
+        let advance = if due < buf.block as usize {
+            0
+        } else if self.coasted == 0 {
+            // A watchdog wake just before a slightly late callback should
+            // feed the master one normal block, not skip it due to jitter.
+            buf.block as usize
+        } else {
+            due.saturating_sub(self.coasted)
+        }.min(buf.writer_rate as usize / 4);
+        if advance > frames {
+            self.coasted += advance;
+            let limit = (buf.output_lead() + buf.block + 1.0).min((CAP - TAPS) as f64);
+            let skip = depth + advance as f64 > limit;
+            return (Some((advance, pace)), skip.then_some(index));
+        }
+        (Some((frames, pace)), None)
     }
 }
 
