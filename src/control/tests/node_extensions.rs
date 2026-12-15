@@ -366,6 +366,7 @@ fn compiled_plugin_streams_effects_and_analyzers_keep_the_editor_meter_identity(
     profile.enabled = true;
     profile.bus_present = true;
     profile.device_id = Some(1);
+    profile.migrate_io(&c.model.devices);
     let bindings = crate::plugins::nodes::bindings(&profile);
     let effect_id = match bindings[2].1 {
         Node::Effect(id) => id,
@@ -405,7 +406,7 @@ fn compiled_plugin_streams_effects_and_analyzers_keep_the_editor_meter_identity(
         audio::Shared {
             scope: 1,
             sources: vec![Default::default(), capture],
-            monitors: vec![Default::default(), playback, bus],
+            monitors: vec![Default::default(), bus, playback],
             effect_levels: vec![
                 (profile.effects[0].id, level(0.125)),
                 (effect_id, level(0.75)),
@@ -437,8 +438,8 @@ fn compiled_plugin_streams_effects_and_analyzers_keep_the_editor_meter_identity(
             .unwrap();
         assert_eq!(meter["levels"][0]["peak"], peak);
     }
-    assert_eq!(reading["streams"][4]["direction"], "virtual");
-    assert_eq!(reading["streams"][4]["state"], "running");
+    assert_eq!(reading["streams"][2]["direction"], "monitor");
+    assert_eq!(reading["streams"][2]["state"], "running");
     assert_eq!(reading["analyzers"][0]["node"], analyzer);
     assert_eq!(reading["analyzers"][0]["reading"]["momentary"], -12.0);
     profile.plugins.remove(2);
@@ -451,7 +452,7 @@ fn compiled_plugin_streams_effects_and_analyzers_keep_the_editor_meter_identity(
     assert_eq!(reading["effect_errors"], json!([]));
     profile.plugins[0].enabled = false;
     let reading = view::telemetry(&profile, &c.model.devices, &snapshot, true);
-    assert_eq!(reading["streams"][2]["state"], "idle");
+    assert_eq!(reading["streams"][3]["state"], "idle");
     assert!(
         reading["node_levels"]
             .as_array()

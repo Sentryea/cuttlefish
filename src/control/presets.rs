@@ -88,6 +88,9 @@ fn create_template(
     apps: &[crate::virtual_audio::Application],
 ) -> Result<(), String> {
     let template = field::<&str>(req, "template")?;
+    if template == "game-voice-isolation" {
+        return game_voice(m, req, apps);
+    }
     m.bus_present = true;
     let mut detector = None;
     if matches!(
@@ -226,4 +229,45 @@ fn create_template(
 fn insert(m: &mut Model, s: Stage) -> Result<u64, String> {
     m.add_effect(EffectKind::Builtin(s), 2, true)
         .ok_or_else(|| "无法创建效果链。".into())
+}
+
+/// Route an actual playback endpoint, not a process loopback (which would also
+/// keep playing through its original destination). Never enable the mix bus.
+fn game_voice(
+    m: &mut Model,
+    req: &Value,
+    apps: &[crate::virtual_audio::Application],
+) -> Result<(), String> {
+    let playback: &str = field(req, "playback")?;
+    let game_mic: &str = field(req, "gameMic")?;
+    let input: &str = field(req, "input")?;
+    let output: &str = field(req, "output")?;
+    if playback == game_mic
+        || ![playback, game_mic].iter().all(|&uid| {
+            m.devices.iter().any(|d| d.enabled && d.io_uid() == uid)
+        })
+    {
+        return Err("请选择两个不同且已启用的虚拟设备。".into());
+    }
+    if [input, output].iter().any(|uid| {
+        uid.starts_with("cuttlefish:") || crate::audio::advanced_windows_device(uid)
+    }) {
+        return Err("请选择固定的系统麦克风和监听设备。".into());
+    }
+
+    for (device, (source, monitor)) in [(playback, output), (input, game_mic)].into_iter().enumerate() {
+        m.add_io(DeviceSlot::Input, Some(source), apps)?;
+        m.add_io(DeviceSlot::Output, Some(monitor), apps)?;
+        let channels = m.sources[device].channels;
+        for channel in 0..m.monitors[device].channels.min(2) {
+            if !m.connect(
+                Endpoint::Source { device, channel: if channels == 1 { 0 } else { channel } },
+                Endpoint::Monitor { device, channel },
+            ) {
+                return Err("无法连接游戏语音支路。".into());
+            }
+        }
+    }
+    m.monitors[0].volume = START_MONITOR_VOLUME;
+    Ok(())
 }

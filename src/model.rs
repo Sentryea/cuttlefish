@@ -13,6 +13,7 @@ pub fn default_rate() -> u32 { 44_100 }
 pub fn valid_rate(rate: u32) -> bool { (44_100..=192_000).contains(&rate) }
 /// Persist linear amplitude for compatibility; the interface displays dB.
 pub fn valid_gain(gain: f32) -> bool { gain.is_finite() && (0.0..=15.848_932).contains(&gain) }
+fn default_bus_name() -> String { "混音总线".into() }
 fn legacy_bus() -> bool { true }
 
 pub const MAX_DEVICES: usize = 16;
@@ -129,10 +130,14 @@ pub struct Profile {
     pub id: u64,
     pub name: String,
     pub enabled: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device_id: Option<u64>,
     #[serde(default = "legacy_bus")]
     pub bus_present: bool,
+    #[serde(default = "default_bus_name")]
+    pub bus_name: String,
+    #[serde(default)]
+    pub local_bus_gain: bool,
     pub volume: f32,
     pub muted: bool,
     pub sources: Vec<Source>,
@@ -198,7 +203,7 @@ impl DerefMut for Model {
 impl Profile {
     fn new(id: u64, name: String) -> Self {
         Self {
-            id, name, sample_rate: default_rate(), output_clock: None, enabled: false, device_id: None, bus_present: false,
+            id, name, sample_rate: default_rate(), output_clock: None, enabled: false, device_id: None, bus_present: false, bus_name: default_bus_name(), local_bus_gain: true,
             volume: 1.0, muted: false, pending: Vec::new(),
             sources: Vec::new(), monitors: Vec::new(), files: BTreeMap::new(), recorders: BTreeMap::new(), network:BTreeMap::new(), out_channels: 2,
             out_names: default_channel_names(2), wires: Vec::new(),
@@ -233,7 +238,7 @@ impl Profile {
             match source.kind {
                 SourceKind::Device => device_target(&source.id),
                 SourceKind::Application => Some(Target::Application(source.id.clone())),
-                SourceKind::PassThru => self.device_id.and_then(bridge),
+                SourceKind::PassThru => None, // legacy input; converted before planning
                 SourceKind::System => Some(Target::System),
                 SourceKind::Network => self.network.get(&source.id).map(|s| Target::Network { id:source.id.clone(),settings:s.clone() }),
                 SourceKind::File => self.files.get(&source.id).map(|file| Target::MediaInput { id: source.id.clone(), file: file.clone() }),
@@ -266,14 +271,7 @@ impl Profile {
             plan.graph.output_clock = plan.outputs.iter().position(|target|
                 matches!(target, Some(Target::Device(device)) if device == uid));
         }
-        if let Some(bridge) = self.device_id.and_then(bridge) {
-            let monitor = plan.outputs.len();
-            plan.outputs.push(Some(bridge));
-            plan.graph.monitor_gain.push(1.0);
-            plan.graph.wires.extend((0..self.out_channels).map(|channel| Wire {
-                from: Endpoint::Output { channel }, to: Endpoint::Monitor { device: monitor, channel },
-            }));
-        }
+        if !self.enabled { plan.graph.monitor_gain.fill(0.0); }
         plan
     }
 
@@ -413,7 +411,7 @@ impl Model {
     /// single channel is the one exception, it is sent to the first two bus
     /// channels, so a mono microphone feeds both sides of a stereo bus.
     pub fn auto_map_source(&mut self, device: usize) {
-        if !self.bus_present { return; }
+        if !self.bus_present || self.effects.iter().any(|e| matches!(e.kind, EffectKind::Mix { .. })) { return; }
         let Some(src) = self.sources.get(device) else { return };
         let count = src.channels.max(1);
         let out = self.out_channels.max(1);
@@ -441,8 +439,9 @@ impl Model {
     /// of the two channel counts. There is no special case for a mono device
     /// on this side.
     pub fn auto_map_monitor(&mut self, device: usize) {
-        if !self.bus_present { return; }
+        if !self.bus_present || self.effects.iter().any(|e| matches!(e.kind, EffectKind::Mix { .. })) { return; }
         let Some(mon) = self.monitors.get(device) else { return };
+        if virtual_io_id(&mon.id).is_some() { return; }
         let count = mon.channels.max(1);
         let out = self.out_channels.max(1);
         for channel in 0..count.min(out) {
@@ -758,24 +757,24 @@ impl Model {
     }
 
     pub fn set_running(&mut self, running: bool) {
-        if let Some(device_id) = self.device_id.filter(|_| running) {
+        if running {
+            let outputs: Vec<_> = self.virtual_outputs().collect();
             for profile in &mut self.profiles {
-                if profile.device_id == Some(device_id) { profile.enabled = false; }
+                if profile.virtual_outputs().any(|id| outputs.contains(&id)) { profile.enabled = false; }
             }
         }
         self.enabled = running;
     }
 
-    pub fn bind_device(&mut self, id: Option<u64>) {
-        if self.device_id == id { return; }
-        if let Some(id) = id {
-            let Some(channels) = self.devices.iter().find(|device| device.id == id).map(|d| d.channels) else { return; };
-            self.set_out_channels(channels);
+    pub fn add_mix(&mut self) -> Option<Node> {
+        if !self.bus_present {
+            self.bus_present = true;
+            return Some(Node::Bus);
         }
-        self.device_id = id;
-        self.selection = None;
-        // Select the endpoint while editing, then start the preset explicitly.
-        self.enabled = false;
+        let name = (2..).map(|n| format!("混音总线 {n}"))
+            .find(|name| name != &self.bus_name && !self.effects.iter().any(|e| e.kind.name() == name))?;
+        let kind = EffectKind::Mix { name, channel_names: default_channel_names(2), volume: 1., muted: false };
+        self.add_effect(kind, 2, false).map(Node::Effect)
     }
 
     pub fn add_device(&mut self) -> Option<u64> {
@@ -799,7 +798,6 @@ impl Model {
         current.name = name.to_owned();
         for profile in &mut self.profiles {
             profile.refresh_virtual_io(current);
-            if profile.device_id == Some(device.id) { profile.set_out_channels(device.channels); }
         }
         self.selection = None;
         Ok(())
@@ -807,10 +805,6 @@ impl Model {
 
     pub fn remove_device(&mut self, id: u64) {
         self.devices.retain(|device| device.id != id);
-        for profile in self.profiles.iter_mut().filter(|p| p.device_id == Some(id)) {
-            profile.device_id = None;
-            profile.enabled = false;
-        }
     }
 
     pub fn add_effect(&mut self, kind: EffectKind, channels: usize, insert_before_bus: bool) -> Option<u64> {
@@ -860,7 +854,9 @@ impl Model {
     }
 
     pub fn remove_bus(&mut self) {
-        self.bind_device(None);
+        self.bus_name = default_bus_name();
+        self.out_channels = 2;
+        self.out_names = default_channel_names(2);
         self.bus_present = false;
         self.volume = 1.0;
         self.muted = false;
@@ -883,6 +879,88 @@ impl Model {
 }
 
 impl Profile {
+    pub fn is_mix(&self, id: u64) -> bool {
+        self.effects.iter().any(|e| e.id == id && matches!(e.kind, EffectKind::Mix { .. }))
+    }
+
+    fn virtual_outputs(&self) -> impl Iterator<Item=u64> + '_ {
+        self.monitors.iter().filter(|m| m.enabled).filter_map(|m| virtual_io_id(&m.id))
+            .chain(self.plugins.iter().filter_map(|p| match p.target {
+                Some(PluginTarget::Virtual { id }) if p.enabled && p.runtime.is_output() => Some(id),
+                _ => None,
+            }))
+    }
+
+    /// Preserve addresses by replacing old inputs in place and appending the
+    /// former hidden sink after all existing monitors. Never auto-map other I/O.
+    pub fn migrate_io(&mut self, devices: &[VirtualDevice]) -> bool {
+        let device = self.device_id.take().and_then(|id| devices.iter().find(|d| d.id == id));
+        let mut changed = !self.local_bus_gain;
+        let (old_gain, old_mute) = (self.volume, self.muted);
+        // Old master applied *after* all processing, even to direct routes.
+        // When a branch bypasses the bus (or has downstream DSP), move the
+        // master to every sink, keeping its former position and mute semantics.
+        if !self.local_bus_gain && self.bus_present && (self.muted || self.volume != 1.0)
+            && self.wires.iter().any(|w| match w.to.node() {
+                Node::Monitor(_) => w.from.node() != Node::Bus,
+                Node::Plugin(id) => w.from.node() != Node::Bus
+                    && self.plugins.iter().any(|p| p.id == id && p.runtime.is_output()),
+                _ => false,
+            })
+        {
+            for monitor in &mut self.monitors {
+                monitor.muted |= self.muted;
+                monitor.volume = (monitor.volume * self.volume).min(15.848_932);
+            }
+            for plugin in self.plugins.iter_mut().filter(|p| p.runtime.is_output()) {
+                plugin.muted |= self.muted;
+                let gain = (plugin.volume * self.volume).min(15.848_932);
+                if let Some(param) = plugin.parameters.iter_mut().find(|p| matches!(
+                    p.binding, profile::PluginParameterBinding::GainDb
+                )) {
+                    // A declared range may be narrower than the old master.
+                    // Never make a quiet route louder just to meet its minimum.
+                    let db = 20.0 * gain.log10();
+                    plugin.muted |= db < param.min;
+                    param.value = db.clamp(param.min, param.max);
+                    plugin.volume = 10.0_f32.powf(param.value / 20.0);
+                } else {
+                    plugin.volume = gain;
+                }
+            }
+            self.volume = 1.0;
+            self.muted = false;
+        }
+        self.local_bus_gain = true;
+        for (i, source) in self.sources.iter_mut().enumerate() {
+            if source.kind != SourceKind::PassThru { continue; }
+            changed = true;
+            source.kind = SourceKind::Device;
+            if let Some(d) = device {
+                source.id = d.io_uid();
+                source.name.clone_from(&d.name);
+                source.format = format_line(d.format.sample_rate, d.channels);
+            } else {
+                source.id = format!("pending-legacy-{i}");
+                source.name = "音频输入".into();
+                source.format.clear();
+                self.pending.push(Node::Source(i));
+            }
+        }
+        let Some(d) = device else { return changed };
+        let index = self.monitors.len();
+        self.monitors.push(Monitor {
+            name: d.name.clone(), id: d.io_uid(), enabled: true, channels: d.channels,
+            muted: old_mute && !self.muted,
+            volume: if self.volume == 1.0 { old_gain } else { 1.0 },
+            options_open: false, format: format_line(d.format.sample_rate, d.channels),
+        });
+        self.wires.extend((0..self.out_channels).map(|channel| Wire {
+            from: Endpoint::Output { channel }, to: Endpoint::Monitor { device: index, channel },
+        }));
+        true
+    }
+
     pub fn check_bus_io(&self) -> Result<(), &'static str> {
         let mut inputs = std::collections::HashSet::new();
         let mut outputs = std::collections::HashSet::new();
@@ -1028,7 +1106,7 @@ fn unique_name(base: String, taken: impl Fn(&str) -> bool) -> String {
     (2..).map(|suffix| format!("{base} ({suffix})")).find(|name| !taken(name)).unwrap()
 }
 
-fn default_channel_names(channels: usize) -> Vec<String> {
+pub(crate) fn default_channel_names(channels: usize) -> Vec<String> {
     (0..channels).map(|i| match (channels, i) {
         (1, _) => "Channel 1 (Mono)".to_owned(),
         (_, 0) => "Channel 1 (L)".to_owned(),

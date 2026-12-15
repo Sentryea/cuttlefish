@@ -39,7 +39,7 @@ fn backed_up(path: &Path) -> Boards {
 
 fn rich_boards(dir: &Sandbox, running: bool) -> Boards {
     let mut model = Model::new();
-    model.bind_device(Some(1));
+    model.bus_present = true;
     model.add_source(
         &audio::DeviceInfo {
             id: "cuttlefish.test.backup-missing-input".into(),
@@ -105,7 +105,6 @@ fn rich_boards(dir: &Sandbox, running: bool) -> Boards {
     preset.enabled = false;
     preset.device_id = None;
     assert!(model.add_profile(true));
-    model.bind_device(None);
     for profile in &mut model.profiles {
         profile.enabled = running;
     }
@@ -312,13 +311,14 @@ fn backup_legacy_ron_restore_keeps_the_old_endpoint_identity() {
     let preview = inspect(&mut c, &incoming);
     assert!(preview["created_at"].is_null());
     assert!(preview["product_version"].is_null());
-    assert_eq!(preview["profiles"], json!([{"name":"Legacy","nodes":1}]));
+    assert_eq!(preview["profiles"], json!([{"name":"Legacy","nodes":2}]));
     assert_eq!(preview["devices"], 1);
     let revision = c.saved.revision();
     let restored = restore(&mut c, &preview["token"]).unwrap();
     assert_eq!(restored["revision"], revision + 1);
     assert_eq!(c.model.id, 7);
-    assert_eq!(c.model.device_id, Some(7));
+    assert_eq!(c.model.device_id, None);
+    assert_eq!(c.model.monitors[0].id, c.model.devices[0].io_uid());
     assert_eq!(c.model.devices[0].id, 7);
     assert_eq!(c.model.devices[0].io_uid(), "cuttlefish:virtual:7");
     assert!(!c.model.enabled);

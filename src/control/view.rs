@@ -22,6 +22,7 @@ fn node_id(p: &Profile, node: Node) -> String {
     // actual identities so removing tile 0 does not rename all the other tiles.
     let (id, duplicate) = match node {
         Node::Bus => return "bus".into(),
+        Node::Effect(id) if p.is_mix(id) => return format!("bus:{id}"),
         Node::Effect(id) => return format!("effect:{id}"),
         Node::Plugin(id) => return format!("plugin:{id}"),
         Node::Source(i) => {
@@ -101,7 +102,7 @@ pub(super) fn profile(p: &Profile) -> Value {
     };
     let mut nodes = Vec::new();
     if p.bus_present {
-        nodes.push(json!({"id":"bus","kind":"bus","name":"主输出","channels":p.out_channels,"channel_names":p.out_names,
+        nodes.push(json!({"id":"bus","kind":"bus","name":p.bus_name,"channels":p.out_channels,"channel_names":p.out_names,
             "muted":p.muted,"volume":p.volume,"position":pos(Node::Bus)}));
     }
     nodes.extend(p.sources.iter().enumerate().map(|(i,s)| {
@@ -129,6 +130,11 @@ pub(super) fn profile(p: &Profile) -> Value {
         node
     }));
     nodes.extend(p.effects.iter().map(|e| {
+        if let crate::profile::EffectKind::Mix { name, channel_names, volume, muted } = &e.kind {
+            let node = Node::Effect(e.id);
+            return json!({"id":node_id(p,node),"kind":"bus","name":name,"channels":e.channels,
+                "channel_names":channel_names,"volume":volume,"muted":muted,"position":pos(node)});
+        }
         let (kind,id,stages) = library::describe(&e.kind);
         let mut node = json!({"id":node_id(p,Node::Effect(e.id)),"kind":"effect","effect_kind":kind,"plugin_id":id,"name":e.kind.name(),
             "channels":e.channels,"bypass":e.bypass,"stages":stages,"position":pos(Node::Effect(e.id))});
@@ -181,7 +187,6 @@ pub(super) fn telemetry(
         .get(&p.id)
         .filter(|s| p.enabled && s.scope == p.id)
         .unwrap_or(&idle);
-    let device = devices.iter().find(|d| Some(d.id) == p.device_id);
     let bridge = |target: &Option<Target>, expected: Option<u64>| {
         let Some(Target::Virtual { id, channels, format }) = target else { return false };
         Some(*id) == expected && devices.iter().any(|d| d.id == *id && d.enabled && d.channels == *channels && d.format == *format)
@@ -267,18 +272,6 @@ pub(super) fn telemetry(
     }
     let bus_width = if p.bus_present { p.out_channels } else { 0 };
     if p.bus_present { levels(Node::Bus, &audio.bus, bus_width); }
-    if let Some(d) = device {
-        streams.push(stream(
-            audio
-                .monitors
-                .get(p.monitors.len() + p.plugins.iter().filter(|p| p.runtime.is_output()).count())
-                .filter(|x| bridge(&x.target, p.device_id)),
-            None,
-            &d.name,
-            "virtual",
-            None,
-        ));
-    }
     let report = &audio.telemetry;
     let channels: Vec<_> = report
         .channels

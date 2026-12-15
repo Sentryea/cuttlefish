@@ -618,6 +618,8 @@ impl Stage {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum EffectKind {
+    /// Additional buses participate in the same topological sort as processors.
+    Mix { name: String, channel_names: Vec<String>, volume: f32, muted: bool },
     Builtin(Stage),
     Analyzer(crate::analysis::Kind),
     Vst3 {
@@ -637,6 +639,7 @@ pub enum EffectKind {
 impl EffectKind {
     pub fn name(&self) -> &str {
         match self {
+            Self::Mix { name, .. } => name,
             Self::Builtin(filter) => filter.name(),
             Self::Analyzer(kind) => kind.name(),
             Self::Vst3 { name, .. } | Self::Hosted { name, .. } | Self::Extension { name, .. } => name,
@@ -648,6 +651,11 @@ impl EffectKind {
             return false;
         }
         match self {
+            Self::Mix { name, channel_names, volume, .. } => {
+                crate::model::checked_name(name).is_ok() && crate::model::valid_gain(*volume)
+                    && channel_names.len() == channels
+                    && channel_names.iter().all(|s| s.chars().count() <= 64 && !s.chars().any(char::is_control))
+            }
             Self::Builtin(stage) => stage.valid(),
             Self::Analyzer(_) => true,
             Self::Vst3 { name, state, .. } => channels <= 2 && !name.trim().is_empty() && state.validate().is_ok(),

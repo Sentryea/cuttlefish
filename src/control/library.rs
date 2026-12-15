@@ -116,6 +116,7 @@ pub(super) fn describe(kind: &EffectKind) -> (&'static str, String, &[Stage]) {
             .into(),
             std::slice::from_ref(stage),
         ),
+        EffectKind::Mix { .. } => ("bus", "bus".into(), &[]),
         EffectKind::Extension { id, stages, .. } => {
             ("extension", format!("extension:{id}"), stages)
         }

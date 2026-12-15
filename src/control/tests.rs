@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 
 mod backup;
 mod canvas;
+mod game_voice;
 mod node_extensions;
 
 struct Sandbox(PathBuf);
@@ -108,7 +109,7 @@ fn preview_first_launch_and_v1_migration_have_separate_write_contracts() {
     fs::write(&path, v1).unwrap();
     let mut preview = Controller::preview(&path).unwrap();
     assert_eq!(
-        preview.request(json!({"op":"status"})).unwrap()["profiles"][0]["device_id"],
+        node(&preview.request(json!({"op":"status"})).unwrap()["profiles"][0], "monitor")["virtual_device_id"],
         7
     );
     assert_eq!(fs::read_to_string(&path).unwrap(), v1);
@@ -137,7 +138,9 @@ fn preview_first_launch_and_v1_migration_have_separate_write_contracts() {
 fn clients_edit_by_id_and_share_a_revision_and_running_slot() {
     let dir = Sandbox::new();
     let mut c = dir.engine(false);
-    edit(&mut c, json!({"op":"profile.bind","id":1,"device_id":1})).unwrap();
+    edit(&mut c, json!({"op":"bus.add","id":1})).unwrap();
+    let uid = c.model.devices[0].io_uid();
+    edit(&mut c, json!({"op":"monitor.add","id":1,"uid":uid})).unwrap();
     let a = c.request(json!({"op":"status"})).unwrap();
     let b = c.request(json!({"op":"sync","profile_id":1})).unwrap();
     assert_eq!(a, b["state"]);
@@ -173,19 +176,22 @@ fn clients_edit_by_id_and_share_a_revision_and_running_slot() {
     assert!(sync["state"].is_null());
     assert_eq!(sync["telemetry"]["profile_id"], 1);
     assert!(c.request(json!({"op":"sync","profile_id":999})).is_err());
-    assert!(edit(&mut c, json!({"op":"bus.resize","id":id,"channels":3})).is_err());
+    edit(&mut c, json!({"op":"bus.resize","id":id,"channels":3})).unwrap();
     let s = edit(&mut c,json!({"op":"device.update","id":1,"patch":{"channels":4,"format":{"sample_rate":96_000,"buffer_frames":256}}})).unwrap();
     assert!(s["profiles"]
         .as_array()
         .unwrap()
         .iter()
-        .all(|p| node(p, "bus")["channels"] == 4));
+        .all(|p| node(p, "monitor")["channels"] == 4));
+    assert_eq!(node(&s["profiles"][1], "bus")["channels"], 3);
     let s = edit(&mut c, json!({"op":"device.delete","id":1})).unwrap();
     assert!(s["profiles"]
         .as_array()
         .unwrap()
         .iter()
-        .all(|p| p["device_id"].is_null() && p["enabled"] == false));
+        .all(|p| p["device_id"].is_null()));
+    assert_eq!(s["profiles"][0]["enabled"], true);
+    assert_eq!(s["profiles"][1]["enabled"], false);
     let s = edit(&mut c, json!({"op":"profile.delete","id":1})).unwrap();
     assert_eq!(s["active_id"], id);
     assert!(edit(&mut c, json!({"op":"profile.delete","id":id})).is_err());
@@ -298,7 +304,6 @@ fn reusable_patches_and_templates_do_not_own_endpoints_or_transport() {
         2
     );
     let id = voice["id"].clone();
-    edit(&mut c, json!({"op":"profile.bind","id":id,"device_id":1})).unwrap();
     edit(&mut c, json!({"op":"preset.save","id":id,"name":"主播"})).unwrap();
     drop(c);
     let mut c = Controller::open(&dir.file(), false).unwrap();

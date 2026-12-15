@@ -255,6 +255,7 @@ impl Backups {
         boards.clone().apply(&mut model);
         let mut normalized = Boards::from_model_with_revision(&model, boards.revision());
         normalized.presets = boards.presets;
+        for preset in &mut normalized.presets { preset.migrate_io(&model.devices); }
         normalized.effect_presets = boards.effect_presets;
         normalized.validate()?;
         let token = next_token()?;

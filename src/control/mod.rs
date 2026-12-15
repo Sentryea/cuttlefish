@@ -26,6 +26,9 @@ type LegacyInventory = (Vec<audio::DeviceInfo>, Vec<audio::DeviceInfo>);
 pub struct Controller {
     model: Model,
     saved: Boards,
+    // V2 migration is in-memory until a real save. Keep the unmodified disk
+    // value for optimistic concurrency and the byte-for-byte rollback copy.
+    pending_v2: Option<Boards>,
     path: PathBuf,
     publish: bool,
     preview: bool,
@@ -58,10 +61,12 @@ impl Controller {
         Self::refresh_devices(&mut model.available_sources, true);
         Self::refresh_devices(&mut model.available_monitors, false);
         let mut revision = original.as_ref().map_or(0, Boards::revision);
-        let needs_schema_save = original.as_ref().is_none_or(|boards| boards.clone().apply(&mut model));
+        let mut needs_schema_save = original.as_ref().is_none_or(|boards| boards.clone().apply(&mut model));
         let mut presets = original.as_ref().map_or_else(Vec::new, |boards| boards.presets.clone());
+        for preset in &mut presets { needs_schema_save |= preset.migrate_io(&model.devices); }
         let upgraded_apps = !preview && upgrade_applications(&mut model, &mut presets);
-        let needs_save = !preview && (needs_schema_save || upgraded_apps);
+        let needs_save = !preview && (original.as_ref().is_none_or(Boards::is_v1) || upgraded_apps);
+        let pending_v2 = (!preview && !needs_save && needs_schema_save).then(|| original.clone()).flatten();
         if needs_save {
             revision = next_revision(revision)?;
         }
@@ -70,13 +75,12 @@ impl Controller {
         if let Some(existing) = &original {
             saved.effect_presets.clone_from(&existing.effect_presets);
         }
+        if pending_v2.is_some() { saved.validate()?; }
         if needs_save {
-            if upgraded_apps {
-                saved.validate()?;
-            }
+            saved.validate()?;
             let _guard = write_guard(path, original.as_ref())?;
-            if needs_schema_save && original.is_some() {
-                config::backup_legacy(path)
+            if let Some(previous) = original.as_ref().filter(|_| needs_schema_save) {
+                config::backup_legacy(path, previous)
                     .map_err(|e| format!("无法备份旧存档 {}：{e}", path.display()))?;
             }
             save(path, &saved)?;
@@ -94,6 +98,7 @@ impl Controller {
             path: path.into(),
             model,
             saved,
+            pending_v2,
             publish,
             preview,
             runtime,
@@ -298,13 +303,19 @@ impl Controller {
         boards.effect_presets = effect_presets;
         boards.validate()?;
         let changed = boards != self.saved;
+        if quit && !changed && self.pending_v2.is_some() {
+            // A stopped, untouched legacy store can be closed without conversion.
+            drop(self.runtime.take());
+            return Ok(self.status());
+        }
         if changed || quit {
-            let _guard = write_guard(&self.path, Some(&self.saved))?;
+            let _guard = self.guard_save()?;
             boards.set_revision(next_revision(revision)?);
             if changed {
                 self.backups.automatic(&self.saved);
             }
             save(&self.path, &boards)?;
+            self.pending_v2 = None;
             self.history.committed(op, &self.model, &next);
             let rescan = self.model.plugin_paths != next.plugin_paths;
             self.model = next;
@@ -322,6 +333,15 @@ impl Controller {
         Ok(self.status())
     }
 
+    fn guard_save(&self) -> Result<WriteGuard, String> {
+        let guard = write_guard(&self.path, Some(self.pending_v2.as_ref().unwrap_or(&self.saved)))?;
+        if let Some(previous) = &self.pending_v2 {
+            config::backup_legacy(&self.path, previous)
+                .map_err(|e| format!("无法备份旧存档 {}：{e}", self.path.display()))?;
+        }
+        Ok(guard)
+    }
+
     fn restore_backup(&mut self, request: &Value) -> Result<Value, String> {
         let expected: u64 = field(request, "expected_revision")?;
         let revision = self.saved.revision();
@@ -337,10 +357,11 @@ impl Controller {
         let mut next = self.model.clone();
         boards.clone().apply(&mut next);
         next.selection = None;
-        let _guard = write_guard(&self.path, Some(&self.saved))?;
+        let _guard = self.guard_save()?;
         let safety = self.backups.create(&self.saved, backup::Kind::Safety)?;
         self.backups.automatic(&self.saved);
         save(&self.path, &boards)?;
+        self.pending_v2 = None;
         self.model = next;
         self.saved = boards;
         self.history = history::History::default();

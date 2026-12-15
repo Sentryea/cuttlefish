@@ -69,6 +69,8 @@ impl Boards {
         }
     }
 
+    pub(crate) fn is_v1(&self) -> bool { self.version == 1 }
+
     pub fn revision(&self) -> u64 {
         self.revision
     }
@@ -96,6 +98,10 @@ impl Boards {
                 })
                 .collect();
         }
+        let mut migrated = legacy;
+        for profile in &mut self.profiles {
+            migrated |= profile.migrate_io(&self.virtual_devices);
+        }
         model.active = self
             .profiles
             .iter()
@@ -105,7 +111,7 @@ impl Boards {
         model.devices = self.virtual_devices;
         model.plugin_paths = self.plugin_paths;
         model.next_id = self.next_id;
-        legacy
+        migrated
     }
 
     pub fn load(path: &Path) -> Result<Option<Self>, String> {
@@ -232,6 +238,7 @@ fn valid_graph(profile: &Profile) -> bool {
     model::valid_rate(profile.sample_rate) && profile.valid_media() && profile.check_bus_io().is_ok()
         && (profile.bus_present || profile.device_id.is_none())
         && profile.pending.iter().all(|&node| profile.device_slot(node).is_some() && pending.insert(node))
+        && model::checked_name(&profile.bus_name).is_ok()
         && gain(profile.volume)
         && (1..=MAX_CHANNELS).contains(&profile.out_channels)
         && profile.out_names.len() == profile.out_channels
@@ -247,7 +254,8 @@ fn valid_graph(profile: &Profile) -> bool {
             .all(|monitor| monitor.channels > 0 && gain(monitor.volume))
         && profile.effects.len() <= MAX_EFFECTS
         && profile.effects.iter().all(|effect| {
-            effect.id != 0 && effects.insert(effect.id) && effect.kind.valid_width(effect.channels)
+            (!effect.bypass || !matches!(effect.kind, profile::EffectKind::Mix { .. }))
+                && effect.id != 0 && effects.insert(effect.id) && effect.kind.valid_width(effect.channels)
         })
         && profile.plugins.len() <= profile::MAX_NODE_PLUGINS
         && profile.plugins.iter().all(|plugin| plugin.valid() && plugins.insert(plugin.id))
@@ -268,13 +276,14 @@ fn valid_graph(profile: &Profile) -> bool {
         && profile::execution_order_with_plugins(&profile.effects, &profile.plugins, &profile.wires).is_some()
 }
 
-pub fn backup_legacy(path: &Path) -> io::Result<PathBuf> {
+pub fn backup_legacy(path: &Path, original: &Boards) -> io::Result<PathBuf> {
+    let version = original.version;
     let bytes = std::fs::read(path)?;
     for index in 0.. {
         let suffix = if index == 0 {
-            "v1.ron".to_owned()
+            format!("v{version}.ron")
         } else {
-            format!("v1.{index}.ron")
+            format!("v{version}.{index}.ron")
         };
         let backup = path.with_extension(suffix);
         let mut file = match std::fs::OpenOptions::new()
@@ -330,7 +339,8 @@ mod tests {
         assert!(Boards::parse(legacy).unwrap().apply(&mut model));
         assert_eq!(model.devices[0].id, 7);
         assert_eq!(model.devices[0].format, Format::default());
-        assert_eq!(model.device_id, Some(7));
+        assert_eq!(model.device_id, None);
+        assert_eq!(model.monitors[0].id, model.devices[0].io_uid());
         assert_eq!(model.out_names, ["Voice"]);
         assert!(model.add_profile(true));
         model.rename_profile("清理人声").unwrap();
@@ -340,7 +350,7 @@ mod tests {
         model.set_position(Node::Effect(effect), 235.0, 46.0);
         model.set_running(true);
         assert!(!model.profiles[0].enabled);
-        assert_eq!(model.wires.len(), 2);
+        assert_eq!(model.wires.len(), 3);
         let path =
             std::env::temp_dir().join(format!("soundrouter-profiles-{}.ron", std::process::id()));
         Boards::from_model(&model).save(&path).unwrap();
@@ -351,6 +361,6 @@ mod tests {
         assert_eq!(reopened.name, "清理人声");
         assert_eq!(reopened.devices, model.devices);
         reopened.select_profile(0);
-        assert_eq!((reopened.id, reopened.wires.len()), (7, 1));
+        assert_eq!((reopened.id, reopened.wires.len()), (7, 2));
     }
 }

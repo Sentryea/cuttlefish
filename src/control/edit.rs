@@ -114,53 +114,18 @@ pub(super) fn apply(
                 model.output_clock = uid;
             }
         }
-        "profile.bind" => {
-            let id: Option<u64> = field(req, "device_id")?;
-            if id.is_some_and(|id| !model.devices.iter().any(|d| d.id == id)) {
-                return Err("虚拟设备不存在。".into());
-            }
-            if id.is_some() && !model.bus_present { added = Some(Node::Bus); }
-            model.bind_device(id);
-        }
+        "profile.bind" => return Err("方案端点绑定已移除，请添加虚拟设备输出节点并接线。".into()),
         "canvas.reset" => model.placements.clear(),
         "bus.add" => {
-            if model.bus_present { return Err("此方案已有输出总线。".into()); }
-            model.bus_present = true;
-            added = Some(Node::Bus);
+            added = Some(model.add_mix().ok_or("总线和效果节点数量已达上限。")?);
         }
-        "bus.resize" | "bus.channel.remove" => {
-            if model.device_id.is_some() {
-                return Err("请在绑定的虚拟设备上调整通道数。".into());
-            }
-            if op == "bus.resize" {
-                let width = field(req, "channels")?;
-                if !(1..=MAX_CHANNELS).contains(&width) {
-                    return Err("总线通道数必须在 1–32 之间。".into());
-                }
-                model.set_out_channels(width);
-            } else {
-                let channel = field(req, "channel")?;
-                if channel >= model.out_channels || model.out_channels == 1 {
-                    return Err("不能移除此通道。".into());
-                }
-                model.ensure_routed_bus();
-                model.remove_channel(channel);
-            }
-        }
-        "bus.channel.rename" => {
-            let channel: usize = field(req, "channel")?;
-            let name: &str = field(req, "name")?;
-            if name.chars().count() > 64 || name.chars().any(char::is_control) {
-                return Err("通道名称最多 64 个字符，不能含有控制字符。".into());
-            }
-            model.ensure_routed_bus();
-            *model.out_names.get_mut(channel).ok_or("通道不存在。")? = name.into();
+        "bus.resize" | "bus.channel.remove" | "bus.channel.rename" => {
+            edit_bus(model, op, req)?;
         }
         "source.add" => {
             let index = model.sources.len();
             let inserted = match field::<&str>(req, "source_kind")? {
-                "passthru" if model.device_id.is_some() => model.add_passthru(),
-                "passthru" => return Err("先为方案绑定虚拟设备，再添加 Pass-Thru。".into()),
+                "passthru" => return Err("请直接添加虚拟设备输入节点。".into()),
                 "system" if crate::virtual_audio::system_capture_available() => model.add_system(),
                 "system" => return Err("当前系统没有可用的混音捕获端点。".into()),
                 "file" => {
@@ -313,6 +278,7 @@ pub(super) fn apply(
             let output = resolve_node(model, output)?;
             let outputs = match output {
                 Node::Bus if model.bus_present => model.out_channels,
+                Node::Effect(id) if model.is_mix(id) => model.effects.iter().find(|e| e.id == id).unwrap().channels,
                 Node::Monitor(index) => model.monitors[index].channels,
                 Node::Plugin(id) => model.plugins.iter().find(|plugin| plugin.id == id && matches!(plugin.runtime, PluginRuntime::DeviceOutput | PluginRuntime::NetworkSend))
                     .map_or(0, |plugin| plugin.input_channels),
@@ -323,6 +289,7 @@ pub(super) fn apply(
                 let from = Endpoint::Source { device: source, channel };
                 let to = match output {
                     Node::Bus => Endpoint::OutputIn { channel },
+                    Node::Effect(id) => Endpoint::EffectIn { id, channel },
                     Node::Monitor(device) => Endpoint::Monitor { device, channel },
                     Node::Plugin(id) => Endpoint::PluginIn { id, channel },
                     _ => unreachable!(),
@@ -374,6 +341,56 @@ pub(super) fn apply(
     Ok(())
 }
 
+fn edit_bus(model: &mut Model, op: &str, req: &Value) -> Result<(), String> {
+    // Old CLI clients address the original bus by omitting the node.
+    let key = optional::<&str>(req, "node")?;
+    if key.is_none() && !model.bus_present { model.ensure_routed_bus(); }
+    let node = resolve_node(model, key.unwrap_or("bus"))?;
+    let profile = &mut **model;
+    let (width, names) = match node {
+        Node::Bus => (&mut profile.out_channels, &mut profile.out_names),
+        Node::Effect(id) => {
+            let e = profile.effects.iter_mut().find(|e| e.id == id).unwrap();
+            let EffectKind::Mix { channel_names, .. } = &mut e.kind else { return Err("请选择混音总线。".into()) };
+            (&mut e.channels, channel_names)
+        }
+        _ => return Err("请选择混音总线。".into()),
+    };
+    if op == "bus.channel.rename" {
+        let channel: usize = field(req, "channel")?;
+        let name: &str = field(req, "name")?;
+        if name.chars().count() > 64 || name.chars().any(char::is_control) {
+            return Err("通道名称最多 64 个字符，不能含有控制字符。".into());
+        }
+        *names.get_mut(channel).ok_or("通道不存在。")? = name.into();
+    } else if op == "bus.resize" {
+        let count: usize = field(req, "channels")?;
+        if !(1..=MAX_CHANNELS).contains(&count) { return Err("总线通道数必须在 1–32 之间。".into()); }
+        names.truncate(count);
+        names.extend(crate::model::default_channel_names(count).into_iter().skip(*width));
+        *width = count;
+        profile.trim_node_wires(node, count);
+    } else {
+        let channel: usize = field(req, "channel")?;
+        if channel >= *width || *width == 1 { return Err("不能移除此通道。".into()); }
+        names.remove(channel);
+        *width -= 1;
+        let shift = |end: &mut Endpoint| {
+            if end.node() != node { return true; }
+            let slot = match end {
+                Endpoint::OutputIn { channel } | Endpoint::Output { channel }
+                | Endpoint::EffectIn { channel, .. } | Endpoint::EffectOut { channel, .. } => channel,
+                _ => unreachable!(),
+            };
+            if *slot == channel { return false; }
+            *slot -= usize::from(*slot > channel);
+            true
+        };
+        profile.wires.retain_mut(|w| shift(&mut w.from) && shift(&mut w.to));
+    }
+    Ok(())
+}
+
 fn place(model: &mut Model, node: Node, position: &Value) -> Result<(), String> {
     let (x, y): (f32, f32) = (field(position, "x")?, field(position, "y")?);
     if !x.is_finite() || !y.is_finite() { return Err("节点位置必须是有限坐标。".into()); }
@@ -384,6 +401,7 @@ fn place(model: &mut Model, node: Node, position: &Value) -> Result<(), String> 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct NodePatch {
+    name: Option<String>,
     volume: Option<f32>,
     muted: Option<bool>,
     enabled: Option<bool>,
@@ -393,12 +411,33 @@ struct NodePatch {
 
 fn update_node(model: &mut Model, node: Node, patch: NodePatch) -> Result<(), String> {
     let NodePatch {
+        name,
         volume,
         muted,
         enabled,
         bypass,
         stages,
     } = patch;
+    let profile = &mut **model;
+    let bus = match node {
+        Node::Bus => Some((&mut profile.bus_name, &mut profile.volume, &mut profile.muted)),
+        Node::Effect(id) => match &mut profile.effects.iter_mut().find(|e| e.id == id).unwrap().kind {
+            EffectKind::Mix { name, volume, muted, .. } => Some((name, volume, muted)),
+            _ => None,
+        },
+        _ => None,
+    };
+    if let Some((label, gain, mute)) = bus {
+        if enabled.is_some() || bypass.is_some() || stages.is_some() { return Err("混音总线只接受名称、增益和静音。".into()); }
+        if let Some(value) = name { *label = crate::model::checked_name(&value)?.to_owned(); }
+        if let Some(value) = volume {
+            if !crate::model::valid_gain(value) { return Err("节点增益须在静音到 +24 dB 之间。".into()); }
+            *gain = value;
+        }
+        if let Some(value) = muted { *mute = value; }
+        return Ok(());
+    }
+    if name.is_some() { return Err("仅混音总线支持此重命名操作。".into()); }
     if let Node::Plugin(id) = node {
         let plugin = model.plugins.iter_mut().find(|p| p.id == id).unwrap();
         if plugin.runtime.is_processor() {

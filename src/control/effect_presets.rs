@@ -16,7 +16,7 @@ const MAX_PRESETS: usize = 256;
 pub fn valid(all: &[EffectPreset]) -> bool {
     let mut names = HashSet::new();
     all.len() <= MAX_PRESETS && all.iter().all(|p| checked_name(&p.name).is_ok() && p.kind.valid_width(2)
-        && !matches!(p.kind, EffectKind::Analyzer(_)) && names.insert((library::describe(&p.kind).1, &p.name)))
+        && !matches!(p.kind, EffectKind::Analyzer(_) | EffectKind::Mix { .. }) && names.insert((library::describe(&p.kind).1, &p.name)))
 }
 pub fn list(all: &[EffectPreset]) -> Value {
     Value::Array(all.iter().map(|p| serde_json::json!({"plugin_id":library::describe(&p.kind).1,"name":p.name})).collect())
@@ -25,6 +25,7 @@ pub(super) fn edit(all: &mut Vec<EffectPreset>, model: &mut Model, op: &str, req
     let id: u64 = field(req, "id")?;
     let profile = model.profiles.iter_mut().find(|p| p.id == id).ok_or("方案不存在。")?;
     let e = effect(profile, req)?;
+    if matches!(e.kind, EffectKind::Mix { .. }) { return Err("混音总线不是效果节点。".into()); }
     let (target, class) = (e.id, library::describe(&e.kind).1);
     if matches!(e.kind, EffectKind::Analyzer(_)) { return Err("分析表没有可保存的效果参数。".into()); }
     let kind = if op == "effect.preset.factory" {
