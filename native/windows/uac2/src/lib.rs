@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+pub use audio::{BridgeStats, DirectionStats};
 use protocol::*;
 pub use uac2::{ChannelLayout, Endpoint, SAMPLE_RATE};
 

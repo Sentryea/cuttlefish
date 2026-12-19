@@ -19,6 +19,7 @@ struct Transfer {
     packets: Vec<IsoPacket>,
     data: Vec<u8>,
     end_frame: u64,
+    generation: Option<u64>,
 }
 
 struct Session {
@@ -108,17 +109,24 @@ impl Session {
             .div_ceil(device.layout().packets_per_bus_frame());
         transfer.end_frame = start + u64::from(bus_frames);
         self.next[ep] = transfer.end_frame;
+        if transfer.packets.iter().any(|packet| packet.length != 0) {
+            transfer.generation = device.submit_transfer(req.basic.direction == DIRECTION_IN);
+        }
         self.pending.push(transfer);
         Ok(())
     }
 
-    fn unlink(&mut self, basic: &BasicHeader, target: u32) -> io::Result<()> {
+    fn unlink(&mut self, basic: &BasicHeader, target: u32, device: &Endpoint) -> io::Result<()> {
         let status = if let Some(index) = self
             .pending
             .iter()
             .position(|p| p.request.basic.sequence == target)
         {
-            let endpoint = self.pending.remove(index).request.basic.endpoint;
+            let transfer = self.pending.remove(index);
+            let endpoint = transfer.request.basic.endpoint;
+            if let Some(generation) = transfer.generation {
+                device.cancel_transfer(transfer.request.basic.direction == DIRECTION_IN, generation);
+            }
             if !self
                 .pending
                 .iter()
@@ -139,17 +147,15 @@ impl Session {
         let capture = transfer.request.basic.direction == DIRECTION_IN;
         let mut length = 0;
         for packet in &mut transfer.packets {
-            let count = packet.length as usize;
-            if capture {
-                transfer.data.resize(length + count, 0);
-                device.read_capture(&mut transfer.data[length..]);
-            } else {
-                let offset = packet.offset as usize;
-                device.write_playback(&transfer.data[offset..offset + count]);
-            }
             packet.actual_length = packet.length;
             packet.status = STATUS_OK;
-            length += count;
+            length += packet.length as usize;
+        }
+        if capture {
+            transfer.data.resize(length, 0);
+        }
+        if let Some(generation) = transfer.generation {
+            device.complete_transfer(capture, generation, &mut transfer.data, &transfer.packets);
         }
         let payload = if capture {
             transfer.data.as_slice()
@@ -206,6 +212,7 @@ fn receive(
         packets,
         data,
         end_frame: 0,
+        generation: None,
     })
 }
 
@@ -304,7 +311,7 @@ pub(crate) fn run(stream: TcpStream, device: Arc<Endpoint>) -> io::Result<()> {
                 CMD_UNLINK => {
                     let body = reader.read_fixed(UNLINK_BODY_SIZE)?;
                     let target = u32::from_be_bytes(body[..4].try_into().unwrap());
-                    session.lock().unwrap().unlink(&basic, target)?;
+                    session.lock().unwrap().unlink(&basic, target, &device)?;
                 }
                 _ => return Err(invalid("unsupported USB/IP command")),
             }

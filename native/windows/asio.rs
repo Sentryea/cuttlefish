@@ -5,6 +5,7 @@ use serde::Serialize;
 use std::collections::BTreeMap;
 use std::ffi::{c_char, CString};
 use std::sync::{mpsc, Arc, Mutex, Weak};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 #[derive(Serialize)]
@@ -26,7 +27,7 @@ pub(crate) fn drivers() -> Vec<Driver> {
 struct Active {
     id: DeviceId,
     device: Device,
-    lease: Weak<()>,
+    lease: Weak<AtomicBool>,
 }
 
 static ACTIVE: Mutex<Option<Active>> = Mutex::new(None);
@@ -100,17 +101,21 @@ impl StreamErrors {
     }
 }
 
-pub(crate) fn with_device<T>(id: &DeviceId, use_device: impl FnOnce(&Device, Arc<()>) -> Result<T, String>) -> Result<T, String> {
+pub(crate) fn with_device<T>(id: &DeviceId, use_device: impl FnOnce(&Device, Arc<AtomicBool>) -> Result<T, String>) -> Result<T, String> {
     let mut active = ACTIVE.lock().map_err(|_| "ASIO 驱动状态不可用。")?;
     if let Some((current, lease)) = active.as_ref().and_then(|current| Some((current, current.lease.upgrade()?))) {
         if &current.id != id {
             return Err("请先停止使用其他 ASIO 驱动的方案。".into());
+        }
+        if !lease.load(Ordering::Acquire) {
+            return Err("正在等待 ASIO 驱动关闭。".into());
         }
         remember_channels(id);
         let result = use_device(&current.device, lease);
         remember_channels(id);
         return result;
     }
+    active.take();
     let mut devices = cpal::host_from_id(HostId::Asio).and_then(|host| host.devices()).map_err(|error| {
         if let Ok(mut names) = CHANNEL_NAMES.lock() { names.remove(&id.to_string()); }
         error.to_string()
@@ -121,7 +126,7 @@ pub(crate) fn with_device<T>(id: &DeviceId, use_device: impl FnOnce(&Device, Arc
             format!("无法打开 ASIO 驱动 {0}。请检查设备连接和驱动控制面板。", id.id())
         })?;
     remember_channels(id);
-    let lease = Arc::new(());
+    let lease = Arc::new(AtomicBool::new(true));
     let result = use_device(&device, Arc::clone(&lease));
     remember_channels(id);
     *active = Some(Active { id: id.clone(), device, lease: Arc::downgrade(&lease) });

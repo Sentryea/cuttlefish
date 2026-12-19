@@ -2,6 +2,7 @@
 
 use super::super::Frames;
 use super::{Device, Format, Lease};
+use cuttlefish_uac2::BridgeStats;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::thread::{self, JoinHandle};
@@ -60,14 +61,23 @@ struct Slot {
     worker: Option<Worker>,
 }
 
+pub(super) struct Exchange {
+    pub before: Option<BridgeStats>,
+    pub late: bool,
+    pub catch_up: bool,
+}
+
 pub(super) trait Transport: Send + Sync {
     fn available(&self) -> bool;
+    fn subscriptions(&self, _playback: bool, _capture: bool) {}
+    fn stats(&self) -> Option<BridgeStats> { None }
     fn transfer(
         &self,
         id: u64,
         read: bool,
         write: Option<&[f32]>,
         input: &mut [f32],
+        exchange: Exchange,
     ) -> Result<(), String>;
 }
 
@@ -82,6 +92,7 @@ impl Transport for Lease {
         read: bool,
         write: Option<&[f32]>,
         input: &mut [f32],
+        _: Exchange,
     ) -> Result<(), String> {
         self.exchange(id, read, write, input)
     }
@@ -111,6 +122,10 @@ impl Endpoint {
 
     pub(super) fn matches_format(&self, channels: usize, format: Format) -> bool {
         self.channels == channels && self.format == format
+    }
+
+    pub(super) fn stats(&self) -> Option<BridgeStats> {
+        self.transport.upgrade()?.stats()
     }
 
     pub(super) fn subscribe(
@@ -221,6 +236,8 @@ fn run_worker(
     let samples = channels * format.buffer_frames as usize;
     let period = block_period(format);
     let mut deadline = Instant::now();
+    let mut subscriptions = None;
+    let mut catch_up = false;
     let mut listeners = Vec::new();
     let (mut mixed, mut scratch, mut captured) = (vec![0.; samples], vec![0.; samples], vec![0.; samples]);
     #[cfg(test)]
@@ -247,25 +264,38 @@ fn run_worker(
         if listeners.is_empty() {
             break;
         }
-        #[cfg(test)]
         let work_start = Instant::now();
         let read = listeners.iter().any(|listener| listener.input);
-        let mut write = false;
+        let write = listeners.iter().any(|listener| !listener.input);
+        let Some(link) = transport.upgrade() else {
+            let _ = state.failure.set("Windows 虚拟驱动连接已关闭。".to_owned());
+            break;
+        };
+        if subscriptions != Some((read, write)) {
+            link.subscriptions(read, write);
+            subscriptions = Some((read, write));
+        }
+        let before = link.stats();
+        if catch_up && before.is_some_and(|stats| stats.catch_up_frames() < format.buffer_frames as usize) {
+            let missed = work_start.saturating_duration_since(deadline).as_nanos() / period.as_nanos();
+            deadline += period * (missed as u32 + 1);
+            catch_up = false;
+            continue;
+        }
+        let exchange = Exchange {
+            before,
+            late: work_start.saturating_duration_since(deadline) >= period,
+            catch_up,
+        };
         mixed.fill(0.0);
         for listener in listeners.iter().filter(|listener| !listener.input) {
-            write = true;
             scratch.fill(0.0);
             listener.frames(None, Some(&mut scratch));
             for (sum, &sample) in mixed.iter_mut().zip(&scratch) {
                 *sum += sample;
             }
         }
-        let result = transport
-            .upgrade()
-            .ok_or_else(|| "Windows 虚拟驱动连接已关闭。".to_owned())
-            .and_then(|transport| {
-                transport.transfer(id, read, write.then_some(mixed.as_slice()), &mut captured)
-            });
+        let result = link.transfer(id, read, write.then_some(mixed.as_slice()), &mut captured, exchange);
         if let Err(error) = result {
             let _ = state.failure.set(error);
             break;
@@ -276,6 +306,7 @@ fn run_worker(
         let now = Instant::now();
         let next = deadline + period;
         deadline = bound_deadline(next, now, period);
+        catch_up = deadline <= now;
         #[cfg(test)]
         {
             if count == 0 {
@@ -288,6 +319,9 @@ fn run_worker(
             max_work = max_work.max(now - work_start);
             clamps += u64::from(deadline != next);
         }
+    }
+    if let Some(link) = transport.upgrade() {
+        link.subscriptions(false, false);
     }
     #[cfg(test)]
     if count > 1 {

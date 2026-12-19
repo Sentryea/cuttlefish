@@ -1,8 +1,9 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
+use std::time::Instant;
 
-use crate::audio::{Duplex, SAMPLE_BYTES};
-use crate::protocol::{SPEED_FULL, SPEED_HIGH};
+use crate::audio::{BridgeStats, Duplex, SAMPLE_BYTES};
+use crate::protocol::{IsoPacket, SPEED_FULL, SPEED_HIGH};
 
 pub const DESCRIPTOR_DEVICE: u8 = 0x01;
 pub const DESCRIPTOR_CONFIGURATION: u8 = 0x02;
@@ -478,14 +479,44 @@ impl Endpoint {
         if state.retired {
             return Err("USB audio endpoint withdrawn".into());
         }
+        self.check_frames(input.as_deref(), output)?;
+        let recording = state.alt_setting[&2] == 1;
+        state.audio.exchange(input, output.filter(|_| recording));
+        Ok(())
+    }
+
+    pub fn set_subscriptions(&self, playback: bool, capture: bool) {
+        self.lock().audio.set_subscriptions(playback, capture);
+    }
+
+    pub fn bridge_stats(&self) -> BridgeStats {
+        self.lock().audio.stats(Instant::now())
+    }
+
+    pub fn exchange_bridge(
+        &self,
+        before: &BridgeStats,
+        input: Option<&mut [f32]>,
+        output: Option<&[f32]>,
+        late: bool,
+        catch_up: bool,
+    ) -> Result<(), String> {
+        self.check_frames(input.as_deref(), output)?;
+        let mut state = self.lock();
+        if !state.attached {
+            return Err("USB audio endpoint disconnected".into());
+        }
+        state.audio.exchange_bridge(before, input, output, late, catch_up);
+        Ok(())
+    }
+
+    fn check_frames(&self, input: Option<&[f32]>, output: Option<&[f32]>) -> Result<(), String> {
         let channels = self.layout.channels();
-        if input.as_ref().is_some_and(|buf| buf.len() % channels != 0)
+        if input.is_some_and(|buf| buf.len() % channels != 0)
             || output.is_some_and(|buf| buf.len() % channels != 0)
         {
             return Err("expected whole interleaved audio frames".into());
         }
-        let recording = state.alt_setting[&2] == 1;
-        state.audio.exchange(input, output.filter(|_| recording));
         Ok(())
     }
 
@@ -533,9 +564,9 @@ impl Endpoint {
                         return (Vec::new(), STALL);
                     }
                     d.alt_setting.insert(iface, alt);
-                    match (iface, alt) {
-                        (1, 0) => d.audio.clear_playback(),
-                        (2, 0) => d.audio.clear_capture(),
+                    match iface {
+                        1 => d.audio.clear_playback(),
+                        2 => d.audio.clear_capture(),
                         _ => {}
                     }
                     (Vec::new(), 0)
@@ -551,6 +582,14 @@ impl Endpoint {
                 // A stable zero frame is sufficient for this synthetic device and is
                 // preferable to stalling a host-side synchronization query.
                 REQUEST_SYNCH_FRAME => (truncate(vec![0, 0], setup.length), 0),
+                REQUEST_CLEAR_FEATURE if setup.request_type == 2 && setup.value == 0 => {
+                    match setup.index {
+                        0x01 => d.audio.clear_playback(),
+                        0x82 => d.audio.clear_capture(),
+                        _ => {}
+                    }
+                    (Vec::new(), 0)
+                }
                 REQUEST_CLEAR_FEATURE | REQUEST_SET_FEATURE => (Vec::new(), 0),
                 _ => (Vec::new(), STALL),
             };
@@ -634,22 +673,39 @@ impl Endpoint {
         }
     }
 
-    pub(crate) fn write_playback(&self, packet: &[u8]) {
+    pub(crate) fn submit_transfer(&self, capture: bool) -> Option<u64> {
         let mut state = self.lock();
-        if state.alt_setting[&1] == 1 && !state.retired {
-            let gain = state.features[0].gain();
-            state.audio.push_playback(packet, gain);
-        }
+        let interface = if capture { 2 } else { 1 };
+        (state.alt_setting[&interface] == 1 && !state.retired)
+            .then(|| state.audio.submit(capture, Instant::now()))
     }
 
-    pub(crate) fn read_capture(&self, packet: &mut [u8]) {
+    pub(crate) fn cancel_transfer(&self, capture: bool, generation: u64) {
+        self.lock().audio.finish(capture, generation, None);
+    }
+
+    pub(crate) fn complete_transfer(
+        &self,
+        capture: bool,
+        generation: u64,
+        data: &mut [u8],
+        packets: &[IsoPacket],
+    ) {
         let mut state = self.lock();
-        if state.alt_setting[&2] == 1 && !state.retired {
-            let gain = state.features[1].gain();
-            state.audio.pop_capture(packet, gain);
-        } else {
-            packet.fill(0);
+        if !state.audio.current(capture, generation) {
+            return;
         }
+        if capture {
+            let gain = state.features[1].gain();
+            state.audio.pop_capture(data, gain);
+        } else {
+            let gain = state.features[0].gain();
+            for packet in packets {
+                let offset = packet.offset as usize;
+                state.audio.push_playback(&data[offset..offset + packet.length as usize], gain);
+            }
+        }
+        state.audio.finish(capture, generation, Some(Instant::now()));
     }
 }
 

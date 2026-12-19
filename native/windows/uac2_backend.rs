@@ -50,17 +50,24 @@ impl bridge::Transport for Endpoint {
         self.is_attached()
     }
 
+    fn subscriptions(&self, playback: bool, capture: bool) {
+        self.set_subscriptions(playback, capture);
+    }
+
+    fn stats(&self) -> Option<cuttlefish_uac2::BridgeStats> {
+        Some(self.bridge_stats())
+    }
+
     fn transfer(
         &self,
         _: u64,
         read: bool,
         write: Option<&[f32]>,
         input: &mut [f32],
+        exchange: bridge::Exchange,
     ) -> Result<(), String> {
-        if !self.is_attached() {
-            return Err("UAC2 导入已断开。".into());
-        }
-        self.exchange(read.then_some(input), write)
+        let before = exchange.before.ok_or("UAC2 桥接状态不可用。")?;
+        self.exchange_bridge(&before, read.then_some(input), write, exchange.late, exchange.catch_up)
             .map_err(|error| format!("UAC2 音频交换失败：{error}"))
     }
 }

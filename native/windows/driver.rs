@@ -261,6 +261,12 @@ fn upsert_request(device: &Device) -> Result<[u8; UPSERT_BYTES], &'static str> {
 pub struct BridgeAccess(Arc<Mutex<BTreeMap<u64, Arc<bridge::Endpoint>>>>);
 
 impl BridgeAccess {
+    pub(crate) fn stats(&self, id: u64, channels: usize, format: Format) -> Option<cuttlefish_uac2::BridgeStats> {
+        let endpoint = self.0.lock().unwrap().get(&id)?.clone();
+        if !endpoint.matches_format(channels, format) { return None; }
+        endpoint.stats()
+    }
+
     fn retire(&self, id: u64) {
         let endpoint = self.0.lock().unwrap().remove(&id);
         if let Some(endpoint) = endpoint {

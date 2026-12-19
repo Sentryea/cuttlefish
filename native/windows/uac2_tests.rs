@@ -273,6 +273,12 @@ fn denied_attach_keeps_the_export_for_a_verified_manual_import() {
         blocks.recv_timeout(Duration::from_secs(2)).unwrap(),
         (512 * 2, true)
     );
+    let stats = access.stats(9, 2, Format::default()).unwrap();
+    assert!(stats.playback.subscribed && stats.capture.subscribed);
+    assert!(!stats.playback.usb_active && !stats.capture.usb_active);
+    assert_eq!(stats.playback.zero_filled_frames, 0);
+    assert_eq!(stats.capture.overwritten_frames, 0);
+    assert!(access.stats(9, 4, Format::default()).is_none());
     drop(peer);
     let deadline = Instant::now() + Duration::from_secs(3);
     while read.error().is_none() {

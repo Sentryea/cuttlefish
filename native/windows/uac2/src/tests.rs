@@ -235,6 +235,33 @@ fn imports_are_private_exclusive_and_withdrawal_is_scoped() {
 }
 
 #[test]
+fn a_pending_playback_transfer_cannot_cross_an_interface_restart() {
+    let mut host = Host::start().unwrap();
+    let device = host.publish(11, "Music").unwrap();
+    let (mut stream, _, _) = import(&host, device.bus_id());
+    enable(&mut stream);
+    device.exchange(Some(&mut [0.; 2]), Some(&[0.5, 0.25])).unwrap();
+    let mut wire = submit(7, DIRECTION_OUT, 1, [0; 8], 200 * 6, 200);
+    wire.extend([0x40; 200 * 6]);
+    for index in 0..200 {
+        for field in [index * 6u32, 6, 0, 0] {
+            wire.extend_from_slice(&field.to_be_bytes());
+        }
+    }
+    for setting in [0, 1] {
+        wire.extend(submit(8 + setting, DIRECTION_OUT, 0, [1, 11, setting as u8, 0, 1, 0, 0, 0], 0, NO_ISO_PACKETS));
+    }
+    stream.write_all(&wire).unwrap();
+    reply(&mut stream, 8, 0);
+    reply(&mut stream, 9, 0);
+    reply(&mut stream, 7, 200 * 16);
+    let mut input = [1.; 2];
+    device.exchange(Some(&mut input), Some(&[])).unwrap();
+    assert_eq!(input, [0.; 2]);
+    assert_eq!(iso(&mut stream, None), [0, 0, 0x40, 0, 0, 0x20]);
+}
+
+#[test]
 fn unlink_suppresses_pending_completion() {
     let mut host = Host::start().unwrap();
     let device = host.publish(11, "Music").unwrap();
@@ -256,6 +283,54 @@ fn unlink_suppresses_pending_completion() {
     assert_eq!(&response[..4], &RET_UNLINK.to_be_bytes());
     assert_eq!(&response[20..24], &STATUS_CONN_RESET.to_be_bytes());
     assert_eq!(iso(&mut stream, None), [0; 6]);
+}
+
+#[test]
+fn managed_duplex_distinguishes_prefill_idle_and_live_loss() {
+    let mut audio = audio::Duplex::new(2);
+    let now = std::time::Instant::now();
+    audio.set_subscriptions(true, true);
+    let mut input = [1.; 8];
+    let idle = audio.stats(now);
+    audio.exchange_bridge(&idle, Some(&mut input), Some(&[0.25; 8]), true, false);
+    assert_eq!(input, [0.; 8]);
+    assert_eq!(audio.stats(now), idle);
+
+    let playback = audio.submit(false, now);
+    let capture = audio.submit(true, now);
+    let before = audio.stats(now);
+    audio.exchange_bridge(&before, Some(&mut input), Some(&[0.25; 8]), true, false);
+    let active = audio.stats(now);
+    assert_eq!(active.playback.prefill_frames, 4);
+    assert_eq!(active.playback.zero_filled_frames, 0);
+    assert_eq!(active.capture.queued_frames, 4);
+    audio.push_playback(&[0; 48], 1.0);
+    audio.pop_capture(&mut [0; 24], 1.0);
+    audio.exchange_bridge(&active, Some(&mut input), Some(&[0.25; 8]), false, false);
+    let primed = audio.stats(now);
+    assert_eq!(primed.catch_up_frames(), 4);
+    audio.exchange_bridge(&primed, Some(&mut input), Some(&[0.25; 8]), true, true);
+    audio.exchange_bridge(&primed, Some(&mut input), Some(&[0.25; 8]), false, false);
+    let live = audio.stats(now);
+    assert_eq!(live.playback.zero_filled_frames, 4);
+    assert_eq!(live.playback.catch_up_exchanges, 1);
+    assert_eq!(live.capture.late_exchanges, 1);
+    assert_eq!(live.catch_up_frames(), 0);
+
+    audio.finish(false, playback, Some(now));
+    audio.finish(true, capture, Some(now));
+    let expired = audio.stats(now + std::time::Duration::from_millis(50));
+    assert!(!expired.playback.usb_active && !expired.capture.usb_active);
+    assert_eq!(expired.capture.queued_frames, 0);
+    assert_eq!(expired.playback.zero_filled_frames, 4);
+    audio.set_subscriptions(false, false);
+    audio.set_subscriptions(true, true);
+    let next = audio.stats(now);
+    assert_ne!(next.playback.generation, live.playback.generation);
+    assert_eq!(next.playback.zero_filled_frames, 0);
+    audio.submit(true, now);
+    audio.exchange_bridge(&primed, None, Some(&[0.5; 8]), false, false);
+    assert_eq!(audio.stats(now).capture.queued_frames, 0);
 }
 
 #[test]
