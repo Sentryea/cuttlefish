@@ -365,11 +365,26 @@ fn run_session(
     let reader_thread = thread::Builder::new()
         .name("rvc-sidecar-read".into())
         .spawn(move || {
+            let mut decoder = FrameDecoder::new();
+            let mut scratch = [0u8; 16 * 1024];
             while !reader_shared.stop.load(Ordering::Relaxed)
                 && reader_alive.load(Ordering::Relaxed)
             {
-                match read_frame(&mut reader) {
-                    Ok((MSG_AUDIO_OUT, payload)) => {
+                let (msg_type, payload) = match read_next_frame(&mut reader, &mut decoder, &mut scratch) {
+                    Ok(Some(frame)) => frame,
+                    Ok(None) => continue,
+                    Err(err) => {
+                        if !reader_shared.stop.load(Ordering::Relaxed) {
+                            if let Ok(mut slot) = reader_error_slot.lock() {
+                                *slot = Some(format!("RVC Sidecar 连接中断：{err}"));
+                            }
+                        }
+                        reader_alive.store(false, Ordering::Relaxed);
+                        break;
+                    }
+                };
+                match (msg_type, payload) {
+                    (MSG_AUDIO_OUT, payload) => {
                         if payload.len() < 12 {
                             continue;
                         }
@@ -390,33 +405,16 @@ fn run_session(
                             }
                         }
                     }
-                    Ok((MSG_STATUS, payload)) => {
+                    (MSG_STATUS, payload) => {
                         if let Ok(status) = serde_json::from_slice::<SidecarStatus>(&payload) {
                             reader_shared.set_status(status);
                         }
                     }
-                    Ok((MSG_SHUTDOWN, _)) => {
+                    (MSG_SHUTDOWN, _) => {
                         reader_alive.store(false, Ordering::Relaxed);
                         break;
                     }
-                    Ok(_) => {}
-                    Err(err)
-                        if matches!(
-                            err.kind(),
-                            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                        ) =>
-                    {
-                        continue;
-                    }
-                    Err(err) => {
-                        if !reader_shared.stop.load(Ordering::Relaxed) {
-                            if let Ok(mut slot) = reader_error_slot.lock() {
-                                *slot = Some(format!("RVC Sidecar 连接中断：{err}"));
-                            }
-                        }
-                        reader_alive.store(false, Ordering::Relaxed);
-                        break;
-                    }
+                    _ => {}
                 }
             }
         })
@@ -780,14 +778,77 @@ fn send_config(
 }
 
 pub(crate) fn write_frame(stream: &mut impl Write, msg_type: u8, payload: &[u8]) -> io::Result<()> {
-    let mut header = [0u8; 5];
-    header[0] = msg_type;
-    header[1..5].copy_from_slice(&(payload.len() as u32).to_le_bytes());
-    stream.write_all(&header)?;
-    if !payload.is_empty() {
-        stream.write_all(payload)?;
-    }
+    let mut frame = Vec::with_capacity(5 + payload.len());
+    frame.push(msg_type);
+    frame.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    frame.extend_from_slice(payload);
+    stream.write_all(&frame)?;
     stream.flush()
+}
+
+struct FrameDecoder {
+    pending: Vec<u8>,
+}
+
+impl FrameDecoder {
+    fn new() -> Self {
+        Self { pending: Vec::new() }
+    }
+
+    fn push(&mut self, bytes: &[u8]) {
+        self.pending.extend_from_slice(bytes);
+    }
+
+    fn next(&mut self) -> io::Result<Option<(u8, Vec<u8>)>> {
+        if self.pending.len() < 5 {
+            return Ok(None);
+        }
+        let msg_type = self.pending[0];
+        let len = u32::from_le_bytes(self.pending[1..5].try_into().unwrap()) as usize;
+        if len > MAX_FRAME_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "RVC Sidecar 帧长度超出限制。",
+            ));
+        }
+        let total = 5 + len;
+        if self.pending.len() < total {
+            return Ok(None);
+        }
+        let payload = self.pending[5..total].to_vec();
+        self.pending.drain(..total);
+        Ok(Some((msg_type, payload)))
+    }
+}
+
+fn read_next_frame(
+    reader: &mut impl Read,
+    decoder: &mut FrameDecoder,
+    scratch: &mut [u8],
+) -> io::Result<Option<(u8, Vec<u8>)>> {
+    loop {
+        if let Some(frame) = decoder.next()? {
+            return Ok(Some(frame));
+        }
+        match reader.read(scratch) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "RVC Sidecar 连接已关闭",
+                ));
+            }
+            Ok(n) => decoder.push(&scratch[..n]),
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::Interrupted
+                ) =>
+            {
+                return Ok(None);
+            }
+            Err(err) => return Err(err),
+        }
+    }
 }
 
 pub(crate) fn read_frame(stream: &mut impl Read) -> io::Result<(u8, Vec<u8>)> {
@@ -812,6 +873,36 @@ pub(crate) fn read_frame(stream: &mut impl Read) -> io::Result<(u8, Vec<u8>)> {
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn fragmented_frames_survive_read_timeouts() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let payload = b"status-after-delay";
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.write_all(&[MSG_STATUS]).unwrap();
+            stream.write_all(&(payload.len() as u32).to_le_bytes()).unwrap();
+            stream.flush().unwrap();
+            thread::sleep(READ_POLL * 3);
+            stream.write_all(payload).unwrap();
+        });
+        let mut stream = TcpStream::connect(addr).unwrap();
+        stream.set_read_timeout(Some(READ_POLL)).unwrap();
+        let mut decoder = FrameDecoder::new();
+        let mut scratch = [0u8; 16];
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let frame = loop {
+            match read_next_frame(&mut stream, &mut decoder, &mut scratch) {
+                Ok(Some(frame)) => break frame,
+                Ok(None) if Instant::now() < deadline => {}
+                other => panic!("expected a complete frame, got {other:?}"),
+            }
+        };
+        assert_eq!(frame.0, MSG_STATUS);
+        assert_eq!(frame.1, payload);
+        server.join().unwrap();
+    }
 
     #[test]
     fn external_sidecar_roundtrips_audio_updates_config_live_and_reports_latency() {
