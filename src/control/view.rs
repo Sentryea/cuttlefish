@@ -212,7 +212,12 @@ pub(super) fn telemetry(
                     }
                     SourceKind::Network => matches!(&x.target,Some(Target::Network{id,settings}) if id==&s.id && p.network.get(id)==Some(settings)),
                     SourceKind::System => matches!(x.target, Some(Target::System)),
-                    SourceKind::File => matches!(&x.target, Some(Target::MediaInput { id, file }) if id == &s.id && p.files.get(id) == Some(file)),
+                    SourceKind::File => matches!(&x.target, Some(Target::MediaInput { id, file }) if id == &s.id
+                        && p.files.get(id).is_some_and(|configured|
+                            file.path == configured.path
+                                && file.channels == configured.channels
+                                && file.sample_rate == configured.sample_rate
+                                && file.duration_ms == configured.duration_ms)),
                     SourceKind::PassThru => bridge(&x.target, p.device_id),
                 }
         });
@@ -509,5 +514,58 @@ mod tests {
         let value = telemetry(&model,&model.devices,&snapshot,false,&Default::default());
         assert_eq!(value["latency"]["status"],"no-path");
         assert_eq!(value["latency"]["path"],json!([]));
+    }
+
+    #[test]
+    fn file_transport_updates_keep_the_running_stream_visible_until_the_engine_catches_up() {
+        let mut model = crate::model::Model::new();
+        model
+            .add_file(audio::media::MediaInput {
+                path: std::env::temp_dir().join("transport-preview.wav"),
+                channels: 2,
+                sample_rate: 44_100,
+                duration_ms: Some(2000),
+                paused: false,
+                looped: false,
+                position_ms: 0,
+                seek_serial: 0,
+            })
+            .unwrap();
+        model.set_running(true);
+        let id = model.sources[0].id.clone();
+        let mut info = StreamInfo::default();
+        info.state = StreamState::Running;
+        info.target = Some(Target::MediaInput {
+            id: id.clone(),
+            file: model.files[&id].clone(),
+        });
+        info.media = Some(audio::media::Progress {
+            position_ms: 320,
+            ..Default::default()
+        });
+        let mut snapshot = runtime::Snapshot::default();
+        snapshot.profiles.insert(
+            model.id,
+            Shared {
+                scope: model.id,
+                sources: vec![info],
+                ..Default::default()
+            },
+        );
+        model.files.get_mut(&id).unwrap().paused = true;
+        let value = telemetry(
+            &model,
+            &model.devices,
+            &snapshot,
+            false,
+            &Default::default(),
+        );
+        let stream = value["streams"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|stream| stream["node"] == format!("source:file:{id}"))
+            .unwrap();
+        assert_eq!(stream["media"]["position_ms"], 320);
     }
 }

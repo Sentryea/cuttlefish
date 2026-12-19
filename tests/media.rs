@@ -141,6 +141,22 @@ fn node(v: &Value, kind: &str, path: &Path) -> String {
 fn pos(s: &Value) -> u64 {
     s["media"]["position_ms"].as_u64().unwrap_or(0)
 }
+
+fn wait_until_paused(s: &Session, id: &str) -> u64 {
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        let before = pos(&s.stream(id));
+        thread::sleep(Duration::from_millis(100));
+        let after = pos(&s.stream(id));
+        if before > 0 && after == before {
+            return before;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{id}: playback did not pause ({before} -> {after})"
+        );
+    }
+}
 fn codecs() -> bool {
     for name in ["ffmpeg", "ffprobe"] {
         if !Command::new(name)
@@ -458,8 +474,7 @@ fn pause_seek_loop_and_index_changes_preserve_the_played_cursor_and_take() {
     s.edit(json!({"op":"profile.start"}));
     s.until(&player, |t| pos(t) > 130);
     s.transport(&player, json!({"paused":true}));
-    thread::sleep(Duration::from_millis(75));
-    let frozen = pos(&s.stream(&player));
+    let frozen = wait_until_paused(&s, &player);
     thread::sleep(Duration::from_millis(100));
     assert_eq!(pos(&s.stream(&player)), frozen);
     let start_frames = s.stream(&take)["frames"].as_u64().unwrap();
