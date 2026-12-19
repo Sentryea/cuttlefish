@@ -36,6 +36,15 @@ function Assert-PackageDirectory([string]$Path) {
                     throw "Unexpected driver file: $($file.FullName)"
                 }
             }
+        } elseif ($item.PSIsContainer -and $item.Name -eq 'sidecar') {
+            foreach ($entry in Get-ChildItem -LiteralPath $item.FullName -Recurse -Force) {
+                if ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+                    throw "Unexpected link in sidecar: $($entry.FullName)"
+                }
+                if (!$entry.PSIsContainer -and $entry.Name -notmatch '^(rvc_sidecar\.py|requirements\.txt|README\.md)$') {
+                    throw "Unexpected sidecar file: $($entry.FullName)"
+                }
+            }
         } elseif ($item.PSIsContainer -or $item.Name -notmatch '^(build-manifest\.json|cuttlefish(-cli)?\.exe|LICENSE-(Virtual-Cables|PortAudio|ASIO-SDK|usbip-win2)\.txt|UAC2-PREVIEW\.md|cuttlefish-virtual-audio-\d+\.\d+\.\d{4}-x64\.zip)$') {
             throw "Unexpected file in package directory: $($item.FullName)"
         }
@@ -123,6 +132,8 @@ try {
     }
     Copy-Item -LiteralPath 'native/windows/uac2/LICENSE-Virtual-Cables.txt' -Destination $output.FullName
     Copy-Item -LiteralPath 'native/windows/LICENSE-PortAudio.txt' -Destination $output.FullName
+    $sidecarRvc = New-Item -ItemType Directory -Force -Path (Join-Path $output.FullName 'sidecar/rvc')
+    Copy-Item -LiteralPath 'sidecar/rvc/rvc_sidecar.py', 'sidecar/rvc/requirements.txt', 'sidecar/rvc/README.md' -Destination $sidecarRvc.FullName
     if ($WithAsio) {
         Copy-Item -LiteralPath $asioLicense.FullName -Destination (Join-Path $output.FullName 'LICENSE-ASIO-SDK.txt')
     }
