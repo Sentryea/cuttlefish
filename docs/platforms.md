@@ -18,7 +18,7 @@
 
 ## 在目标系统上构建
 
-三个平台共享 `src/` 和 `web/`。系统目录、原生调用和相应的测试归 `native/<平台>/`；系统端点归 `driver/<平台>/`；发布入口归 `build/<平台>/`。在目标系统执行对应命令，产物位于 `dist/0.1.0001/<平台>/`。
+三个平台共享 `src/` 和 `web/`。系统目录、原生调用和相应的测试归 `native/<平台>/`；系统端点归 `driver/<平台>/`；发布入口归 `build/<平台>/`。在目标系统执行对应命令，产物位于 `dist/<产品编号>/<平台>/`。
 
 | 平台 | 从仓库根目录运行 | 输出和运行环境 |
 | --- | --- | --- |
@@ -33,7 +33,7 @@ Windows 包内的 `build-manifest.json` 记录产品号、Git 提交与工作区
 
 无界面环境可直接运行 `cargo build --release --locked --no-default-features`。Windows、Linux 的构建入口生产本机可执行文件；虚拟驱动安装和平台签名分别在各自的发布门槛验收。
 
-`node build/release-version.mjs` 核对 npm 包和锁文件的版本，并输出产品编号 `0.1.0001`。Cargo、Tauri 的包元数据和 npm 使用等价的 SemVer `0.1.1`。Linux、Windows 打包时还核对 CLI 的 `--version`，Windows 额外核对可执行文件的 `ProductVersion`。
+`node build/release-version.mjs` 核对 Cargo、npm 和锁文件的版本，并输出产品编号。比如产品编号 `0.1.0003` 对应的 Cargo、Tauri 和 npm 包版本为 `0.1.3`。Linux、Windows 打包时还核对 CLI 的 `--version`，Windows 额外核对可执行文件的 `ProductVersion`。
 
 `tauri.conf.json` 不写 `version`：Tauri 会用它覆盖 Windows 资源里的产品编号，四位补丁号只能来自 `ProductVersion`。
 

@@ -16,7 +16,7 @@
 
 `SoundRouter.driver` 是旧文件名。安装脚本在写入前检查新旧两个固定位置；新版载荷就位并通过签名校验后，清理匹配的旧副本。卸载包也识别两个文件名，拒绝处理符号链接或不同 bundle ID 的文件，不碰其他厂商的驱动。
 
-对外名称改为 **cuttlefish Virtual Audio**，内部 bundle ID（`io.soundrouter.driver`）、安装收据（`io.soundrouter.virtualaudio`）、工厂 UUID、设备 UID 和 HAL 清单键沿用旧值。已有客户端按原 UID 找回设备，用户命名不重置。HAL 构建号从 `4` 升至 `5`；产品编号仍是 `0.1.0001`。[公开端点和引擎端点](../../docs/subsystems/virtual-devices.md#macoscore-audio-hal)
+对外名称改为 **cuttlefish Virtual Audio**，内部 bundle ID（`io.soundrouter.driver`）、安装收据（`io.soundrouter.virtualaudio`）、工厂 UUID、设备 UID 和 HAL 清单键沿用旧值。已有客户端按原 UID 找回设备，用户命名不重置。HAL 构建号从 `4` 升至 `5`，独立于产品编号管理。[公开端点和引擎端点](../../docs/subsystems/virtual-devices.md#macoscore-audio-hal)
 
 ## 构建与复验
 

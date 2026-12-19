@@ -8,7 +8,7 @@ cuttlefish 是一个本机音频接线台。可以把麦克风送进效果器，
 
 ## 快速开始
 
-打开对应平台的发行目录（本地构建位于 `dist/0.1.0001/`）。**只用麦克风和耳机不需要安装虚拟声卡**；要让其他应用多出一个可选的播放设备或麦克风，才需要发布虚拟设备。
+打开对应平台的发行目录（本地构建位于 `dist/<产品编号>/`，例如 `dist/0.1.0003/`）。**只用麦克风和耳机不需要安装虚拟声卡**；要让其他应用多出一个可选的播放设备或麦克风，才需要发布虚拟设备。
 
 | 平台 | 打开桌面 | 要发布虚拟设备时 |
 | --- | --- | --- |
@@ -42,7 +42,7 @@ bash build/macos/build.sh
 桌面已打开时，可以从 **设置 → 关于 → 命令行** 复制连接同一存档的命令。Windows 在发行目录运行 `.\cuttlefish-cli.exe status --json`；macOS 从仓库根目录运行：
 
 ```sh
-dist/0.1.0001/macos/cuttlefish.app/Contents/MacOS/cuttlefish status --json
+dist/$(node build/release-version.mjs)/macos/cuttlefish.app/Contents/MacOS/cuttlefish status --json
 ```
 
 只构建 CLI 与引擎使用 `cargo build --release --no-default-features --locked`，无需 Node.js 或 WebView。开发桌面时先在 `web/` 运行 `npm ci && npm run dev`，再从根目录运行 `cargo run --locked`。
