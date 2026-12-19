@@ -17,10 +17,11 @@ cp "$fixture/moduleinfo.json" "$bundle/Contents/Resources/moduleinfo.json"
 cp "$fixture/gain.rs" "$fixture/controller.rs" "$fixture/verify.rs" "$scratch/src/"
 ln -s "$project/src/plugins" "$scratch/src/plugins"
 ln -s "$project/native" "$scratch/native"
+cp "$project/native/tests/vst3/Cargo.lock" "$scratch/Cargo.lock"
 
 cat > "$scratch/Cargo.toml" <<'EOF'
 [package]
-name = "cuttlefish-vst3-fixture"
+name = "cuttlefish-vst3-platform-fixture"
 version = "0.0.0"
 edition = "2021"
 
