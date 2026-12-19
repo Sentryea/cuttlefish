@@ -23,9 +23,14 @@ use crate::profile::{Effect, Wire};
 use crate::virtual_audio::Format;
 
 mod flow;
+mod port;
+use port::{Port, Tap};
+mod routes;
+use routes::Route;
 pub mod latency;
 pub mod media;
 pub mod network;
+pub mod rvc;
 mod telemetry;
 pub use telemetry::{BINS as WAVE_BINS, BIN_FRAMES as WAVE_BIN_FRAMES};
 
@@ -56,9 +61,8 @@ const DRIFT_GAIN: f32 = 0.01;
 /// The most the reader of a buffer may run faster or slower than its writer.
 const DRIFT_LIMIT: f32 = 0.02;
 const DRIFT_SMOOTH: f32 = 0.5;
-/// How much of the level fades in or out with every frame while a buffer
-/// starts or stops delivering.
-const FADE_STEP: f32 = 1.0 / 88.0;
+const FADE_SECONDS: f64 = 0.002;
+const RENDER_BLOCK: usize = 256;
 
 /// How fast the bar of a meter falls, in full scale per second.
 const METER_FALL: f32 = 1.8;
@@ -161,6 +165,10 @@ pub struct Level {
 /// What the engine tells the window about one stream.
 #[derive(Clone, Debug, Default)]
 pub struct StreamInfo {
+    callback_times: Option<Arc<port::WorkTimes>>,
+    pub diagnostics: Diagnostics,
+    #[cfg(windows)]
+    pub usb: Option<cuttlefish_uac2::DirectionStats>,
     pub state: StreamState,
     /// Why the stream is not running, when it is not.
     pub error: String,
@@ -186,9 +194,67 @@ pub struct StreamInfo {
     pending: Vec<f32>,
 }
 
+#[derive(Clone, Debug, Default, serde::Serialize)]
+pub struct Diagnostics {
+    component: usize,
+    clock_mode: &'static str,
+    opens: u64,
+    xruns: u64,
+    warnings: u64,
+    underruns: u64,
+    overwritten_frames: u64,
+    discarded_frames: u64,
+    missing_frames: u64,
+    depth_frames: usize,
+    target_frames: usize,
+    capacity_frames: usize,
+    peak_block: usize,
+    drift_ppm: i32,
+    max_gap_us: u64,
+    max_callback_us: u64,
+    callback_p999_us: Option<u32>,
+    last_event_ms: Option<u64>,
+    last_error: String,
+}
+
+#[derive(Clone, Debug, Default, serde::Serialize)]
+pub struct ClockReport {
+    mode: &'static str,
+    frames: u64,
+    late_ticks: u64,
+    max_interval_us: u64,
+    max_mix_us: u64,
+    mix_p999_us: Option<u32>,
+    skipped_frames: u64,
+    switches: u64,
+    components: usize,
+}
+
+#[derive(Clone, Debug, Default, serde::Serialize)]
+pub struct RunSummary {
+    pub clock: ClockReport,
+    pub xruns: u64,
+    pub reconnects: u64,
+    pub dropouts: u64,
+    pub usb_zero_filled_frames: u64,
+    pub usb_overwritten_frames: u64,
+    pub clipped_samples: u64,
+}
+
+impl Diagnostics {
+    pub fn present(&self) -> bool { self.opens > 0 || !self.last_error.is_empty() }
+}
+
+impl ClockReport {
+    pub fn started(&self) -> bool { self.components > 0 }
+}
+
 /// Everything the engine tells the window, read in one go.
 #[derive(Clone, Debug, Default)]
 pub struct Shared {
+    pub(crate) readings: latency::Readings,
+    pub(crate) mix_times: Option<Arc<port::WorkTimes>>,
+    pub clock: ClockReport,
     pub active_output_clock: Option<usize>,
     pub scope: u64,
     pub sources: Vec<StreamInfo>,
@@ -200,6 +266,27 @@ pub struct Shared {
     pub effect_levels: Vec<(u64, Vec<Level>)>,
     pub analyzers: Vec<(u64, crate::analysis::Reading)>,
     pub latency: latency::Report,
+}
+
+impl Shared {
+    pub fn summary(&self) -> RunSummary {
+        let mut summary = RunSummary {
+            clock: self.clock.clone(),
+            clipped_samples: self.telemetry.channels.iter().map(|channel| channel.clips).sum(),
+            ..Default::default()
+        };
+        for stream in self.sources.iter().chain(&self.monitors) {
+            summary.xruns += stream.diagnostics.xruns;
+            summary.reconnects += stream.diagnostics.opens.saturating_sub(1);
+            summary.dropouts += stream.dropouts;
+            #[cfg(windows)]
+            if let Some(usb) = stream.usb {
+                summary.usb_zero_filled_frames += usb.zero_filled_frames;
+                summary.usb_overwritten_frames += usb.overwritten_frames;
+            }
+        }
+        summary
+    }
 }
 
 // --- what the window asks for ------------------------------------------------
@@ -237,6 +324,7 @@ pub struct Plan {
 
 /// The engine: a thread of its own that is talked to through a queue.
 pub struct Engine {
+    latency: Mutex<latency::Cache>,
     cmd: Sender<Cmd>,
     shared: Arc<Mutex<Shared>>,
     stopped: Arc<AtomicBool>,
@@ -277,7 +365,7 @@ impl Engine {
                 )
             })
             .expect("the audio engine could not be started");
-        Self { cmd, shared, stopped, worker: Some(worker) }
+        Self { cmd, shared, stopped, worker: Some(worker), latency: Mutex::default() }
     }
 
     /// Update the routes and their stream assignments together.
@@ -288,7 +376,13 @@ impl Engine {
 
     /// Read everything the engine knows right now.
     pub fn snapshot(&self) -> Shared {
-        self.shared.lock().map(|s| s.clone()).unwrap_or_default()
+        let mut snapshot = self.shared.lock().map(|s| s.clone()).unwrap_or_default();
+        snapshot.latency = self.latency.lock().unwrap().resolve(&snapshot);
+        snapshot.clock.mix_p999_us = snapshot.mix_times.take().and_then(|times| times.p999());
+        for stream in snapshot.sources.iter_mut().chain(&mut snapshot.monitors) {
+            stream.diagnostics.callback_p999_us = stream.callback_times.take().and_then(|times| times.p999());
+        }
+        snapshot
     }
 
     /// Stop the mixer. The streams close with it.
@@ -355,9 +449,9 @@ enum DeviceStream {
     Network(network::Stream),
     Physical {
         _stream: cpal::Stream,
-        errors: Receiver<String>,
+        errors: Receiver<cpal::Error>,
         #[cfg(all(windows, feature = "windows-asio"))]
-        asio_lease: Option<Arc<()>>,
+        asio_lease: Option<Arc<AtomicBool>>,
     },
     #[cfg(any(target_os = "macos", target_os="linux", windows))]
     Native { _stream: crate::virtual_audio::Stream },
@@ -384,6 +478,7 @@ impl DeviceRetry {
 /// What the engine knows about one place of the board.
 #[derive(Default)]
 struct Slot {
+    last_event: Option<Instant>,
     target: Option<Target>,
     rt: Option<Handle>,
     media: Option<media::Endpoint>,
@@ -391,10 +486,13 @@ struct Slot {
     ticket: u64,
     opening: bool,
     retry: DeviceRetry,
-    #[cfg(all(windows, feature = "windows-asio"))]
-    asio_failures: u8,
+    failures: u8,
     #[cfg(all(windows, feature = "windows-asio"))]
     asio_recover_group: bool,
+    #[cfg(all(windows, feature = "windows-asio"))]
+    input_layout: Option<Vec<String>>,
+    #[cfg(all(windows, feature = "windows-asio"))]
+    blocked_lanes: Vec<usize>,
     /// The frames the stream had moved at the last look.
     seen: u64,
     silent: f32,
@@ -415,8 +513,12 @@ fn engine_loop(
     let mut sources: Vec<Slot> = Vec::new();
     let mut monitors: Vec<Slot> = Vec::new();
     let mut mixer = Mixer { flow: flow::Flow::at_rate(rate), ..Mixer::default() };
-    let mut clock = MixClock::default();
+    let mut routes = Vec::<Route>::new();
+    let mut timing = ClockReport::default();
+    let mut mix_times = Arc::new(port::WorkTimes::default());
+    let mut prepare = true;
     let mut output_clock = OutputClock::default();
+    let mut selected_output = None;
     let mut last = Instant::now();
     let mut report_at = last;
     let mut reported = last;
@@ -432,7 +534,7 @@ fn engine_loop(
         // timer-paced Windows graph, the coarse park timeout can exceed the
         // buffer's scheduling reserve. Sleep uses the high-resolution timer.
         #[cfg(windows)]
-        if clock.capture.is_some() || output_clock.driving {
+        if routes.iter().all(|route| matches!(route.mode, "capture" | "output")) && !routes.is_empty() {
             thread::park_timeout(TICK);
         } else {
             thread::sleep(TICK.saturating_sub(last.elapsed()));
@@ -440,7 +542,15 @@ fn engine_loop(
         #[cfg(not(windows))]
         thread::park_timeout(TICK);
         while let Ok(cmd) = inbox.try_recv() {
-            handle(cmd, &mut graph, &mut sources, &mut monitors, shared);
+            match cmd {
+                Cmd::Configure(plan) if graph.same_routing(&plan, &sources, &monitors) => {
+                    graph = plan.graph;
+                }
+                other => {
+                    prepare |= matches!(other, Cmd::Configure(_));
+                    handle(other, &mut graph, &mut sources, &mut monitors, shared);
+                }
+            }
         }
         if stopped.load(Ordering::Relaxed) {
             break;
@@ -454,6 +564,20 @@ fn engine_loop(
         carry += elapsed * f64::from(rate);
         let timed_frames = (carry as usize).min(rate as usize / 4);
         carry -= timed_frames as f64;
+        let mix_start = Instant::now();
+        if prepare {
+            report_at = last;
+            if mixer.flow.scope() != graph.scope {
+                routes.clear();
+                timing = ClockReport::default();
+                mix_times = Arc::default();
+                output_clock = OutputClock::default();
+            }
+            mixer.flow.prepare(&graph, monitors.len());
+            selected_output = graph.connected_output_clock();
+            routes = Route::compile(&graph, &sources, &monitors, &mixer.flow.stages(), &mut routes);
+            prepare = false;
+        }
 
         // Media endpoint construction only creates bounded queues and schedules workers.
         // Give a newly armed recorder the very first mixed block of the plan.
@@ -477,38 +601,62 @@ fn engine_loop(
                 }
             }
         }
-        let (demand, suspended) = output_clock.schedule(graph.output_clock, &monitors, last);
-        mixer.output_pace = demand.map(|pace| pace.1);
-        mixer.suspended_output = suspended;
-        let (frames, pace) = if let Some((frames, _)) = demand {
-            clock.capture = None;
-            (frames, None)
-        } else {
-            clock.schedule(&sources, last, timed_frames)
-        };
-        #[cfg(all(test, windows))]
-        let mix_start = Instant::now();
-        mix(&sources, &monitors, &graph, &mut mixer, frames, dt, pace);
+        for (slots, side) in [(&sources, Side::Source), (&monitors, Side::Monitor)] {
+            for stream in slots.iter().filter_map(|slot| slot.rt.as_ref()) {
+                stream.buf.lock().unwrap().service(side);
+            }
+        }
+        let (demand, suspended) = output_clock.schedule(selected_output, &monitors, last);
+        for route in &mut routes {
+            let primary = selected_output.is_some_and(|index| route.monitors.get(index) == Some(&true));
+            let demand = demand.filter(|_| primary);
+            mixer.output_pace = demand.map(|pace| pace.1);
+            mixer.suspended_output = suspended;
+            let (requested, pace) = if let Some((frames, _)) = demand {
+                route.clock.capture = None;
+                route.mode = if output_clock.coasted != 0 { "coasting" } else { "output" };
+                (frames, None)
+            } else {
+                let result = route.clock.schedule_from(&sources, last, timed_frames, &route.candidates);
+                route.mode = if primary || route.clock.fallback { "fallback" }
+                    else if result.1.is_some() { "capture" } else { "timer" };
+                result
+            };
+            route.timed = demand.is_none() && (pace.is_none() || route.clock.fallback);
+            let burst = demand.map_or_else(|| pace.map_or(0.0, |pace| pace.block), |(_, pace)| pace.block);
+            let frames = route.budget(requested, rate, burst, &mut timing);
+            let mut remaining = frames;
+            loop {
+                let block = remaining.min(RENDER_BLOCK);
+                let seconds = if frames == 0 { 0.0 } else { dt * block as f32 / frames as f32 };
+                mix_route(&sources, &monitors, &graph, &mut mixer, block, seconds, pace, Some(route));
+                let stride = mixer.widths.iter().sum();
+                for (index, slot) in sources.iter_mut().enumerate().filter(|(index, _)| route.sources[*index]) {
+                    slot.node_meter.observe(&mixer.inputs, stride, mixer.offsets[index], mixer.widths[index],
+                        graph.source_gain.get(index).copied().unwrap_or(0.0));
+                }
+                for (index, slot) in monitors.iter_mut().enumerate().filter(|(index, _)| route.monitors[*index]) {
+                    let peaks = &mixer.mon_peak[index];
+                    slot.node_meter.observe(peaks, peaks.len(), 0, peaks.len(), 1.0);
+                }
+                remaining -= block;
+                if remaining == 0 { break; }
+            }
+        }
+        let work = mix_start.elapsed();
+        timing.tick(interval, work, &routes, rate);
+        mix_times.record(work.as_micros() as u64);
         #[cfg(all(test, windows))]
         if bridge.is_some() && sources.iter().any(|slot| slot.rt.is_some()) {
             let work = mix_start.elapsed();
             blocks += 1;
-            mixed_frames += frames;
+            mixed_frames += timed_frames;
             active_time += interval;
             mix_time += work;
             max_mix = max_mix.max(work);
             max_tick = max_tick.max(interval);
             late_ticks += usize::from(interval >= 2 * TICK);
         }
-        let stride = mixer.widths.iter().sum();
-        for (i, slot) in sources.iter_mut().enumerate() {
-            slot.node_meter.observe(&mixer.inputs, stride, mixer.offsets[i], mixer.widths[i],
-                graph.source_gain.get(i).copied().unwrap_or(0.0));
-        }
-        for (slot, peaks) in monitors.iter_mut().zip(&mixer.mon_peak) {
-            slot.node_meter.observe(peaks, peaks.len(), 0, peaks.len(), 1.0);
-        }
-
         {
             let mut s = shared.lock().unwrap();
             let publish = last >= report_at;
@@ -523,17 +671,15 @@ fn engine_loop(
                 }
                 mixer.flow.publish_levels(&mut s, meter_dt);
                 s.telemetry = mixer.telemetry.report();
+                s.clock.clone_from(&timing);
+                s.mix_times = Some(Arc::clone(&mix_times));
                 s.effect_errors = mixer.flow.errors();
                 s.analyzers = mixer.flow.analyzers();
                 report_at = last + Duration::from_millis(32);
             }
-            s.active_output_clock = mixer.output_pace.map(|pace| pace.index);
-            for (info, drops) in s.sources.iter_mut().zip(&mixer.source_drop) {
-                info.dropouts = *drops;
-            }
-            for (info, drops) in s.monitors.iter_mut().zip(&mixer.mon_drop) {
-                info.dropouts = *drops;
-            }
+            s.active_output_clock = demand.map(|(_, pace)| pace.index);
+            watch(&mut sources, &mut s.sources, dt);
+            watch(&mut monitors, &mut s.monitors, dt);
             for (slot, info) in sources.iter_mut().zip(&mut s.sources) {
                 if let Some(endpoint) = &slot.media { endpoint.report(info); }
                 step_capture(slot, info, dt);
@@ -541,8 +687,6 @@ fn engine_loop(
             for (slot, info) in monitors.iter().zip(&mut s.monitors) {
                 if let Some(endpoint) = &slot.media { endpoint.report(info); }
             }
-            watch(&mut sources, &mut s.sources, dt);
-            watch(&mut monitors, &mut s.monitors, dt);
             #[cfg(all(windows, feature = "windows-asio"))]
             {
                 let Shared { sources: source_info, monitors: monitor_info, .. } = &mut *s;
@@ -566,8 +710,22 @@ fn engine_loop(
                         Some(delay)
                     });
                 }
-                s.latency = latency::estimate(&graph, &s, &mixer.flow.latencies(), rate,
-                    if pace.is_some() || mixer.output_pace.is_some() { 0.0 } else { TICK.as_secs_f64() * 1000.0 });
+                let Shared { readings, sources, monitors, .. } = &mut *s;
+                readings.rate = rate;
+                mixer.flow.read_latencies(&mut readings.effects);
+                readings.timed_outputs.resize(monitors.len(), false);
+                for (index, route) in routes.iter().enumerate() {
+                    for (info, selected) in sources.iter_mut().zip(&route.sources)
+                        .chain(monitors.iter_mut().zip(&route.monitors)) {
+                        if *selected {
+                            info.diagnostics.component = index + 1;
+                            info.diagnostics.clock_mode = route.mode;
+                        }
+                    }
+                    for (timed, selected) in readings.timed_outputs.iter_mut().zip(&route.monitors) {
+                        if *selected { *timed = route.timed; }
+                    }
+                }
             }
         }
         // Devices are opened on threads of their own: opening one can take a
@@ -609,6 +767,7 @@ fn handle(
         Cmd::Configure(plan) => {
             *graph = plan.graph;
             let mut s = shared.lock().unwrap();
+            s.readings = latency::Readings { graph: Some(Arc::new(graph.clone())), ..Default::default() };
             let same_scope = s.scope == graph.scope;
             if !same_scope {
                 s.scope = graph.scope;
@@ -627,9 +786,11 @@ fn handle(
                 Side::Source => &mut *sources,
                 Side::Monitor => &mut *monitors,
             };
-            let Some(slot) = slots.get_mut(index) else {
-                return;
+            let index = if ticket == 0 { index } else {
+                let Some(current) = slots.iter().position(|slot| slot.ticket == ticket) else { return };
+                current
             };
+            let Some(slot) = slots.get_mut(index) else { return };
             // An answer that belongs to an earlier open is dropped together
             // with the stream in it.
             if slot.ticket != ticket || slot.target.is_none() {
@@ -647,12 +808,26 @@ fn handle(
             match result {
                 Ok(rt) => {
                     info.pending.resize(rt.channels, 0.0);
+                    info.callback_times = rt.buf.lock().unwrap().port.as_ref().map(|port| Arc::clone(&port.work));
                     info.state = StreamState::Running;
                     #[cfg(all(windows, feature = "windows-asio"))]
                     if slot.is_asio() { info.state = StreamState::Starting; }
                     info.error.clear();
+                    #[cfg(all(windows, feature = "windows-asio"))]
+                    if side == Side::Source {
+                        if let Some(uid) = slot.asio_uid() {
+                            let names = asio::cached_channels(uid).map(|layout| layout.input);
+                            slot.verify_input_layout(index, graph, names, rt.channels);
+                            if !slot.blocked_lanes.is_empty() {
+                                info.error = "ASIO 输入通道顺序已变化，相关通道已静音。核对接线后停止并重新启动方案。".into();
+                                info.diagnostics.last_error.clone_from(&info.error);
+                                info.diagnostics.warnings += 1;
+                                slot.last_event = Some(Instant::now());
+                            }
+                        }
+                    }
                     info.frames = 0;
-                    info.dropouts = 0;
+                    info.diagnostics.opens += 1;
                     info.sample_rate = Some(rt.sample_rate);
                     info.channels = Some(rt.channels);
                     info.buffer_frames = None;
@@ -689,24 +864,48 @@ impl Slot {
     #[cfg(all(windows, feature = "windows-asio"))]
     fn is_asio(&self) -> bool { self.asio_uid().is_some() }
 
+    #[cfg(all(windows, feature = "windows-asio"))]
+    fn verify_input_layout(&mut self, index: usize, graph: &Graph, labels: Option<Vec<String>>, width: usize) {
+        self.blocked_lanes.clear();
+        let Some(previous) = &self.input_layout else {
+            self.input_layout = labels;
+            return;
+        };
+        for (channel, original) in previous.iter().take(width).enumerate() {
+            if original.is_empty() || labels.as_ref().and_then(|names| names.get(channel)) == Some(original) {
+                continue;
+            }
+            if graph.wires.iter().any(|wire| wire.from == crate::profile::Endpoint::Source { device: index, channel }) {
+                self.blocked_lanes.push(channel);
+            }
+        }
+    }
+
     fn failed(&mut self, info: &mut StreamInfo) {
         self.failed_at(info, Instant::now());
     }
 
     fn failed_at(&mut self, info: &mut StreamInfo, now: Instant) {
-        let wait = RETRY_AFTER;
         #[cfg(all(windows, feature = "windows-asio"))]
-        let wait = if self.is_asio() {
+        if self.is_asio() {
             self.asio_recover_group = self.rt.is_some();
-            if self.asio_recover_group && info.frames >= 5 * u64::from(info.sample_rate.unwrap_or(u32::MAX)) {
-                self.asio_failures = 0;
+            if let Some(rt) = &self.rt {
+                let buffer = rt.buf.lock().unwrap();
+                if let Some(lease) = buffer.asio_lease.as_ref().and_then(std::sync::Weak::upgrade) {
+                    lease.store(false, Ordering::Release);
+                }
             }
-            // Stay responsive to reconnects without looping aggressively
-            // on a missing endpoint, an unavailable driver, or a reset storm.
-            let delay = wait * (1 << self.asio_failures);
-            self.asio_failures = (self.asio_failures + 1).min(4);
-            delay
-        } else { wait };
+        }
+        if self.rt.is_some() && info.frames >= 5 * u64::from(info.sample_rate.unwrap_or(u32::MAX)) {
+            self.failures = 0;
+        }
+        let wait = RETRY_AFTER * (1 << self.failures);
+        self.failures = (self.failures + 1).min(4);
+        self.last_event = Some(now);
+        info.diagnostics.last_error.clone_from(&info.error);
+        info.diagnostics.last_event_ms = Some(0);
+        info.diagnostics.depth_frames = 0;
+        info.diagnostics.drift_ppm = 0;
         self.retry = DeviceRetry::After(now + wait);
         self.rt = None;
         self.opening = false;
@@ -726,38 +925,29 @@ impl Slot {
 }
 
 fn assign(slots: &mut Vec<Slot>, infos: &mut Vec<StreamInfo>, targets: Vec<Option<Target>>, same_scope: bool) {
-    // Hardware callbacks address a fixed slot. Files have no device callback: reattach
-    // their running decoder/encoder by stable node ID when a preceding tile is removed.
-    let mut media = std::collections::HashMap::new();
-    for (slot, info) in slots.iter_mut().zip(infos.iter_mut()) {
-        if let Some(id) = slot.target.as_ref().and_then(Target::media_id).map(str::to_owned) {
-            let old = (std::mem::take(slot), std::mem::take(info));
-            if same_scope { media.insert(id, old); }
+    let mut previous: Vec<_> = slots.drain(..).zip(infos.drain(..)).collect();
+    for target in targets {
+        let mut existing = None;
+        if let Some(next) = target.as_ref().filter(|_| same_scope) {
+            let found = previous.iter().position(|(slot, _)| slot.target.as_ref().is_some_and(|old| {
+                old == next || old.media_id().is_some_and(|id| Some(id) == next.media_id())
+            }));
+            if let Some(index) = found { existing = Some(previous.remove(index)); }
         }
-    }
-    slots.resize_with(targets.len(), Slot::default);
-    infos.resize_with(targets.len(), StreamInfo::default);
-    for ((slot, info), target) in slots.iter_mut().zip(infos).zip(targets) {
-        if let Some(old) = target.as_ref().and_then(Target::media_id).and_then(|id| media.remove(id)) {
-            (*slot, *info) = old;
-        }
+        let (mut slot, mut info) = existing.unwrap_or_default();
         if slot.target != target {
-            if let (Some(Target::MediaInput { id: a, file: old }), Some(Target::MediaInput { id: b, file })) = (&slot.target, &target) {
-                if a == b && old.path == file.path && old.channels == file.channels && old.seek_serial == file.seek_serial && old.position_ms == file.position_ms {
-                    if let Some(endpoint) = &mut slot.media { endpoint.transport(file); }
-                    info.target = target.clone(); slot.target = target;
-                    continue;
-                }
+            match (&slot.target, &target) {
+                (Some(Target::MediaInput { file: old, .. }), Some(Target::MediaInput { file, .. }))
+                    if old.path == file.path && old.channels == file.channels && old.seek_serial == file.seek_serial && old.position_ms == file.position_ms => {
+                        if let Some(endpoint) = &mut slot.media { endpoint.transport(file); }
+                    }
+                _ => { slot = Slot::default(); info = StreamInfo::default(); }
             }
-            *slot = Slot { target: target.clone(), ..Default::default() };
-            *info = StreamInfo { target, ..Default::default() };
-        } else if !same_scope {
-            slot.node_meter = PeakWindow::default();
-            slot.capture_meters.clear();
-            info.pending.fill(0.0);
-            info.levels.clear();
-            info.source_levels.clear();
+            slot.target = target.clone();
+            info.target = target;
         }
+        slots.push(slot);
+        infos.push(info);
     }
 }
 
@@ -765,8 +955,30 @@ fn assign(slots: &mut Vec<Slot>, infos: &mut Vec<StreamInfo>, targets: Vec<Optio
 /// are opened again.
 fn watch(slots: &mut [Slot], infos: &mut [StreamInfo], dt: f32) {
     for (slot, info) in slots.iter_mut().zip(infos) {
-        if slot.rt.is_none() {
-            continue;
+        info.diagnostics.last_event_ms = slot.last_event.map(|when| when.elapsed().as_millis() as u64);
+        let Some(rt) = &slot.rt else { continue; };
+        let stats = &mut info.diagnostics;
+        let before = (stats.xruns, stats.underruns, stats.overwritten_frames, stats.warnings, stats.discarded_frames);
+        let mut buffer = rt.buf.lock().unwrap();
+        if let Some(port) = &buffer.port {
+            port.heartbeat(info);
+            port.collect(&mut info.diagnostics);
+        }
+        let stats = &mut info.diagnostics;
+        info.dropouts += stats.underruns - before.1;
+        stats.underruns += std::mem::take(&mut buffer.underruns);
+        stats.missing_frames += std::mem::take(&mut buffer.missing);
+        stats.overwritten_frames += std::mem::take(&mut buffer.overwritten);
+        stats.discarded_frames += std::mem::take(&mut buffer.discarded);
+        stats.depth_frames = buffer.total_depth().round() as usize;
+        stats.target_frames = buffer.depth(0.5).round() as usize;
+        stats.capacity_frames = buffer.capacity() - TAPS;
+        stats.drift_ppm = (-buffer.drift * 1_000_000.0).round() as i32;
+        info.dropouts += std::mem::take(&mut buffer.dropouts);
+        drop(buffer);
+        if before != (stats.xruns, stats.underruns, stats.overwritten_frames, stats.warnings, stats.discarded_frames) {
+            slot.last_event = Some(Instant::now());
+            stats.last_event_ms = Some(0);
         }
         let moved = info.frames.saturating_sub(slot.seen);
         slot.seen = info.frames;
@@ -803,9 +1015,9 @@ fn recover_asio_groups(
         if !std::mem::take(&mut slot.asio_recover_group) { continue; }
         let Some(uid) = slot.asio_uid() else { continue };
         let DeviceRetry::After(when) = slot.retry else { continue };
-        let group = groups.entry(uid.to_owned()).or_insert((when, slot.asio_failures));
+        let group = groups.entry(uid.to_owned()).or_insert((when, slot.failures));
         group.0 = group.0.max(when);
-        group.1 = group.1.max(slot.asio_failures);
+        group.1 = group.1.max(slot.failures);
     }
     if groups.is_empty() { return; }
     for (slot, info) in sources.iter_mut().zip(source_info).chain(monitors.iter_mut().zip(monitor_info)) {
@@ -817,11 +1029,13 @@ fn recover_asio_groups(
             info.ticket = 0;
             info.state = StreamState::Failed;
             info.error = "ASIO 拓扑已变化，正在重新连接同一驱动的音频流。".into();
+            info.diagnostics.last_error.clone_from(&info.error);
+            slot.last_event = Some(Instant::now());
             info.latency = None;
         }
         let deadline = match slot.retry { DeviceRetry::After(old) => old.max(when), DeviceRetry::Ready => when };
         slot.retry = DeviceRetry::After(deadline);
-        slot.asio_failures = slot.asio_failures.max(failures);
+        slot.failures = slot.failures.max(failures);
     }
 }
 
@@ -864,7 +1078,7 @@ fn reopen(
             .name("audio-open".into())
             .spawn(move || {
                 let held = match open(
-                    side, &target, index, ticket, &shared, with_input, engine_rate,
+                    side, &target, with_input, engine_rate,
                     #[cfg(windows)]
                     bridge.as_ref(),
                 ) {
@@ -888,7 +1102,7 @@ fn reopen(
                         if failure.is_none() {
                             failure = match &stream {
                                 DeviceStream::Network(s) => s.error(),
-                                DeviceStream::Physical { errors, .. } => errors.try_recv().ok(),
+                                DeviceStream::Physical { errors, .. } => errors.try_recv().ok().map(|error| error.to_string()),
                                 #[cfg(all(windows, feature = "windows-legacy-io"))]
                                 DeviceStream::Legacy { _stream } => _stream.error(),
                                 #[cfg(any(windows, target_os="linux"))]
@@ -897,10 +1111,17 @@ fn reopen(
                                 DeviceStream::Native { .. } => None,
                             };
                         }
+                        #[cfg(all(windows, feature = "windows-asio"))]
+                        if let DeviceStream::Physical { asio_lease: Some(lease), .. } = &stream {
+                            if failure.is_some() { lease.store(false, Ordering::Release); }
+                            if !lease.load(Ordering::Acquire) && failure.is_none() {
+                                failure = Some("ASIO 驱动正在重新连接。".into());
+                            }
+                        }
                         if let Some(error) = failure.as_ref() {
                             let mut state = shared.lock().unwrap();
                             let list = match side { Side::Source => &mut state.sources, Side::Monitor => &mut state.monitors };
-                            if let Some(info) = list.get_mut(index).filter(|i| i.ticket == ticket) {
+                            if let Some(info) = list.iter_mut().find(|info| info.ticket == ticket) {
                                 // If the first exchange fails immediately, let Opened be processed
                                 // first so it cannot overwrite the stream's error.
                                 if !info.state.accepts_callbacks() {
@@ -938,6 +1159,7 @@ fn reopen(
 #[derive(Default)]
 struct MixClock {
     capture: Option<(u64, u64, Instant)>, // stream ticket, frames written, last delivery
+    fallback: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -948,17 +1170,26 @@ struct CapturePace {
 }
 
 impl MixClock {
+    #[cfg(test)]
     fn schedule(&mut self, sources: &[Slot], now: Instant, timed: usize) -> (usize, Option<CapturePace>) {
-        let live_clock = self.capture.and_then(|(ticket, _, _)| sources.iter().enumerate()
+        let candidates: Vec<_> = sources.iter().enumerate()
+            .filter(|(_, slot)| slot.target.as_ref().is_some_and(|target| target.media_id().is_none()))
+            .map(|(index, _)| index).collect();
+        self.schedule_from(sources, now, timed, &candidates)
+    }
+
+    fn schedule_from(&mut self, sources: &[Slot], now: Instant, timed: usize, candidates: &[usize]) -> (usize, Option<CapturePace>) {
+        self.fallback = false;
+        let candidates = || candidates.iter().map(|&index| (index, &sources[index]));
+        let live_clock = self.capture.and_then(|(ticket, _, _)| candidates()
             .find(|(_, slot)| slot.ticket == ticket && slot.rt.is_some()));
         let clock = live_clock.or_else(|| {
-            let mut assigned = sources.iter().enumerate().filter(|(_, s)| s.target.as_ref().is_some_and(|t| t.media_id().is_none()));
+            let mut assigned = candidates();
             let first = assigned.next()?;
             if assigned.next().is_none() { return Some(first); }
             #[cfg(windows)]
-            if sources.iter().filter_map(|slot| slot.target.as_ref()).filter(|target| target.media_id().is_none())
-                .all(|target| matches!(target, Target::Virtual { .. })) {
-                return sources.iter().enumerate().find(|(_, slot)| slot.rt.is_some());
+            if candidates().all(|(_, slot)| matches!(slot.target, Some(Target::Virtual { .. }))) {
+                return candidates().find(|(_, slot)| slot.rt.is_some());
             }
             None
         });
@@ -979,6 +1210,7 @@ impl MixClock {
         let frames = if now.duration_since(*last).as_secs_f64() > deadline || buf.jump || (buf.starved && buf.fade > 0.0) {
             // A missing callback must not freeze the graph or effect tails.
             // Normal reads fade to silence and count the loss once.
+            self.fallback = true;
             timed
         } else {
             buf.ready_frames()
@@ -1018,15 +1250,21 @@ impl OutputClock {
         if self.ticket != ticket {
             if let Some(old) = self.ticket.and_then(|ticket| monitors.iter().find(|slot| slot.ticket == ticket))
                 .and_then(|slot| slot.rt.as_ref()) {
-                old.buf.lock().unwrap().output_wake = None;
+                let mut buffer = old.buf.lock().unwrap();
+                buffer.output_wake = None;
+                buffer.set_wake(false);
             }
             *self = Self { ticket, ..Self::default() };
         }
         let Some((index, _, rt)) = selected else { return (None, None); };
         let mut buf = rt.buf.lock().unwrap();
         buf.output_wake.get_or_insert_with(thread::current);
+        buf.set_wake(true);
         if self.callbacks != buf.played {
             self.callbacks = buf.played;
+            if !self.driving && self.last_delivery.is_some() {
+                buf.deliver();
+            }
             self.last_delivery = Some(now);
             self.coasted = 0;
         }
@@ -1039,6 +1277,8 @@ impl OutputClock {
                 // Refilling its entire lead from the graph on reconnection
                 // would drain the live sources and interrupt unrelated sinks.
                 for channel in &mut buf.chans { channel.fill(0.0); }
+                buf.last_signal.fill(None);
+                if let Some(port) = &buf.port { port.suspend(); }
                 buf.pos = (buf.written as f64 - buf.output_lead()).max(BEHIND as f64);
                 buf.last.fill(0.0);
                 buf.drift = 0.0;
@@ -1051,7 +1291,7 @@ impl OutputClock {
         }
         self.driving = true;
         buf.drift = 0.0;
-        let depth = buf.written as f64 - buf.pos;
+        let depth = buf.total_depth();
         let frames = ((buf.output_lead() - depth).ceil() as usize).min(buf.writer_rate as usize / 4);
         let pace = OutputPace { index, block: buf.block };
         // The loss timeout exceeds peer headroom. After one expected
@@ -1073,7 +1313,7 @@ impl OutputClock {
         }.min(buf.writer_rate as usize / 4);
         if advance > frames {
             self.coasted += advance;
-            let limit = (buf.output_lead() + buf.block + 1.0).min((CAP - TAPS) as f64);
+            let limit = (buf.output_lead() + buf.block + 1.0).min((buf.capacity() - TAPS) as f64);
             let skip = depth + advance as f64 > limit;
             return (Some((advance, pace)), skip.then_some(index));
         }
@@ -1096,12 +1336,18 @@ struct Mixer {
     suspended_output: Option<usize>,
 }
 
+#[cfg(test)]
 fn mix(sources: &[Slot], monitors: &[Slot], graph: &Graph, mixer: &mut Mixer, frames: usize, dt: f32, pace: Option<CapturePace>) {
+    mixer.flow.prepare(graph, monitors.len());
+    mix_route(sources, monitors, graph, mixer, frames, dt, pace, None);
+}
+
+fn mix_route(sources: &[Slot], monitors: &[Slot], graph: &Graph, mixer: &mut Mixer, frames: usize, dt: f32, pace: Option<CapturePace>, route: Option<&Route>) {
     let mut stride = 0;
     mixer.offsets.clear();
     mixer.widths.clear();
-    for slot in sources {
-        let channels = slot.channels();
+    for (index, slot) in sources.iter().enumerate() {
+        let channels = if route.is_some_and(|route| !route.sources[index]) { 0 } else { slot.channels() };
         mixer.offsets.push(stride);
         mixer.widths.push(channels);
         stride += channels;
@@ -1111,6 +1357,7 @@ fn mix(sources: &[Slot], monitors: &[Slot], graph: &Graph, mixer: &mut Mixer, fr
     mixer.source_drop.clear();
     mixer.source_drop.resize(sources.len(), 0);
     for (index, slot) in sources.iter().enumerate() {
+        if route.is_some_and(|route| !route.sources[index]) { continue; }
         let from = mixer.offsets[index];
         if let Some(file) = &slot.media {
             if frames > 0 { file.read(&mut mixer.inputs[from..], stride, frames); }
@@ -1118,6 +1365,7 @@ fn mix(sources: &[Slot], monitors: &[Slot], graph: &Graph, mixer: &mut Mixer, fr
         }
         let Some(rt) = &slot.rt else { continue; };
         let mut buffer = rt.buf.lock().unwrap();
+        buffer.set_wake(pace.is_some_and(|clock| clock.source == index));
         if pace.is_some_and(|clock| clock.source == index) {
             buffer.drift = 0.0;
             buffer.peer = PeerBlock::None;
@@ -1128,19 +1376,27 @@ fn mix(sources: &[Slot], monitors: &[Slot], graph: &Graph, mixer: &mut Mixer, fr
             buffer.steer(if block.is_some() { frames as f32 / mixer.flow.rate() as f32 } else { dt });
         }
         if frames > 0 { buffer.read(&mut mixer.inputs[from..], frames, stride); }
+        #[cfg(all(windows, feature = "windows-asio"))]
+        if frames > 0 {
+            for &channel in &slot.blocked_lanes {
+                for sample in mixer.inputs[from + channel..].iter_mut().step_by(stride) { *sample = 0.0; }
+            }
+        }
         mixer.source_drop[index] = buffer.dropouts;
     }
 
     // Resolve graph changes off the Core Audio/CPAL callbacks. In particular,
     // an effect processes its block with no stream buffer locked.
     let input = flow::Input { samples: &mixer.inputs, stride, offsets: &mixer.offsets, widths: &mixer.widths };
-    mixer.flow.prepare(graph, monitors.len());
-    mixer.flow.render(graph, &input, frames);
-    mixer.telemetry.record(graph.scope, mixer.flow.bus(), graph.out_channels, graph.master, frames);
+    mixer.flow.render_route(graph, &input, frames, route);
+    if route.is_none_or(|route| route.bus) {
+        mixer.telemetry.record(graph.scope, mixer.flow.bus(), graph.out_channels, graph.master, frames);
+    }
 
     mixer.mon_peak.resize_with(monitors.len(), Vec::new);
     mixer.mon_drop.resize(monitors.len(), 0);
     for (index, slot) in monitors.iter().enumerate() {
+        if route.is_some_and(|route| !route.monitors[index]) { continue; }
         let peaks = &mut mixer.mon_peak[index];
         peaks.clear();
         mixer.mon_drop[index] = 0;
@@ -1180,6 +1436,7 @@ fn mix(sources: &[Slot], monitors: &[Slot], graph: &Graph, mixer: &mut Mixer, fr
         for frame in mixer.playback.chunks_exact(rt.channels) {
             buffer.push(frame);
         }
+        buffer.deliver();
         mixer.mon_drop[index] = buffer.dropouts;
     }
 }
@@ -1280,7 +1537,16 @@ impl Kernel {
         if step <= 1.0 {
             Arc::clone(FULL_BAND.get_or_init(|| Arc::new(Kernel::new(0.5))))
         } else {
-            Arc::new(Kernel::new(0.5 / step))
+            static FILTERS: Mutex<Vec<(u64, std::sync::Weak<Kernel>)>> = Mutex::new(Vec::new());
+            let mut filters = FILTERS.lock().unwrap();
+            filters.retain(|(_, kernel)| kernel.strong_count() != 0);
+            let key = step.to_bits();
+            if let Some(kernel) = filters.iter().find(|entry| entry.0 == key).and_then(|entry| entry.1.upgrade()) {
+                return kernel;
+            }
+            let kernel = Arc::new(Kernel::new(0.5 / step));
+            filters.push((key, Arc::downgrade(&kernel)));
+            kernel
         }
     }
 
@@ -1352,6 +1618,20 @@ enum PeerBlock {
 
 /// A buffer between a writer that runs at its own pace and the mixer.
 struct Elastic {
+    #[cfg(all(windows, feature = "windows-asio"))]
+    asio_lease: Option<std::sync::Weak<AtomicBool>>,
+    port: Option<Arc<Port>>,
+    transfer: Vec<f32>,
+    last_signal: Vec<Option<u64>>,
+    fade_step: f32,
+    recent_block: f64,
+    recent_frames: f64,
+    overwritten: u64,
+    discarded: u64,
+    held_at: Option<u64>,
+    missing: u64,
+    underruns: u64,
+    recovering: bool,
     /// The samples of every channel, twice over: the second copy lets a run
     /// of taps be read without wrapping.
     chans: Vec<Vec<f32>>,
@@ -1365,7 +1645,6 @@ struct Elastic {
     step: f64,
     /// Scheduling headroom and kernel lookahead, in frames of the writer.
     margin: f64,
-    /// Largest device callback, in writer frames.
     block: f64,
     /// Set only on the capture buffer pacing this mixer. Set/read under the
     /// same lock as the samples so a notification cannot outrun a write.
@@ -1399,8 +1678,23 @@ impl Elastic {
     /// `writer_rate` is the rate of the writer.
     fn new(channels: usize, step: f64, writer_rate: f64) -> Self {
         let margin = (AHEAD + 1) as f64 + (BUFFER_HEADROOM * writer_rate).ceil();
+        let capacity = CAP.max((margin as usize + TAPS + 8192 * step.max(1.0).ceil() as usize).next_power_of_two()).min(65536);
         Self {
-            chans: vec![vec![0.0; 2 * CAP]; channels],
+            #[cfg(all(windows, feature = "windows-asio"))]
+            asio_lease: None,
+            port: None,
+            transfer: Vec::new(),
+            last_signal: vec![None; channels],
+            fade_step: (1.0 / (FADE_SECONDS * writer_rate / step).round().max(1.0)) as f32,
+            recent_block: 0.0,
+            recent_frames: 0.0,
+            overwritten: 0,
+            discarded: 0,
+            held_at: None,
+            missing: 0,
+            underruns: 0,
+            recovering: false,
+            chans: vec![vec![0.0; 2 * capacity]; channels],
             kernel: Kernel::for_step(step),
             writer_rate,
             written: 0,
@@ -1425,21 +1719,28 @@ impl Elastic {
         self.chans.len()
     }
 
+    fn capacity(&self) -> usize { self.chans[0].len() / 2 }
+
     fn observe_callback(&mut self, frames: usize, side: Side) {
         let block = match side {
             Side::Source => frames as f64,
             Side::Monitor => (frames as f64 * self.step).ceil(),
         };
-        // A stream can occasionally deliver larger blocks. Keep enough room
-        // for its largest block without retuning on every short callback.
+        self.recent_block = self.recent_block.max(block);
+        self.recent_frames += block;
         self.block = self.block.max(block);
+        if self.recent_frames >= self.writer_rate * 5.0 {
+            self.block = self.recent_block;
+            self.recent_frames = 0.0;
+            self.recent_block = 0.0;
+        }
     }
 
     /// A read must finish its whole request. An independent producer also
     /// sweeps through all callback phases: reserve its mean (half) block
     /// for steering and a whole block when priming from an unknown phase.
     fn output_lead(&self) -> f64 {
-        (self.margin + 2.0 * self.block).min((CAP - TAPS) as f64)
+        (self.margin + 2.0 * self.block).min((self.capacity() - TAPS) as f64)
     }
 
     fn depth(&self, producer_share: f64) -> f64 {
@@ -1456,7 +1757,7 @@ impl Elastic {
             PeerBlock::Writes(batch) => (self.block, batch),
             PeerBlock::Reads(request) => (request.ceil(), self.block),
         };
-        (self.margin + request + batch * producer_share).min((CAP - TAPS) as f64)
+        (self.margin + request + batch * producer_share).min((self.capacity() - TAPS) as f64)
     }
 
     fn ready_frames(&self) -> usize {
@@ -1466,15 +1767,19 @@ impl Elastic {
     }
 
     fn push(&mut self, frame: &[f32]) {
-        if self.written as f64 - self.pos >= (CAP - TAPS) as f64 {
+        let capacity = self.capacity();
+        if self.written as f64 - self.pos >= (capacity - TAPS) as f64 {
             // Until it repositions, the reader fades from its cached frame;
             // keep recording the live tail rather than replaying stale audio.
             self.jump = true;
+            self.overwritten += 1;
         }
-        let at = (self.written as usize) & (CAP - 1);
-        for (ch, v) in self.chans.iter_mut().zip(frame) {
-            ch[at] = *v;
-            ch[at + CAP] = *v;
+        let at = (self.written as usize) & (capacity - 1);
+        for ((channel, signal), &sample) in self.chans.iter_mut().zip(&mut self.last_signal).zip(frame) {
+            let sample = if sample.is_finite() { sample } else { 0.0 };
+            if sample != 0.0 { *signal = Some(self.written); }
+            channel[at] = sample;
+            channel[at + capacity] = sample;
         }
         self.written += 1;
     }
@@ -1494,7 +1799,7 @@ impl Elastic {
         if self.starved || self.fade < 1.0 {
             return;
         }
-        let depth = self.written as f64 - self.pos;
+        let depth = self.total_depth();
         // Above the wanted depth the reader speeds up, below it it slows down.
         let target = self.depth(0.5);
         let error = ((target - depth) / target) as f32;
@@ -1505,11 +1810,13 @@ impl Elastic {
     /// Read `frames` frames into `out`, whose channels sit `stride` apart.
     fn read(&mut self, out: &mut [f32], frames: usize, stride: usize) {
         let prefill = self.depth(1.0);
+        let capacity = self.capacity();
         for n in 0..frames {
             let depth = self.written as f64 - self.pos;
             // A buffer that was empty waits until it holds what it should.
             if self.starved && !self.jump && self.fade == 0.0 && depth >= prefill {
                 self.starved = false;
+                self.recovering = false;
                 if self.wake_mixer.is_none() {
                     self.pos = self.written as f64 - prefill;
                 }
@@ -1517,20 +1824,24 @@ impl Elastic {
             let quiet = self.jump || self.starved || self.pos.floor() + AHEAD as f64 >= self.written as f64;
             if quiet && !self.starved {
                 self.starved = true;
+                self.recovering = true;
                 self.dropouts += 1;
+                if !self.jump { self.underruns += 1; }
+                self.drift = 0.0;
             }
             let base = n * stride;
             if quiet {
+                if self.recovering { self.missing += 1; }
                 for (ch, last) in self.last.iter().enumerate() {
                     out[base + ch] = last * self.fade;
                 }
-                self.fade -= FADE_STEP;
+                self.fade -= self.fade_step;
                 if self.fade <= 0.0 {
                     self.fade = 0.0;
                     if self.jump {
                         self.jump = false;
                         let live_depth = if self.wake_mixer.is_some() {
-                            ((AHEAD + 1) as f64 + self.block).min((CAP - TAPS) as f64)
+                            ((AHEAD + 1) as f64 + self.block).min((capacity - TAPS) as f64)
                         } else { prefill };
                         self.pos = self.written as f64 - live_depth;
                     }
@@ -1542,8 +1853,10 @@ impl Elastic {
             let phase = at as usize;
             let between = (at - phase as f64) as f32;
             for ch in 0..self.chans.len() {
-                let v = if at == 0.0 && self.step <= 1.0 {
-                    self.chans[ch][i as usize & (CAP - 1)]
+                let v = if self.last_signal[ch].is_none_or(|last| last + (BEHIND as u64) < i as u64) {
+                    0.0
+                } else if at == 0.0 && self.step <= 1.0 {
+                    self.chans[ch][i as usize & (capacity - 1)]
                 } else {
                     self.sample(ch, i as usize, phase, between)
                 };
@@ -1552,11 +1865,12 @@ impl Elastic {
             }
             self.pos += self.step * (1.0 - f64::from(self.drift));
             if self.fade < 1.0 {
-                self.fade = (self.fade + FADE_STEP).min(1.0);
+                self.fade = (self.fade + self.fade_step).min(1.0);
             }
         }
     }
 
+    #[cfg(test)]
     fn playback(&mut self, samples: &mut [f32], frames: usize, width: usize) {
         self.played += frames as u64;
         if let Some(mixer) = &self.output_wake { mixer.unpark(); }
@@ -1567,7 +1881,7 @@ impl Elastic {
 
     /// One channel at a whole frame `i`, `phase` of the way to the next one.
     fn sample(&self, ch: usize, i: usize, phase: usize, between: f32) -> f32 {
-        let from = i.wrapping_sub(BEHIND) & (CAP - 1);
+        let from = i.wrapping_sub(BEHIND) & (self.capacity() - 1);
         let x = &self.chans[ch][from..from + TAPS];
         let (a, b) = (self.kernel.row(phase), self.kernel.row(phase + 1));
         #[cfg(all(windows, target_arch = "x86_64"))]
@@ -1614,125 +1928,27 @@ fn sinc_dot_products(samples: &[f32], first: &[f32], second: &[f32]) -> (f32, f3
 
 // --- the streams -------------------------------------------------------------
 
-/// What a stream reports while it runs.
-struct Tap {
-    buf: Arc<Mutex<Elastic>>,
-    shared: Arc<Mutex<Shared>>,
-    side: Side,
-    index: usize,
-    ticket: u64,
-    live: Arc<AtomicBool>,
-    /// Frames moved since the last report.
-    frames: u64,
-    /// The loudest sample of every channel since the last report.
-    held: Vec<f32>,
-    scratch: Vec<f32>,
-}
-
 impl Tap {
-    fn new(buf: &Arc<Mutex<Elastic>>, shared: &Arc<Mutex<Shared>>, side: Side, index: usize,
-        ticket: u64, live: &Arc<AtomicBool>) -> Self {
-        Self {
-            buf: Arc::clone(buf), shared: Arc::clone(shared), side, index, ticket,
-            live: Arc::clone(live), frames: 0, held: Vec::new(), scratch: Vec::new(),
-        }
-    }
-
-    /// Capture: the device hands over some frames.
     fn capture(&mut self, data: &cpal::Data, format: SampleFormat) {
+        if !self.live.load(Ordering::Relaxed) { return; }
+        let start = Instant::now();
         let mut scratch = std::mem::take(&mut self.scratch);
         to_f32(format, data, &mut scratch);
         self.capture_samples(&scratch);
+        self.report(start, scratch.len() / self.width());
         self.scratch = scratch;
     }
 
-    fn capture_samples(&mut self, samples: &[f32]) {
-        let mut buf = self.buf.lock().unwrap();
-        let width = buf.width();
-        let frames = samples.len() / width.max(1);
-        if width > 0 {
-            buf.observe_callback(frames, Side::Source);
-            if self.held.len() != width {
-                self.held.resize(width, 0.0);
-            }
-            for samples in samples.chunks_exact(width) {
-                for (peak, v) in self.held.iter_mut().zip(samples) {
-                    *peak = peak.max(v.abs());
-                }
-                buf.push(samples);
-            }
-            self.frames += frames as u64;
-            if let Some(mixer) = &buf.wake_mixer { mixer.unpark(); }
-        }
-        drop(buf);
-        self.report(frames);
-    }
-
-    /// Playback: the device asks for some frames.
     fn playback(&mut self, data: &mut cpal::Data, format: SampleFormat) {
-        let mut buf = self.buf.lock().unwrap();
-        let width = buf.width();
-        // The buffer of a callback is counted in samples, frames times channels.
-        let frames = data.len() / width.max(1);
-        self.scratch.clear();
-        self.scratch.resize(frames * width, 0.0);
-        buf.playback(&mut self.scratch, frames, width);
-        drop(buf);
-        from_f32(format, data, &self.scratch);
-        self.frames += frames as u64;
-        self.report(frames);
-    }
-
-    fn playback_samples(&mut self, output: &mut [f32], clip: bool) {
-        let mut buf = self.buf.lock().unwrap();
-        let width = buf.width();
-        let frames = output.len() / width;
-        buf.playback(output, frames, width);
-        drop(buf);
-        if clip {
-            output.iter_mut().for_each(|sample| *sample = sample.clamp(-1.0, 1.0));
-        }
-        self.frames += frames as u64;
-        self.report(frames);
-    }
-
-    /// Hand the counters to the engine. If the engine is reading them right
-    /// now they wait for the next call.
-    fn report(&mut self, callback_frames: usize) {
-        let Ok(mut s) = self.shared.try_lock() else {
-            return;
-        };
-        let info = match self.side {
-            Side::Source => s.sources.get_mut(self.index),
-            Side::Monitor => s.monitors.get_mut(self.index),
-        };
-        let Some(info) = info else {
-            return;
-        };
-        if info.ticket != self.ticket || !info.state.accepts_callbacks() { return; }
-        #[cfg(all(windows, feature = "windows-asio"))]
-        if info.state == StreamState::Starting && self.frames > 0 {
-            info.state = StreamState::Running;
-        }
-        if self.side == Side::Source && info.pending.len() == self.held.len() {
-            for (pending, peak) in info.pending.iter_mut().zip(&self.held) {
-                *pending = pending.max(*peak);
-            }
-            self.held.fill(0.0);
-        }
-        info.frames += self.frames;
-        info.buffer_frames = Some(callback_frames);
-        self.frames = 0;
-    }
-
-}
-
-/// Run something on a tap, unless the stream it belongs to is already gone.
-fn with(tap: &Mutex<Tap>, what: impl FnOnce(&mut Tap)) {
-    if let Ok(mut tap) = tap.lock() {
-        if tap.live.load(Ordering::Relaxed) {
-            what(&mut tap);
-        }
+        let start = Instant::now();
+        let frames = data.len() / self.width();
+        let mut scratch = std::mem::take(&mut self.scratch);
+        scratch.resize(data.len(), 0.0);
+        if self.live.load(Ordering::Relaxed) { self.playback_samples(&mut scratch, false); }
+        else { scratch.fill(0.0); }
+        from_f32(format, data, &scratch);
+        self.scratch = scratch;
+        self.report(start, frames);
     }
 }
 
@@ -1814,7 +2030,7 @@ fn from_f32(format: SampleFormat, data: &mut cpal::Data, from: &[f32]) {
 }
 
 fn open(
-    side: Side, target: &Target, index: usize, ticket: u64, shared: &Arc<Mutex<Shared>>,
+    side: Side, target: &Target,
     _with_input: bool, engine_rate: u32,
     #[cfg(windows)] bridge: Option<&crate::virtual_audio::BridgeAccess>,
 ) -> Result<Opened, String> {
@@ -1823,12 +2039,12 @@ fn open(
             #[cfg(target_os = "macos")]
             if _with_input { crate::virtual_audio::input_permission(side == Side::Source)?; }
             let open_device = |device: &Device| match side {
-                Side::Source => open_input(device, index, ticket, shared, engine_rate),
-                Side::Monitor => open_output(device, index, ticket, shared, engine_rate),
+                Side::Source => open_input(device, engine_rate),
+                Side::Monitor => open_output(device, engine_rate),
             };
             #[cfg(all(windows, feature = "windows-legacy-io"))]
             if legacy_windows_device(id) {
-                return open_callback_stream(side, target, index, ticket, shared, engine_rate, bridge);
+                return open_callback_stream(side, target, engine_rate, bridge);
             }
             #[cfg(all(windows, not(feature = "windows-legacy-io")))]
             if legacy_windows_device(id) {
@@ -1853,6 +2069,7 @@ fn open(
             if id.host() == cpal::HostId::Asio {
                 return asio::with_device(&id, |device, lease| {
                     let mut opened = open_device(device)?;
+                    opened.handle.buf.lock().unwrap().asio_lease = Some(Arc::downgrade(&lease));
                     if let DeviceStream::Physical { asio_lease, .. } = &mut opened.stream {
                         *asio_lease = Some(lease);
                     }
@@ -1868,20 +2085,20 @@ fn open(
         #[cfg(any(windows, target_os="macos", target_os="linux"))]
         Target::Network { .. } | Target::System | Target::Application(_) | Target::Virtual { .. } => {
             open_callback_stream(
-                side, target, index, ticket, shared, engine_rate,
+                side, target, engine_rate,
                 #[cfg(windows)]
                 bridge,
             )
         }
         #[cfg(not(any(windows, target_os="macos", target_os="linux")))]
-        Target::Network { .. } => open_callback_stream(side, target, index, ticket, shared, engine_rate),
+        Target::Network { .. } => open_callback_stream(side, target, engine_rate),
         #[cfg(not(any(windows, target_os="macos", target_os="linux")))]
         _ => Err("当前平台无法发布自定义系统端点。".into()),
     }
 }
 
 fn open_callback_stream(
-    side: Side, target: &Target, index: usize, ticket: u64, shared: &Arc<Mutex<Shared>>, engine_rate: u32,
+    side: Side, target: &Target, engine_rate: u32,
     #[cfg(windows)] bridge: Option<&crate::virtual_audio::BridgeAccess>,
 ) -> Result<Opened, String> {
     #[cfg(any(windows, target_os="macos", target_os="linux"))]
@@ -1897,15 +2114,23 @@ fn open_callback_stream(
     let on_frames = {
         let tap = Arc::clone(&tap);
         move |input: Option<&[f32]>, output: Option<&mut [f32]>| {
-            let mut tap = tap.lock().unwrap();
+            let Ok(mut tap) = tap.try_lock() else {
+                if let Some(output) = output { output.fill(0.0); }
+                return;
+            };
+            let start = Instant::now();
             if let Some(input) = input {
                 if let Some(tap) = tap.as_mut().filter(|tap| tap.live.load(Ordering::Relaxed)) {
                     tap.capture_samples(input);
+                    tap.report(start, input.len() / tap.width());
                 }
             }
             if let Some(output) = output {
                 match tap.as_mut().filter(|tap| tap.live.load(Ordering::Relaxed)) {
-                    Some(tap) => tap.playback_samples(output, clip_output),
+                    Some(tap) => {
+                        tap.playback_samples(output, clip_output);
+                        tap.report(start, output.len() / tap.width());
+                    }
                     None => output.fill(0.0),
                 }
             }
@@ -1948,14 +2173,15 @@ fn open_callback_stream(
     };
     let buf = Arc::new(Mutex::new(Elastic::new(channels, from / to, from)));
     let live = Arc::new(AtomicBool::new(true));
-    *tap.lock().unwrap() = Some(Tap::new(&buf, shared, side, index, ticket, &live));
+    let prepared = Tap::new(&mut buf.lock().unwrap(), &live);
+    *tap.lock().unwrap() = Some(prepared);
     Ok(Opened { stream, handle: Handle {
         buf, channels, sample_rate: rate, network_buffer,
         live,
     } })
 }
 
-fn open_input(device: &Device, index: usize, ticket: u64, shared: &Arc<Mutex<Shared>>, engine_rate:u32) -> Result<Opened, String> {
+fn open_input(device: &Device, engine_rate:u32) -> Result<Opened, String> {
     let supported = device.default_input_config().map_err(|err| err.to_string())?;
     let format = supported.sample_format();
     let config = physical_config(device, supported, true)?;
@@ -1968,14 +2194,15 @@ fn open_input(device: &Device, index: usize, ticket: u64, shared: &Arc<Mutex<Sha
         rate,
     )));
     let live = Arc::new(AtomicBool::new(true));
-    let tap = Arc::new(Mutex::new(Tap::new(&buf, shared, Side::Source, index, ticket, &live)));
+    let mut tap = Tap::new(&mut buf.lock().unwrap(), &live);
+    let port = tap.port.clone();
     let (error_tx, errors) = std::sync::mpsc::sync_channel(1);
     let stream = device
         .build_input_stream_raw(
             config,
             format,
-            move |data, _| with(&tap, |tap| tap.capture(data, format)),
-            physical_errors(device, error_tx),
+            move |data, _| tap.capture(data, format),
+            physical_errors(device.id().ok(), port, error_tx),
             None,
         )
         .map_err(|err| err.to_string())?;
@@ -1997,7 +2224,7 @@ fn open_input(device: &Device, index: usize, ticket: u64, shared: &Arc<Mutex<Sha
     })
 }
 
-fn open_output(device: &Device, index: usize, ticket: u64, shared: &Arc<Mutex<Shared>>, engine_rate:u32) -> Result<Opened, String> {
+fn open_output(device: &Device, engine_rate:u32) -> Result<Opened, String> {
     let supported = device.default_output_config().map_err(|err| err.to_string())?;
     let format = supported.sample_format();
     let config = physical_config(device, supported, false)?;
@@ -2010,14 +2237,15 @@ fn open_output(device: &Device, index: usize, ticket: u64, shared: &Arc<Mutex<Sh
         f64::from(engine_rate),
     )));
     let live = Arc::new(AtomicBool::new(true));
-    let tap = Arc::new(Mutex::new(Tap::new(&buf, shared, Side::Monitor, index, ticket, &live)));
+    let mut tap = Tap::new(&mut buf.lock().unwrap(), &live);
+    let port = tap.port.clone();
     let (error_tx, errors) = std::sync::mpsc::sync_channel(1);
     let stream = device
         .build_output_stream_raw(
             config,
             format,
-            move |data: &mut cpal::Data, _| with(&tap, |tap| tap.playback(data, format)),
-            physical_errors(device, error_tx),
+            move |data: &mut cpal::Data, _| tap.playback(data, format),
+            physical_errors(device.id().ok(), port, error_tx),
             None,
         )
         .map_err(|err| err.to_string())?;
@@ -2039,18 +2267,20 @@ fn open_output(device: &Device, index: usize, ticket: u64, shared: &Arc<Mutex<Sh
     })
 }
 
-fn physical_errors(_device: &Device, errors: std::sync::mpsc::SyncSender<String>) -> impl FnMut(cpal::Error) + Send + 'static {
+fn physical_errors(_id: Option<cpal::DeviceId>, port: Arc<Port>, errors: std::sync::mpsc::SyncSender<cpal::Error>) -> impl FnMut(cpal::Error) + Send + 'static {
     #[cfg(all(windows, feature = "windows-asio"))]
-    let mut asio = _device.id().ok().filter(|id| id.host() == cpal::HostId::Asio)
+    let mut asio = _id.filter(|id| id.host() == cpal::HostId::Asio)
         .map(|id| asio::StreamErrors::new(&id, Instant::now()));
-    move |error| {
+    move |error: cpal::Error| {
+        if port.recoverable(error.kind()) { return; }
         #[cfg(all(windows, feature = "windows-asio"))]
         if asio.as_mut().is_some_and(|filter| !filter.should_report(&error, Instant::now())) {
+            port.warning();
             return;
         }
         // A one-shot reset must survive mixer-lock contention or a driver
         // reporting it before the engine consumes Opened. Never block the callback.
-        let _ = errors.try_send(error.to_string());
+        let _ = errors.try_send(error);
     }
 }
 
@@ -2137,6 +2367,33 @@ mod tests {
     }
 
     #[test]
+    fn xruns_keep_delivering_and_leave_the_fatal_channel_free() {
+        let live = Arc::new(AtomicBool::new(true));
+        let mut buffer = Elastic::new(1, 1.0, 48_000.0);
+        let mut tap = Tap::new(&mut buffer, &live);
+        let (sender, errors) = std::sync::mpsc::sync_channel(1);
+        let mut report = physical_errors(None, tap.port.clone(), sender);
+        let mut info = StreamInfo::default();
+        for _ in 0..100 {
+            report(cpal::Error::new(cpal::ErrorKind::Xrun));
+            tap.capture_samples(&[0.25; 64]);
+            tap.report(Instant::now(), 64);
+            buffer.service(Side::Source);
+        }
+        report(cpal::Error::new(cpal::ErrorKind::RealtimeDenied));
+        report(cpal::Error::new(cpal::ErrorKind::DeviceChanged));
+        assert!(errors.try_recv().is_err());
+        report(cpal::Error::new(cpal::ErrorKind::StreamInvalidated));
+        report(cpal::Error::new(cpal::ErrorKind::DeviceNotAvailable));
+        assert_eq!(errors.try_recv().unwrap().kind(), cpal::ErrorKind::StreamInvalidated);
+        assert!(errors.try_recv().is_err());
+        tap.port.heartbeat(&mut info);
+        tap.port.collect(&mut info.diagnostics);
+        tap.port.collect(&mut info.diagnostics);
+        assert_eq!((info.diagnostics.xruns, info.diagnostics.warnings, info.frames, buffer.written), (100, 2, 6400, 6400));
+    }
+
+    #[test]
     fn stream_details_use_negotiated_rate_and_last_callback_frames() {
         let shared = Arc::new(Mutex::new(Shared::default()));
         let mut graph = Graph::default();
@@ -2146,7 +2403,7 @@ mod tests {
             &mut graph, &mut inputs, &mut outputs, &shared);
         let buf = Arc::new(Mutex::new(Elastic::new(2, 48_000.0 / f64::from(ENGINE_RATE), 48_000.0)));
         let live = Arc::new(AtomicBool::new(true));
-        let mut tap = Tap::new(&buf, &shared, Side::Source, 0, 0, &live);
+        let mut tap = Tap::new(&mut buf.lock().unwrap(), &live);
         handle(Cmd::Opened { side: Side::Source, index: 0, ticket: 0, result: Ok(Handle {
             buf, live, channels: 2, sample_rate: 48_000, network_buffer: None,
         }) }, &mut graph, &mut inputs, &mut outputs, &shared);
@@ -2155,9 +2412,12 @@ mod tests {
         // both callbacks' frames but only the latest callback's buffer size.
         let held = shared.lock().unwrap();
         tap.capture_samples(&[0.0; 128 * 2]);
+        tap.report(Instant::now(), 128);
         drop(held);
         tap.capture_samples(&[0.0; 256 * 2]);
-        let state = shared.lock().unwrap();
+        tap.report(Instant::now(), 256);
+        let mut state = shared.lock().unwrap();
+        watch(&mut inputs, &mut state.sources, SILENT_LIMIT);
         let stream = &state.sources[0];
         assert_eq!((stream.sample_rate, stream.channels, stream.buffer_frames, stream.frames),
             (Some(48_000), Some(2), Some(256), 384));
@@ -2181,10 +2441,11 @@ mod tests {
             }) }, &mut graph, &mut inputs, &mut outputs, &shared);
             assert_eq!(shared.lock().unwrap().monitors[0].state, StreamState::Starting);
             if ticket == 2 {
-                let mut tap = Tap::new(&buf, &shared, Side::Monitor, 0, ticket, &live);
+                let mut tap = Tap::new(&mut buf.lock().unwrap(), &live);
                 tap.playback_samples(&mut [0.0; 1024], true);
-                assert_eq!(shared.lock().unwrap().monitors[0].state, StreamState::Running);
+                tap.report(Instant::now(), 512);
                 watch(&mut outputs, &mut shared.lock().unwrap().monitors, 0.0);
+                assert_eq!(shared.lock().unwrap().monitors[0].state, StreamState::Running);
             }
             let mut stats = shared.lock().unwrap();
             watch(&mut outputs, &mut stats.monitors, SILENT_LIMIT);
@@ -2230,7 +2491,7 @@ mod tests {
             buf: Arc::new(Mutex::new(Elastic::new(2, 1.0, 48_000.0))),
             live: Arc::clone(&live), channels: 2, sample_rate: 48_000, network_buffer: None,
         });
-        source[0].asio_failures = 4;
+        source[0].failures = 4;
         input_info[0].sample_rate = Some(48_000);
         input_info[0].frames = 240_000;
         source[0].failed_at(&mut input_info[0], now);

@@ -318,7 +318,9 @@ fn node_levels_follow_the_rendered_signal_through_faders_mutes_and_bus_removal()
     s.edit(json!({"op":"profile.start"}));
     let t = wait_levels(&s, &[
         (&src, [0.125, 0.]), ("effect:1", [0.0625, 0.]), ("effect:2", [0., 0.125]),
-        ("bus", [0.03125, 0.]), (&sink, [0.015625, 0.03125]),
+        // L goes through the bus; R is wired directly from the source.
+        // The bus fader must never be applied to that second route.
+        ("bus", [0.03125, 0.]), (&sink, [0.015625, 0.0625]),
     ]);
     let raw = t["streams"].as_array().unwrap().iter().find(|r| r["node"] == src).unwrap();
     assert!((raw["levels"][0]["peak"].as_f64().unwrap() - 0.25).abs() < 0.0001);
@@ -331,7 +333,7 @@ fn node_levels_follow_the_rendered_signal_through_faders_mutes_and_bus_removal()
     wait_levels(&s, &[(&src, [0.; 2]), ("effect:1", [0.; 2]), ("effect:2", [0.; 2]), ("bus", [0.; 2]), (&sink, [0.; 2])]);
     s.edit(json!({"op":"node.update","node":src,"patch":{"muted":false}}));
     s.edit(json!({"op":"node.update","node":"bus","patch":{"muted":true}}));
-    wait_levels(&s, &[(&src, [0.125, 0.]), ("bus", [0.; 2]), (&sink, [0.; 2])]);
+    wait_levels(&s, &[(&src, [0.125, 0.]), ("bus", [0.; 2]), (&sink, [0., 0.0625])]);
 
     s.edit(json!({"op":"node.remove","node":"bus"}));
     let t = wait_levels(&s, &[(&sink, [0., 0.0625]), ("effect:2", [0., 0.125])]);
@@ -349,8 +351,10 @@ fn node_levels_follow_the_rendered_signal_through_faders_mutes_and_bus_removal()
         for ch in 0..2 { peak[ch] = peak[ch].max(frame[ch].abs()); }
     }
     assert!((peak[0] - 0.015625).abs() < 0.0001 && (peak[1] - 0.0625).abs() < 0.0001);
-    // The larger right-hand amplitude only exists after deleting the muted bus.
-    assert!(pcm.iter().filter(|f| f[1].abs() > 0.04).all(|f| f[0] == 0.));
+    // Confirm both states in the actual recording, not only the meter:
+    // a 4:1 direct/bus level ratio, then the direct path alone.
+    assert!(pcm.iter().any(|f| f[0].abs() > 0.01 && (f[1] - 4.0 * f[0]).abs() < 0.0001));
+    assert!(pcm.iter().any(|f| f[1].abs() > 0.04 && f[0] == 0.));
     println!("997 Hz, recorded L/R peaks {peak:?}, {} frames", pcm.len());
 }
 

@@ -21,7 +21,200 @@ fn input_slot(rate: f64, channels: usize) -> Slot {
 }
 
 #[test]
+fn timing_tail_needs_a_full_window_and_expires_old_spikes() {
+    let times = port::WorkTimes::default();
+    times.record(900);
+    times.record(240);
+    for _ in 0..1021 { times.record(40); }
+    assert_eq!(times.p999(), None);
+    times.record(41);
+    assert_eq!(times.p999(), Some(240));
+    times.record(41);
+    assert_eq!(times.p999(), Some(41));
+}
+
+#[test]
+fn overflowed_capture_queue_rejoins_at_new_samples_not_the_old_recording() {
+    let mut buffer = Elastic::new(1, 1.0, 48_000.);
+    let mut tap = Tap::new(&mut buffer, &Arc::new(AtomicBool::new(true)));
+    let capacity = buffer.capacity();
+    tap.capture_samples(&vec![0.5; capacity + 1]);
+    tap.report(Instant::now(), 240);
+    buffer.service(Side::Source);
+    assert_eq!(buffer.discarded, capacity as u64);
+    assert_eq!(buffer.dropouts, 1);
+    tap.capture_samples(&[-0.5; 2048]);
+    tap.report(Instant::now(), 240);
+    buffer.service(Side::Source);
+    let mut audio = [0.; 256];
+    buffer.read(&mut audio, 256, 1);
+    assert!(audio.iter().all(|sample| *sample <= 0.));
+    assert!(audio[255] < -0.49);
+}
+
+#[test]
+fn independent_output_pauses_cannot_replay_the_frozen_queue_or_ratchet_delay() {
+    let mut buffer = Elastic::new(2, 1.0, 48_000.);
+    let live = Arc::new(AtomicBool::new(true));
+    let mut tap = Tap::new(&mut buffer, &live);
+    let mut block = [0.; 480];
+    for tick in 0..200 {
+        if !(30..130).contains(&tick) {
+            tap.playback_samples(&mut block, true);
+            tap.report(Instant::now(), 240);
+            if tick == 25 { assert!(block[0] > 0.35); }
+            if tick >= 130 {
+                assert!(block.iter().all(|sample| *sample <= 0.001), "old PCM replay at {tick}");
+            }
+            if tick >= 145 { assert!(block[0] < -0.35, "route still silent at {tick}"); }
+        }
+        buffer.service(Side::Monitor);
+        for _ in 0..240 { buffer.push(&[if tick < 130 { 0.4 } else { -0.4 }; 2]); }
+        buffer.deliver();
+    }
+    assert_eq!(buffer.dropouts, 1);
+    assert!(buffer.total_depth() < 1500.);
+}
+
+#[test]
+fn port_queues_hold_a_minute_of_cross_rate_playback_and_camera_delivery() {
+    for (input_block, output_block, width, rate, ppm) in [
+        (1024, 512, 8, 44_100., 1000.), (480, 1024, 2, 48_000., -1000.),
+        (1024, 128, 8, 44_100., -500.), (1024, 512, 32, 44_100., 500.),
+    ] {
+        let source = input_slot(48_000., 1);
+        let mut monitor = input_slot(rate, width);
+        monitor.target = Some(Target::Device("separate-output".into()));
+        let input = source.rt.as_ref().unwrap();
+        let output = monitor.rt.as_ref().unwrap();
+        *output.buf.lock().unwrap() = Elastic::new(width, 44_100. / rate, 44_100.);
+        let mut capture = Tap::new(&mut input.buf.lock().unwrap(), &input.live);
+        let mut render = Tap::new(&mut output.buf.lock().unwrap(), &output.live);
+        let graph = Graph {
+            wires: (0..2).map(|channel| Wire {
+                from: Source { device: 0, channel: 0 },
+                to: Monitor { device: 0, channel },
+            }).collect(),
+            source_gain: vec![1.0], monitor_gain: vec![1.0],
+            ..Default::default()
+        };
+        let mut mixer = Mixer::default();
+        mixer.flow.prepare(&graph, 1);
+        let mut clock = MixClock::default();
+        let input_period = input_block as f64 / 48_000.;
+        let output_period = output_block as f64 / (rate * (1. + ppm * 1e-6));
+        let start = Instant::now();
+        let mut next_input = 0.0_f64;
+        let mut next_output = output_period * 0.37;
+        let samples = vec![0.25; input_block];
+        let mut block = vec![0.; output_block * width];
+        while next_input.min(next_output) < 60. {
+            if next_output < next_input {
+                render.playback_samples(&mut block, true);
+                render.report(start + Duration::from_secs_f64(next_output), output_block);
+                if next_output > 0.5 {
+                    assert!(block.chunks_exact(width).all(|frame| frame[0] > 0.24 && frame[0] == frame[1]
+                        && frame[2..].iter().all(|value| *value == 0.0)), "gap at {next_output:.4}s, {ppm} ppm");
+                }
+                next_output += output_period;
+                continue;
+            }
+            let now = start + Duration::from_secs_f64(next_input);
+            capture.capture_samples(&samples);
+            capture.report(now, input_block);
+            input.buf.lock().unwrap().service(Side::Source);
+            output.buf.lock().unwrap().service(Side::Monitor);
+            let sources = std::slice::from_ref(&source);
+            let monitors = std::slice::from_ref(&monitor);
+            let (mut frames, pace) = clock.schedule_from(sources, now, 220, &[0]);
+            while frames != 0 {
+                let chunk = frames.min(RENDER_BLOCK);
+                mix_route(sources, monitors, &graph, &mut mixer, chunk, chunk as f32 / ENGINE_RATE, pace, None);
+                frames -= chunk;
+            }
+            next_input += input_period;
+        }
+        let mut diagnostics = Diagnostics::default();
+        render.port.collect(&mut diagnostics);
+        assert_eq!(diagnostics.underruns, 0);
+        assert_eq!(output.buf.lock().unwrap().dropouts, 0);
+    }
+}
+
+#[test]
+fn an_unwired_output_cannot_take_over_the_connected_mix() {
+    let mut graph = Graph {
+        output_clock: Some(0),
+        wires: vec![Wire { from: Source { device: 0, channel: 0 }, to: Monitor { device: 1, channel: 0 } }],
+        ..Default::default()
+    };
+    assert_eq!(graph.connected_output_clock(), None);
+    graph.output_clock = Some(1);
+    assert_eq!(graph.connected_output_clock(), Some(1));
+}
+
+#[test]
+fn reordering_endpoints_preserves_the_live_stream_and_rejects_a_late_open() {
+    let mut slots = vec![input_slot(48_000., 1), input_slot(48_000., 1)];
+    slots[0].ticket = 10;
+    slots[1].ticket = 20;
+    slots[0].target = Some(Target::Device("removed".into()));
+    let before = slots[1].rt.as_ref().unwrap().live.clone();
+    let mut infos = vec![StreamInfo::default(), StreamInfo::default()];
+    infos[1].diagnostics.xruns = 9;
+    infos[1].ticket = 20;
+    let target = slots[1].target.clone();
+    assign(&mut slots, &mut infos, vec![target], true);
+    assert_eq!(slots[0].ticket, 20);
+    assert!(Arc::ptr_eq(&before, &slots[0].rt.as_ref().unwrap().live));
+    let shared = Mutex::new(Shared { sources: infos, ..Default::default() });
+    let stale = input_slot(48_000., 1).rt.unwrap();
+    let old_live = stale.live.clone();
+    handle(Cmd::Opened { side: Side::Source, index: 0, ticket: 10, result: Ok(stale) },
+        &mut Graph::default(), &mut slots, &mut vec![], &shared);
+    assert!(!old_live.load(Ordering::Relaxed));
+    assert!(before.load(Ordering::Relaxed));
+    assert_eq!(shared.lock().unwrap().sources[0].diagnostics.xruns, 9);
+}
+
+#[cfg(all(windows, feature = "windows-asio"))]
+#[test]
+fn reordered_asio_microphone_stays_silent_and_a_timeout_invalidates_the_shared_driver() {
+    let mut source = input_slot(44_100., 4);
+    source.target = Some(Target::Device("asio:fixture".into()));
+    let graph = Graph {
+        wires: vec![Wire { from: Source { device: 0, channel: 2 }, to: Monitor { device: 0, channel: 0 } }],
+        source_gain: vec![1.0],
+        monitor_gain: vec![1.0],
+        ..Default::default()
+    };
+    let names = |labels: [&str; 4]| Some(labels.into_iter().map(String::from).collect());
+    let original = names(["Realtek L", "Realtek R", "Camera L", "Camera R"]);
+    source.verify_input_layout(0, &graph, original.clone(), 4);
+    source.verify_input_layout(0, &graph, names(["Camera L", "Camera R", "Realtek L", "Realtek R"]), 4);
+    assert_eq!(source.blocked_lanes, [2]);
+    let lease = Arc::new(AtomicBool::new(true));
+    {
+        let mut buffer = source.rt.as_ref().unwrap().buf.lock().unwrap();
+        buffer.asio_lease = Some(Arc::downgrade(&lease));
+        buffer.observe_callback(128, Side::Source);
+        for _ in 0..2048 { buffer.push(&[0.1, 0.1, 0.75, 0.75]); }
+    }
+    let mut mixer = Mixer::default();
+    let output = input_slot(44_100., 1);
+    mix(std::slice::from_ref(&source), std::slice::from_ref(&output), &graph, &mut mixer, 256, 0.005, None);
+    assert!(mixer.inputs.chunks_exact(4).all(|frame| frame[2] == 0.));
+    assert!(mixer.inputs.chunks_exact(4).any(|frame| frame[3] > 0.7));
+    assert!(mixer.playback.iter().all(|&sample| sample == 0.));
+    source.verify_input_layout(0, &graph, original, 4);
+    assert!(source.blocked_lanes.is_empty());
+    source.failed(&mut StreamInfo::default());
+    assert!(!lease.load(Ordering::Acquire));
+}
+
+#[test]
 fn aligned_full_band_reads_are_exact_but_downsampling_still_filters() {
+    assert!(Arc::ptr_eq(&Kernel::for_step(48_000.0 / 44_100.0), &Kernel::for_step(96_000.0 / 88_200.0)));
     assert!(Arc::ptr_eq(&Kernel::for_step(1.0), &Kernel::for_step(0.5)));
     for step in [1.0, 2.0] {
         let mut buffer = Elastic::new(2, step, 48_000.0);
@@ -40,6 +233,178 @@ fn aligned_full_band_reads_are_exact_but_downsampling_still_filters() {
             assert!(out.iter().all(|sample| sample.abs() < 0.001));
         }
     }
+}
+
+#[test]
+fn split_routes_share_neither_capture_demand_nor_the_playback_deadline() {
+    let mut sources = [input_slot(48_000.0, 1), input_slot(48_000.0, 1)];
+    let mut outputs = [input_slot(44_100.0, 8), input_slot(48_000.0, 2)];
+    let mut graph = Graph {
+        output_clock: Some(0),
+        wires: vec![
+            Wire { from: Source { device: 0, channel: 0 }, to: Monitor { device: 0, channel: 0 } },
+            Wire { from: Source { device: 1, channel: 0 }, to: Monitor { device: 1, channel: 0 } },
+            Wire { from: Source { device: 1, channel: 0 }, to: Monitor { device: 1, channel: 1 } },
+        ],
+        source_gain: vec![1.0; 2], monitor_gain: vec![1.0; 2],
+        ..Default::default()
+    };
+    let mut mixer = Mixer::default();
+    mixer.flow.prepare(&graph, outputs.len());
+    let mut taps = Vec::new();
+    for (index, slot) in sources.iter_mut().chain(outputs.iter_mut()).enumerate() {
+        slot.ticket = index as u64 + 1;
+        let stream = slot.rt.as_ref().unwrap();
+        let mut buffer = stream.buf.lock().unwrap();
+        if index >= 2 {
+            *buffer = Elastic::new(stream.channels, 44_100.0 / f64::from(stream.sample_rate), 44_100.0);
+        }
+        taps.push(Tap::new(&mut buffer, &stream.live));
+    }
+    let mut routes = Route::compile(&graph, &sources, &outputs, &mixer.flow.stages(), &mut vec![]);
+    assert_eq!(routes.len(), 2);
+    let mut master = OutputClock::default();
+    let mut stats = ClockReport::default();
+    let start = Instant::now();
+    for tick in 0..700 {
+        let now = start + TICK * tick;
+        for tap in &mut taps[..2] {
+            tap.capture_samples(&[0.375; 240]);
+            tap.report(Instant::now(), 240);
+        }
+        if tick % 2 == 0 && !(100..106).contains(&tick) && !(200..230).contains(&tick) && !(400..500).contains(&tick) {
+            let mut primary = [0.0; 441 * 8];
+            taps[2].playback_samples(&mut primary, true);
+            taps[2].report(Instant::now(), 441);
+            assert!(primary.chunks_exact(8).all(|frame| frame[1..].iter().all(|value| *value == 0.0)));
+            if tick == 230 || tick == 500 { assert!(primary.iter().all(|value| *value == 0.0)); }
+            if tick > 550 { assert!(primary[0] > 0.35); }
+        }
+        let mut mic = [0.0; 480];
+        taps[3].playback_samples(&mut mic, false);
+        taps[3].report(Instant::now(), 240);
+        if tick > 20 {
+            assert!(mic.chunks_exact(2).all(|frame| frame[0] > 0.36 && frame[0] == frame[1]), "tick {tick}");
+        }
+        for (slots, side) in [(&sources, Side::Source), (&outputs, Side::Monitor)] {
+            for slot in slots { slot.rt.as_ref().unwrap().buf.lock().unwrap().service(side); }
+        }
+        let (demand, suspended) = master.schedule(Some(0), &outputs, now);
+        for route in &mut routes {
+            let demand = demand.filter(|_| route.monitors[0]);
+            mixer.output_pace = demand.map(|(_, pace)| pace);
+            mixer.suspended_output = suspended;
+            let (requested, pace) = demand.map(|(frames, _)| (frames, None))
+                .unwrap_or_else(|| route.clock.schedule_from(&sources, now, 220, &route.candidates));
+            let mut remaining = route.budget(requested, 44_100, 441.0, &mut stats);
+            while remaining > 0 {
+                let block = remaining.min(RENDER_BLOCK);
+                mix_route(&sources, &outputs, &graph, &mut mixer, block, block as f32 / ENGINE_RATE, pace, Some(route));
+                remaining -= block;
+            }
+        }
+    }
+    let mut diagnostics = Diagnostics::default();
+    taps[3].port.collect(&mut diagnostics);
+    assert_eq!((diagnostics.underruns, diagnostics.missing_frames), (0, 0));
+    assert!(routes[1].frames.abs_diff(154_350) < 300);
+    graph.wires.push(Wire { from: Source { device: 0, channel: 0 }, to: Monitor { device: 1, channel: 0 } });
+    assert_eq!(Route::compile(&graph, &sources, &outputs, &mixer.flow.stages(), &mut routes).len(), 1);
+}
+
+/// One virtual playback feeds a muted 8-channel driver and headphones,
+/// while one camera microphone independently feeds both sides of a virtual mic.
+/// Stalling the muted driver's callbacks must not stall either audible branch.
+#[test]
+fn muted_driver_on_a_shared_bus_cannot_block_headphones_or_the_separate_microphone() {
+    let mut sources = [input_slot(48_000., 1), input_slot(48_000., 2)];
+    let mut outputs = [input_slot(44_100., 8), input_slot(48_000., 2), input_slot(44_100., 2)];
+    let mut graph = Graph {
+        source_gain: vec![1.0; 2], monitor_gain: vec![0.0, 1.0, 1.0],
+        out_channels: 2, master: 1.0, ..Default::default()
+    };
+    for channel in 0..2 {
+        graph.wires.extend([
+            Wire { from: Source { device: 0, channel: 0 }, to: Monitor { device: 1, channel } },
+            Wire { from: Source { device: 1, channel }, to: OutputIn { channel } },
+            Wire { from: Output { channel }, to: Monitor { device: 0, channel } },
+            Wire { from: Output { channel }, to: Monitor { device: 2, channel } },
+        ]);
+    }
+    let mut mixer = Mixer::default();
+    mixer.flow.prepare(&graph, outputs.len());
+    let mut taps = Vec::new();
+    for (index, slot) in sources.iter_mut().chain(outputs.iter_mut()).enumerate() {
+        slot.ticket = index as u64 + 1;
+        slot.target = Some(Target::Device(format!("endpoint-{index}")));
+        let stream = slot.rt.as_ref().unwrap();
+        let mut buffer = stream.buf.lock().unwrap();
+        if index >= 2 {
+            *buffer = Elastic::new(stream.channels, 44_100. / f64::from(stream.sample_rate), 44_100.);
+        }
+        taps.push(Tap::new(&mut buffer, &stream.live));
+    }
+    let mut routes = Route::compile(&graph, &sources, &outputs, &mixer.flow.stages(), &mut vec![]);
+    assert_eq!(routes.len(), 2);
+    let mut stats = ClockReport::default();
+    let start = Instant::now();
+    let mut next = [0.0_f64, 0.0003, 0.0017, 0.003, 0.001];
+    let frames = [480, 1024, 128, 1024, 441];
+    let rates = [48_000., 48_000., 44_093., 48_009., 44_103.];
+    let mut pcm = vec![vec![0.375; 480], [0.25, -0.125].repeat(1024),
+        vec![0.; 128 * 8], vec![0.; 1024 * 2], vec![0.; 441 * 2]];
+    for tick in 0..30_000 {
+        let ms = tick as f64 / 1000.;
+        let now = start + Duration::from_millis(tick);
+        for i in 0..5 {
+            if next[i] > ms { continue; }
+            next[i] += frames[i] as f64 / rates[i];
+            if i == 2 && (5000..5500).contains(&tick) { continue; }
+            if i < 2 {
+                taps[i].capture_samples(&pcm[i]);
+            } else {
+                taps[i].playback_samples(&mut pcm[i], true);
+                if i == 2 {
+                    assert!(pcm[i].iter().all(|sample| *sample == 0.0));
+                } else if tick > 500 {
+                    let expected = if i == 3 { [0.375, 0.375] } else { [0.25, -0.125] };
+                    assert!(pcm[i].chunks_exact(2).all(|pair| (pair[0] - expected[0]).abs() < 0.001
+                        && (pair[1] - expected[1]).abs() < 0.001), "endpoint {i}, {tick}ms");
+                }
+            }
+            taps[i].report(now, frames[i]);
+        }
+        for (slots, side) in [(sources.as_slice(), Side::Source), (outputs.as_slice(), Side::Monitor)] {
+            for slot in slots { slot.rt.as_ref().unwrap().buf.lock().unwrap().service(side); }
+        }
+        for route in &mut routes {
+            let (requested, pace) = route.clock.schedule_from(&sources, now, 44, &route.candidates);
+            let mut left = route.budget(requested, 44_100, pace.map_or(0., |p| p.block), &mut stats);
+            loop {
+                let block = left.min(RENDER_BLOCK);
+                mix_route(&sources, &outputs, &graph, &mut mixer, block, 0.001, pace, Some(route));
+                left -= block;
+                if left == 0 { break; }
+            }
+        }
+    }
+    assert!(outputs[0].rt.as_ref().unwrap().buf.lock().unwrap().discarded > 0);
+    for i in 1..3 {
+        let mut stats = Diagnostics::default();
+        taps[i+2].port.collect(&mut stats);
+        assert_eq!((stats.underruns, stats.missing_frames), (0, 0));
+        assert_eq!(outputs[i].rt.as_ref().unwrap().buf.lock().unwrap().dropouts, 0);
+    }
+}
+
+#[test]
+fn burst_size_expires_and_the_maximum_clock_lead_fits() {
+    let mut buffer = Elastic::new(1, 1.0, 192_000.0);
+    buffer.observe_callback(4096, Side::Monitor);
+    assert_eq!(buffer.output_lead(), buffer.margin + 8192.0);
+    for _ in 0..4000 { buffer.observe_callback(512, Side::Monitor); }
+    assert_eq!(buffer.block, 512.0);
+    assert!((buffer.fade_step * 384.0 - 1.0).abs() < 0.001);
 }
 
 #[test]

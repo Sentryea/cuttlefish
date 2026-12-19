@@ -37,6 +37,44 @@ fn close(actual: f64, expected: f64) {
 }
 
 #[test]
+fn cached_route_budget_only_charges_timer_driven_branches() {
+    let mut state = Shared {
+        sources: vec![info(1., 1.), info(2., 2.)],
+        monitors: vec![info(1., 1.), info(2., 2.)],
+        readings: Readings {
+            rate: 48_000,
+            graph: Some(Arc::new(Graph {
+                wires: (0..2).map(|device| wire(
+                    Source { device, channel: 0 },
+                    Monitor { device, channel: 0 },
+                )).collect(),
+                ..Default::default()
+            })),
+            timed_outputs: vec![true, false],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut cache = Cache::default();
+    let timed = cache.resolve(&state);
+    assert_eq!(timed.path, [Node::Source(0), Node::Monitor(0)]);
+    close(timed.total_ms.unwrap(), 9.);
+    state.sources[0].frames += 512;
+    let reused = cache.resolve(&state);
+    close(reused.total_ms.unwrap(), 9.);
+    state.readings.timed_outputs[0] = false;
+    let capture = cache.resolve(&state);
+    assert_eq!(capture.path, [Node::Source(1), Node::Monitor(1)]);
+    close(capture.total_ms.unwrap(), 8.);
+    state.monitors[1].latency.as_mut().unwrap().ring_ms = 12.;
+    close(cache.resolve(&state).total_ms.unwrap(), 18.);
+    state.sources[1].state = StreamState::Failed;
+    assert_eq!(cache.resolve(&state).status, "partial");
+    Arc::make_mut(state.readings.graph.as_mut().unwrap()).wires.truncate(1);
+    close(cache.resolve(&state).total_ms.unwrap(), 4.);
+}
+
+#[test]
 fn parallel_paths_take_the_longest_whole_route_and_ignore_disconnected_nodes() {
     let graph = Graph {
         effects: vec![effect(1), effect(2), effect(99)],
@@ -115,6 +153,22 @@ fn parallel_paths_take_the_longest_whole_route_and_ignore_disconnected_nodes() {
         ]
     );
     assert!(report.unknowns.is_empty());
+    assert_eq!(report.routes.len(), 2);
+    assert_eq!(
+        report.routes[0].path,
+        [Node::Source(0), Node::Effect(2), Node::Bus, Node::Monitor(0)]
+    );
+    close(report.routes[0].total_ms.unwrap(), 29.);
+    assert_eq!(
+        report.routes[1].path,
+        [Node::Source(0), Node::Effect(1), Node::Bus, Node::Monitor(0)]
+    );
+    close(report.routes[1].total_ms.unwrap(), 24.);
+    assert_eq!(report.routes[1].hops.len(), 4);
+    close(report.routes[1].hops[0].delay_ms.unwrap(), 5.);
+    close(report.routes[1].hops[1].delay_ms.unwrap(), 5.);
+    close(report.routes[1].hops[2].delay_ms.unwrap(), 0.);
+    close(report.routes[1].hops[3].delay_ms.unwrap(), 9.);
 }
 
 #[test]

@@ -3,8 +3,9 @@
 use super::{Graph, Shared, StreamInfo, StreamState, Target};
 use crate::profile::{self, EffectKind, Endpoint, Node, Stage};
 use std::collections::HashMap;
+use std::sync::Arc;
 
-#[derive(Clone, Debug, Default, serde::Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize)]
 pub struct StreamBuffer {
     /// One observed maximum callback period, as a callback-phase budget.
     pub callback_ms: f64,
@@ -28,18 +29,80 @@ pub struct Unknown {
     pub reason: &'static str,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EffectLatency {
     pub id: u64,
     pub frames: Option<u64>,
     pub unknown: Option<&'static str>,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct RouteHop {
+    pub node: Node,
+    pub delay_ms: Option<f64>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct RouteReport {
+    pub status: &'static str,
+    pub total_ms: Option<f64>,
+    pub known_ms: f64,
+    pub input_ms: f64,
+    pub nodes_ms: f64,
+    pub output_ms: f64,
+    pub scheduling_ms: f64,
+    pub path: Vec<Node>,
+    pub hops: Vec<RouteHop>,
+    pub unknowns: Vec<Unknown>,
+    pub exclusions: Vec<&'static str>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Readings {
+    pub graph: Option<Arc<Graph>>,
+    pub rate: u32,
+    pub effects: Vec<EffectLatency>,
+    pub timed_outputs: Vec<bool>,
+}
+
+#[derive(Default)]
+pub(super) struct Cache {
+    readings: Readings,
+    streams: Vec<(StreamState, Option<usize>, Option<StreamBuffer>)>,
+    report: Report,
+}
+
+impl Cache {
+    pub(super) fn resolve(&mut self, state: &Shared) -> Report {
+        let current = &state.readings;
+        if current.rate == 0 { return Report::default(); }
+        let Some(graph) = &current.graph else { return Report::default() };
+        let streams = || state.sources.iter().chain(&state.monitors);
+        let unchanged = self.readings.graph.as_ref().is_some_and(|old| Arc::ptr_eq(old, graph))
+            && self.readings.rate == current.rate
+            && self.readings.effects == current.effects
+            && self.readings.timed_outputs == current.timed_outputs
+            && self.streams.len() == state.sources.len() + state.monitors.len()
+            && streams().zip(&self.streams).all(|(stream, (state, channels, buffer))| {
+                stream.state == *state && stream.channels == *channels && stream.latency == *buffer
+            });
+        if !unchanged {
+            self.readings.clone_from(current);
+            self.streams.clear();
+            self.streams.extend(streams().map(|info| (info.state, info.channels, info.latency.clone())));
+            self.report = estimate_by_output(graph, state, &current.effects, current.rate, |index| {
+                if current.timed_outputs.get(index) == Some(&true) { super::TICK.as_secs_f64() * 1000.0 } else { 0.0 }
+            });
+        }
+        self.report.clone()
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Report {
     /// Guard positional stream indices while a saved edit is reaching the mixer.
     /// This is internal provenance, not a serialized protocol field.
-    pub graph: Option<Graph>,
+    pub graph: Option<Arc<Graph>>,
     pub sample_rate: u32,
     pub status: &'static str,
     pub total_ms: Option<f64>,
@@ -51,6 +114,7 @@ pub struct Report {
     pub path: Vec<Node>,
     pub unknowns: Vec<Unknown>,
     pub exclusions: Vec<&'static str>,
+    pub routes: Vec<RouteReport>,
 }
 
 impl Default for Report {
@@ -68,6 +132,7 @@ impl Default for Report {
             path: Vec::new(),
             unknowns: Vec::new(),
             exclusions: Vec::new(),
+            routes: Vec::new(),
         }
     }
 }
@@ -79,12 +144,30 @@ struct Path {
     output: f64,
     scheduling: f64,
     path: Vec<Node>,
+    hops: Vec<RouteHop>,
     unknowns: Vec<Unknown>,
     exclusions: Vec<&'static str>,
 }
 impl Path {
     fn total(&self) -> f64 {
         self.input + self.nodes + self.output + self.scheduling
+    }
+    fn status(&self) -> &'static str {
+        if self.unknowns.is_empty() {
+            "estimated"
+        } else if self.unknowns.iter().all(|i| {
+            matches!(
+                i.reason,
+                "stream-not-ready"
+                    | "callback-unobserved"
+                    | "processor-not-ready"
+                    | "network-packets-unobserved"
+            )
+        }) {
+            "warming-up"
+        } else {
+            "partial"
+        }
     }
     fn issue(&mut self, node: Node, reason: &'static str) {
         let issue = Unknown { node, reason };
@@ -97,9 +180,31 @@ impl Path {
             self.exclusions.push(reason);
         }
     }
-    fn append(&mut self, node: Node) {
+    fn append_hop(&mut self, node: Node, delay_ms: Option<f64>) {
         if self.path.last() != Some(&node) {
             self.path.push(node);
+            self.hops.push(RouteHop { node, delay_ms });
+        } else if let Some(last) = self.hops.last_mut() {
+            last.delay_ms = match (last.delay_ms, delay_ms) {
+                (Some(a), Some(b)) => Some(a + b),
+                _ => None,
+            };
+        }
+    }
+    fn to_route_report(&self) -> RouteReport {
+        let total = self.total();
+        RouteReport {
+            status: self.status(),
+            total_ms: self.unknowns.is_empty().then_some(total),
+            known_ms: total,
+            input_ms: self.input,
+            nodes_ms: self.nodes,
+            output_ms: self.output,
+            scheduling_ms: self.scheduling,
+            path: self.path.clone(),
+            hops: self.hops.clone(),
+            unknowns: self.unknowns.clone(),
+            exclusions: self.exclusions.clone(),
         }
     }
 }
@@ -125,12 +230,13 @@ fn merge(into: &mut Option<Path>, mut candidate: Path) {
 }
 
 fn stream(path: &mut Path, info: Option<&StreamInfo>, node: Node, input: bool) {
-    path.append(node);
     let Some(info) = info else {
+        path.append_hop(node, None);
         path.issue(node, "stream-unavailable");
         return;
     };
     if info.state != StreamState::Running {
+        path.append_hop(node, None);
         path.issue(
             node,
             match info.state {
@@ -145,18 +251,22 @@ fn stream(path: &mut Path, info: Option<&StreamInfo>, node: Node, input: bool) {
         Some(Target::MediaInput { .. } | Target::MediaOutput { .. }) => {
             // Decode-ahead does not delay the file's sample timeline; async
             // encoding does not delay the timeline accepted by the recorder.
+            path.append_hop(node, Some(0.0));
             path.exclude("file-codec-and-storage");
         }
         _ => {
             let Some(buffer) = &info.latency else {
+                path.append_hop(node, None);
                 path.issue(node, "callback-unobserved");
                 return;
             };
+            let delay = buffer.total();
             if input {
-                path.input += buffer.total();
+                path.input += delay;
             } else {
-                path.output += buffer.total();
+                path.output += delay;
             }
+            path.append_hop(node, buffer.unknowns.is_empty().then_some(delay));
             for &reason in &buffer.unknowns {
                 path.issue(node, reason);
             }
@@ -175,7 +285,7 @@ fn crosses_channels(kind: &EffectKind) -> bool {
         EffectKind::Extension { stages, .. } => stages
             .iter()
             .any(|s| matches!(s,Stage::Reverb { mix, .. } if *mix > 0.0)),
-        EffectKind::Vst3 { .. } | EffectKind::Hosted { .. } => true,
+        EffectKind::Vst3 { .. } | EffectKind::Hosted { .. } | EffectKind::VoiceChanger(_) => true,
         _ => false,
     }
 }
@@ -189,16 +299,26 @@ pub fn estimate(
     rate: u32,
     scheduling_ms: f64,
 ) -> Report {
+    estimate_by_output(graph, shared, effects, rate, |_| scheduling_ms)
+}
+
+fn estimate_by_output(
+    graph: &Graph,
+    shared: &Shared,
+    effects: &[EffectLatency],
+    rate: u32,
+    scheduling: impl Fn(usize) -> f64,
+) -> Report {
+    const MAX_BRANCHES_PER_CHANNEL: usize = 32;
+    const MAX_ROUTES: usize = 64;
     let mut values: HashMap<(Node, usize), Path> = HashMap::new();
+    let mut branches: HashMap<(Node, usize), Vec<Path>> = HashMap::new();
     for wire in &graph.wires {
         if let Endpoint::Source { device, channel } = wire.from {
             values
                 .entry((Node::Source(device), channel))
                 .or_insert_with(|| {
-                    let mut path = Path {
-                        scheduling: scheduling_ms,
-                        ..Default::default()
-                    };
+                    let mut path = Path::default();
                     stream(
                         &mut path,
                         shared.sources.get(device),
@@ -212,18 +332,75 @@ pub fn estimate(
                         .is_some_and(|width| channel >= width)
                     {
                         path.issue(Node::Source(device), "stream-unavailable");
+                        if let Some(last) = path.hops.last_mut() {
+                            last.delay_ms = None;
+                        }
                     }
                     path
                 });
+            if let Some(path) = values.get(&(Node::Source(device), channel)) {
+                branches
+                    .entry((Node::Source(device), channel))
+                    .or_insert_with(|| vec![path.clone()]);
+            }
         }
     }
     let Some(order) = profile::execution_order(&graph.effects, &graph.wires) else {
         return Report {
-            graph: Some(graph.clone()),
+            graph: Some(Arc::new(graph.clone())),
             sample_rate: rate,
             status: "partial",
             ..Default::default()
         };
+    };
+    let apply_stage = |path: &mut Path, node: Node, effect: Option<&profile::Effect>| {
+        if let Some(effect) = effect {
+            if effect.bypass {
+                path.append_hop(node, Some(0.0));
+            } else {
+                path.exclude("effect-tail-and-frequency-dependent-phase");
+                match effects.iter().find(|e| e.id == effect.id) {
+                    Some(delay) => {
+                        let stage_ms = delay
+                            .frames
+                            .map(|frames| frames as f64 * 1000.0 / f64::from(rate));
+                        if let Some(ms) = stage_ms {
+                            path.nodes += ms;
+                        }
+                        if let Some(reason) = delay.unknown {
+                            path.issue(node, reason);
+                            path.append_hop(node, None);
+                        } else {
+                            path.append_hop(node, Some(stage_ms.unwrap_or(0.0)));
+                        }
+                    }
+                    None => {
+                        path.issue(node, "processor-not-ready");
+                        path.append_hop(node, None);
+                    }
+                }
+            }
+        } else {
+            path.append_hop(node, Some(0.0));
+        }
+    };
+    let insert_branch = |list: &mut Vec<Path>, candidate: Path| {
+        if let Some(existing) = list.iter_mut().find(|item| item.path == candidate.path) {
+            if candidate.total() > existing.total() {
+                *existing = candidate;
+            } else {
+                for issue in candidate.unknowns {
+                    if !existing.unknowns.contains(&issue) {
+                        existing.unknowns.push(issue);
+                    }
+                }
+                for exclusion in candidate.exclusions {
+                    existing.exclude(exclusion);
+                }
+            }
+        } else if list.len() < MAX_BRANCHES_PER_CHANNEL {
+            list.push(candidate);
+        }
     };
     for node in order {
         let effect = match node {
@@ -234,6 +411,7 @@ pub fn estimate(
         let cross = effect.is_some_and(|e| !e.bypass && crosses_channels(&e.kind));
         for channel in 0..width {
             let mut result = None;
+            let mut channel_branches: Vec<Path> = Vec::new();
             for wire in graph
                 .wires
                 .iter()
@@ -244,7 +422,7 @@ pub fn estimate(
                     // Built-in reverb mixes stereo pairs; third-party plugins
                     // may mix all channels in their negotiated main layout.
                     effect.is_some_and(|e| {
-                        matches!(e.kind, EffectKind::Vst3 { .. } | EffectKind::Hosted { .. })
+                        matches!(e.kind, EffectKind::Vst3 { .. } | EffectKind::Hosted { .. } | EffectKind::VoiceChanger(_))
                     }) || incoming / 2 == channel / 2
                 } else {
                     incoming == channel
@@ -252,6 +430,11 @@ pub fn estimate(
                 if relevant {
                     if let Some(path) = values.get(&(wire.from.node(), wire.from.channel())) {
                         merge(&mut result, path.clone());
+                    }
+                    if let Some(upstream) = branches.get(&(wire.from.node(), wire.from.channel())) {
+                        for path in upstream {
+                            insert_branch(&mut channel_branches, path.clone());
+                        }
                     }
                 }
             }
@@ -269,79 +452,96 @@ pub fn estimate(
                     .any(|w| w.to.node() == node && w.to.channel() < width)
                 && graph.wires.iter().any(|w| w.from.node() == node)
             {
-                result = Some(Path {
-                    scheduling: scheduling_ms,
-                    ..Default::default()
-                });
+                result = Some(Path::default());
+                channel_branches.push(Path::default());
             }
             if let Some(mut path) = result {
-                path.append(node);
-                if let Some(effect) = effect {
-                    if !effect.bypass {
-                        path.exclude("effect-tail-and-frequency-dependent-phase");
-                        match effects.iter().find(|e| e.id == effect.id) {
-                            Some(delay) => {
-                                if let Some(frames) = delay.frames {
-                                    path.nodes += frames as f64 * 1000.0 / f64::from(rate);
-                                }
-                                if let Some(reason) = delay.unknown {
-                                    path.issue(node, reason);
-                                }
-                            }
-                            None => path.issue(node, "processor-not-ready"),
-                        }
-                    }
-                }
+                apply_stage(&mut path, node, effect);
                 values.insert((node, channel), path);
+            }
+            if !channel_branches.is_empty() {
+                for branch in &mut channel_branches {
+                    apply_stage(branch, node, effect);
+                }
+                branches.insert((node, channel), channel_branches);
             }
         }
     }
     let mut longest = None;
+    let mut collected_routes: Vec<Path> = Vec::new();
     for wire in &graph.wires {
         let Endpoint::Monitor { device, channel } = wire.to else {
             continue;
         };
         let info = shared.monitors.get(device);
+        let sched = scheduling(device);
         if let Some(mut path) = values
             .get(&(wire.from.node(), wire.from.channel()))
             .cloned()
         {
+            path.scheduling = sched;
             stream(&mut path, info, Node::Monitor(device), false);
             if info
                 .and_then(|i| i.channels)
                 .is_some_and(|width| channel >= width)
             {
                 path.issue(Node::Monitor(device), "stream-unavailable");
+                if let Some(last) = path.hops.last_mut() {
+                    last.delay_ms = None;
+                }
             }
             merge(&mut longest, path);
+        }
+        if let Some(upstream) = branches.get(&(wire.from.node(), wire.from.channel())) {
+            for base in upstream {
+                let mut route = base.clone();
+                route.scheduling = sched;
+                stream(&mut route, info, Node::Monitor(device), false);
+                if info
+                    .and_then(|i| i.channels)
+                    .is_some_and(|width| channel >= width)
+                {
+                    route.issue(Node::Monitor(device), "stream-unavailable");
+                    if let Some(last) = route.hops.last_mut() {
+                        last.delay_ms = None;
+                    }
+                }
+                if let Some(existing) = collected_routes.iter_mut().find(|r| r.path == route.path) {
+                    if route.total() > existing.total() {
+                        *existing = route;
+                    } else {
+                        for issue in route.unknowns {
+                            if !existing.unknowns.contains(&issue) {
+                                existing.unknowns.push(issue);
+                            }
+                        }
+                        for exclusion in route.exclusions {
+                            existing.exclude(exclusion);
+                        }
+                    }
+                } else if collected_routes.len() < MAX_ROUTES {
+                    collected_routes.push(route);
+                }
+            }
         }
     }
     let Some(path) = longest else {
         return Report {
-            graph: Some(graph.clone()),
+            graph: Some(Arc::new(graph.clone())),
             sample_rate: rate,
             status: "no-path",
             ..Default::default()
         };
     };
+    collected_routes.sort_by(|a, b| b.total().total_cmp(&a.total()));
+    let routes = collected_routes
+        .iter()
+        .map(Path::to_route_report)
+        .collect();
     let total = path.total();
-    let status = if path.unknowns.is_empty() {
-        "estimated"
-    } else if path.unknowns.iter().all(|i| {
-        matches!(
-            i.reason,
-            "stream-not-ready"
-                | "callback-unobserved"
-                | "processor-not-ready"
-                | "network-packets-unobserved"
-        )
-    }) {
-        "warming-up"
-    } else {
-        "partial"
-    };
+    let status = path.status();
     Report {
-        graph: Some(graph.clone()),
+        graph: Some(Arc::new(graph.clone())),
         sample_rate: rate,
         status,
         total_ms: path.unknowns.is_empty().then_some(total),
@@ -353,6 +553,7 @@ pub fn estimate(
         path: path.path,
         unknowns: path.unknowns,
         exclusions: path.exclusions,
+        routes,
     }
 }
 

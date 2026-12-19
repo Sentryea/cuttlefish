@@ -39,6 +39,7 @@ enum Processor {
     Dry,
     Mix(f32),
     Filters(Vec<StageProcessor>),
+    VoiceChanger(Box<super::rvc::RvcProcessor>),
     Vst3(vst3::Processor),
     Loading(std::sync::mpsc::Receiver<Result<soundrouter_hosted::Processor, String>>),
     Hosted(soundrouter_hosted::Processor),
@@ -58,6 +59,10 @@ impl Processor {
             }
             EffectKind::Analyzer(kind) => match crate::analysis::Meter::new(*kind, effect.channels, rate) {
                 Ok(meter) => Self::Meter(Box::new(meter)),
+                Err(e) => Self::Failed(e),
+            },
+            EffectKind::VoiceChanger(config) => match super::rvc::RvcProcessor::open(config, effect.channels, rate) {
+                Ok(processor) => Self::VoiceChanger(Box::new(processor)),
                 Err(e) => Self::Failed(e),
             },
             EffectKind::Extension { stages, .. } => Self::Filters(
@@ -83,6 +88,9 @@ impl Processor {
     }
 
     fn update(&mut self, old: &Effect, new: &Effect) -> bool {
+        if let (Self::VoiceChanger(processor), EffectKind::VoiceChanger(old_cfg), EffectKind::VoiceChanger(new_cfg)) = (&mut *self, &old.kind, &new.kind) {
+            return old.channels == new.channels && old.bypass == new.bypass && processor.update(old_cfg, new_cfg);
+        }
         if let (Self::Hosted(p), EffectKind::Hosted{key,state,..},EffectKind::Hosted{key:b,state:n,..}) = (&mut *self,&old.kind,&new.kind) {
             return old.channels == new.channels && old.bypass == new.bypass && key == b && state.parameters.iter().all(|v|n.get(v.id).is_some()) &&
                 n.parameters.iter().filter(|v|state.get(v.id)!=Some(v.normalized)).all(|v|p.set_parameter(v.id,v.normalized).is_ok());
@@ -108,6 +116,7 @@ impl Processor {
                     filter.process(samples, width, sidechain);
                 }
             }
+            Self::VoiceChanger(processor) => processor.process(samples, width),
             Self::Meter(meter) => meter.observe(samples, width),
             Self::Vst3(plugin) => {
                 if let Err(error) = plugin.process(samples) {
@@ -132,8 +141,18 @@ pub struct Flow {
 }
 
 impl Flow {
+    pub(super) fn scope(&self) -> u64 { self.scope }
+
+    #[cfg(test)]
     pub fn latencies(&self) -> Vec<super::latency::EffectLatency> {
-        self.blocks.iter().filter_map(|block| {
+        let mut result = Vec::new();
+        self.read_latencies(&mut result);
+        result
+    }
+
+    pub(super) fn read_latencies(&self, result: &mut Vec<super::latency::EffectLatency>) {
+        result.clear();
+        result.extend(self.blocks.iter().filter_map(|block| {
             let effect = block.effect.as_ref()?;
             let (frames, unknown) = match &block.processor {
                 Processor::Dry | Processor::Mix(_) | Processor::Meter(_) => (Some(0), None),
@@ -149,6 +168,7 @@ impl Flow {
                     (Some(frames), unknown)
                 }
                 Processor::Vst3(plugin) => (Some(u64::from(plugin.latency_frames())), None),
+                Processor::VoiceChanger(processor) => processor.latency_frames(),
                 Processor::Hosted(plugin) => match plugin.latency_frames() {
                     Some(frames) => (Some(frames), None),
                     None => (None, Some("plugin-latency-unreported")),
@@ -157,12 +177,16 @@ impl Flow {
                 Processor::Failed(_) => (None, Some("processor-failed")),
             };
             Some(super::latency::EffectLatency { id:effect.id, frames, unknown })
-        }).collect()
+        }));
     }
     pub fn at_rate(rate: u32) -> Self {
         Self { sample_rate: std::num::NonZeroU32::new(rate), ..Default::default() }
     }
     pub fn rate(&self) -> u32 { self.sample_rate.map_or(crate::model::default_rate(), |r| r.get()) }
+
+    pub(super) fn stages(&self) -> Vec<Node> {
+        self.blocks.iter().map(|block| block.effect.as_ref().map_or(Node::Bus, |effect| Node::Effect(effect.id))).collect()
+    }
 
     pub fn prepare(&mut self, graph: &Graph, monitors: usize) {
         if !self.blocks.is_empty()
@@ -264,8 +288,14 @@ impl Flow {
             .collect();
     }
 
+    #[cfg(test)]
     pub fn render(&mut self, graph: &Graph, input: &Input<'_>, frames: usize) {
+        self.render_route(graph, input, frames, None);
+    }
+
+    pub(super) fn render_route(&mut self, graph: &Graph, input: &Input<'_>, frames: usize, route: Option<&super::Route>) {
         for i in 0..self.blocks.len() {
+            if route.is_some_and(|route| !route.stages[i]) { continue; }
             let (ready, upcoming) = self.blocks.split_at_mut(i);
             let block = &mut upcoming[0];
             block.samples.clear();
@@ -364,6 +394,12 @@ impl Flow {
                     id: effect.id,
                     error: error.clone(),
                 }),
+                (Some(effect), Processor::VoiceChanger(processor)) => {
+                    processor.error().map(|error| EffectReport {
+                        id: effect.id,
+                        error,
+                    })
+                }
                 _ => None,
             })
             .collect()
