@@ -5,6 +5,9 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
+# PowerShell 7 parents can leak their module paths into Windows PowerShell 5.1, which then cannot autoload Get-FileHash.
+$env:PSModulePath = "$PSHOME\Modules;$env:PSModulePath"
+Import-Module Microsoft.PowerShell.Utility -ErrorAction Stop
 
 $sha256 = '5AF29BA58BBDBB7BBCEFAAECC77EC8FC413F0DB6F4C4E286C40C3E1B83174FA0'
 $output = (New-Item -ItemType Directory -Path $OutputDirectory -Force).FullName
