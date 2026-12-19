@@ -7,9 +7,11 @@ use std::fs;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 
-#[allow(dead_code)]
-#[path = "../native/macos/paths.rs"]
-mod platform;
+mod platform {
+    pub fn vst3_paths() -> Vec<std::path::PathBuf> {
+        Vec::new()
+    }
+}
 
 pub mod plugins {
     pub mod vst3;
