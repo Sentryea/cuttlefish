@@ -617,11 +617,166 @@ impl Stage {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VoiceChangerConfig {
+    /// `"managed"` spawns a local sidecar process and binds an ephemeral loopback port;
+    /// `"external"` connects to an already running sidecar at `external_address`.
+    #[serde(default = "default_rvc_sidecar_mode")]
+    pub sidecar_mode: String,
+    /// Optional Python executable path (defaults to `python` / `python3` in PATH).
+    #[serde(default)]
+    pub python_path: String,
+    /// Optional path to `rvc_sidecar.py` (defaults to bundled `sidecar/rvc/rvc_sidecar.py`).
+    #[serde(default)]
+    pub sidecar_script: String,
+    /// `host:port` used when `sidecar_mode == "external"`.
+    #[serde(default = "default_rvc_external_address")]
+    pub external_address: String,
+    /// Path to RVC `.pth` or `.onnx` voice model (empty falls back to sidecar DSP preview).
+    #[serde(default)]
+    pub model_path: String,
+    /// Optional path to Faiss `.index` feature file.
+    #[serde(default)]
+    pub index_path: String,
+    /// `"auto"` | `"cuda"` | `"dml"` | `"mps"` | `"cpu"`.
+    #[serde(default = "default_rvc_device")]
+    pub device: String,
+    /// `"rmvpe"` | `"fcpe"` | `"harvest"` | `"pm"`.
+    #[serde(default = "default_rvc_f0_method")]
+    pub f0_method: String,
+    /// Pitch shift in semitones (`-24.0..=24.0`).
+    #[serde(default)]
+    pub pitch_semitones: f32,
+    /// Formant shift (`-2.0..=2.0`).
+    #[serde(default)]
+    pub formant_shift: f32,
+    /// Feature index retrieval ratio (`0.0..=1.0`).
+    #[serde(default = "default_rvc_index_rate")]
+    pub index_rate: f32,
+    /// Input/output RMS envelope mix ratio (`0.0..=1.0`).
+    #[serde(default = "default_rvc_rms_mix_rate")]
+    pub rms_mix_rate: f32,
+    /// Voiceless consonant protection (`0.0..=0.5`).
+    #[serde(default = "default_rvc_protect")]
+    pub protect: f32,
+    /// Streaming block duration in ms (`40..=500`).
+    #[serde(default = "default_rvc_block_ms")]
+    pub block_ms: u32,
+    /// SOLA overlap-add crossfade duration in ms (`10..=150`).
+    #[serde(default = "default_rvc_crossfade_ms")]
+    pub crossfade_ms: u32,
+    /// Extra history context passed to the model in ms (`100..=2000`).
+    #[serde(default = "default_rvc_extra_context_ms")]
+    pub extra_context_ms: u32,
+    /// Voice activity gate threshold in dBFS (`-80.0..=0.0`).
+    #[serde(default = "default_rvc_vad_threshold_db")]
+    pub vad_threshold_db: f32,
+    /// Wet/dry mix (`0.0..=1.0`).
+    #[serde(default = "default_rvc_mix")]
+    pub mix: f32,
+}
+
+fn default_rvc_sidecar_mode() -> String { "managed".into() }
+fn default_rvc_external_address() -> String { "127.0.0.1:18765".into() }
+fn default_rvc_device() -> String { "auto".into() }
+fn default_rvc_f0_method() -> String { "rmvpe".into() }
+fn default_rvc_index_rate() -> f32 { 0.5 }
+fn default_rvc_rms_mix_rate() -> f32 { 0.25 }
+fn default_rvc_protect() -> f32 { 0.33 }
+fn default_rvc_block_ms() -> u32 { 120 }
+fn default_rvc_crossfade_ms() -> u32 { 40 }
+fn default_rvc_extra_context_ms() -> u32 { 600 }
+fn default_rvc_vad_threshold_db() -> f32 { -55.0 }
+fn default_rvc_mix() -> f32 { 1.0 }
+
+impl Default for VoiceChangerConfig {
+    fn default() -> Self {
+        Self {
+            sidecar_mode: default_rvc_sidecar_mode(),
+            python_path: String::new(),
+            sidecar_script: String::new(),
+            external_address: default_rvc_external_address(),
+            model_path: String::new(),
+            index_path: String::new(),
+            device: default_rvc_device(),
+            f0_method: default_rvc_f0_method(),
+            pitch_semitones: 0.0,
+            formant_shift: 0.0,
+            index_rate: default_rvc_index_rate(),
+            rms_mix_rate: default_rvc_rms_mix_rate(),
+            protect: default_rvc_protect(),
+            block_ms: default_rvc_block_ms(),
+            crossfade_ms: default_rvc_crossfade_ms(),
+            extra_context_ms: default_rvc_extra_context_ms(),
+            vad_threshold_db: default_rvc_vad_threshold_db(),
+            mix: default_rvc_mix(),
+        }
+    }
+}
+
+impl VoiceChangerConfig {
+    fn valid_text(value: &str, max_len: usize) -> bool {
+        value.len() <= max_len && !value.chars().any(char::is_control)
+    }
+
+    pub fn valid(&self) -> bool {
+        let mode_ok = matches!(self.sidecar_mode.as_str(), "managed" | "external");
+        let device_ok = matches!(self.device.as_str(), "auto" | "cuda" | "dml" | "mps" | "cpu");
+        let f0_ok = matches!(self.f0_method.as_str(), "rmvpe" | "fcpe" | "harvest" | "pm");
+        let addr_ok = if self.sidecar_mode == "external" {
+            let trimmed = self.external_address.trim();
+            !trimmed.is_empty() && Self::valid_text(trimmed, 128) && trimmed.contains(':')
+        } else {
+            Self::valid_text(&self.external_address, 128)
+        };
+        mode_ok
+            && device_ok
+            && f0_ok
+            && addr_ok
+            && Self::valid_text(&self.python_path, 1024)
+            && Self::valid_text(&self.sidecar_script, 1024)
+            && Self::valid_text(&self.model_path, 1024)
+            && Self::valid_text(&self.index_path, 1024)
+            && self.pitch_semitones.is_finite()
+            && (-24.0..=24.0).contains(&self.pitch_semitones)
+            && self.formant_shift.is_finite()
+            && (-2.0..=2.0).contains(&self.formant_shift)
+            && self.index_rate.is_finite()
+            && (0.0..=1.0).contains(&self.index_rate)
+            && self.rms_mix_rate.is_finite()
+            && (0.0..=1.0).contains(&self.rms_mix_rate)
+            && self.protect.is_finite()
+            && (0.0..=0.5).contains(&self.protect)
+            && (40..=500).contains(&self.block_ms)
+            && (10..=150).contains(&self.crossfade_ms)
+            && self.crossfade_ms <= self.block_ms
+            && (100..=2_000).contains(&self.extra_context_ms)
+            && self.vad_threshold_db.is_finite()
+            && (-80.0..=0.0).contains(&self.vad_threshold_db)
+            && self.mix.is_finite()
+            && (0.0..=1.0).contains(&self.mix)
+    }
+
+    /// True when changing from `self` to `other` can be applied live over the existing
+    /// sidecar connection without spawning/reconnecting the process.
+    pub fn same_process_target(&self, other: &Self) -> bool {
+        self.sidecar_mode == other.sidecar_mode
+            && self.python_path == other.python_path
+            && self.sidecar_script == other.sidecar_script
+            && self.external_address == other.external_address
+            && self.model_path == other.model_path
+            && self.index_path == other.index_path
+            && self.device == other.device
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum EffectKind {
     /// Additional buses participate in the same topological sort as processors.
     Mix { name: String, channel_names: Vec<String>, volume: f32, muted: bool },
     Builtin(Stage),
     Analyzer(crate::analysis::Kind),
+    VoiceChanger(VoiceChangerConfig),
     Vst3 {
         name: String,
         key: PluginKey,
@@ -642,6 +797,7 @@ impl EffectKind {
             Self::Mix { name, .. } => name,
             Self::Builtin(filter) => filter.name(),
             Self::Analyzer(kind) => kind.name(),
+            Self::VoiceChanger(_) => "RVC 实时变声",
             Self::Vst3 { name, .. } | Self::Hosted { name, .. } | Self::Extension { name, .. } => name,
         }
     }
@@ -658,6 +814,7 @@ impl EffectKind {
             }
             Self::Builtin(stage) => stage.valid(),
             Self::Analyzer(_) => true,
+            Self::VoiceChanger(config) => channels <= 2 && config.valid(),
             Self::Vst3 { name, state, .. } => channels <= 2 && !name.trim().is_empty() && state.validate().is_ok(),
             Self::Hosted {name, state, ..} => channels <= 2 && !name.trim().is_empty() && state.validate().is_ok(),
             Self::Extension { id, name, stages } => valid_extension(id, name, stages),

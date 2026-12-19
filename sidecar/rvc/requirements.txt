@@ -1,0 +1,10 @@
+# Core numerical DSP & SOLA crossfade (recommended minimum)
+numpy>=1.24
+
+# Optional ONNX RVC inference (pick CPU, CUDA, or DirectML on Windows)
+# onnxruntime>=1.18
+# onnxruntime-directml>=1.18
+
+# Optional PyTorch RVC inference (install CUDA wheel matching your GPU driver)
+# torch>=2.2
+# faiss-cpu>=1.8
