@@ -598,7 +598,7 @@ fn system_mix_is_an_independent_stereo_source_and_never_opens_a_monitor() {
         }
         assert!(s.rejects(edit).contains("已在方案"));
     } else {
-        assert!(s.rejects(edit).contains("macOS"));
+        assert!(s.rejects(edit).contains("没有可用的混音捕获端点"));
     }
 }
 
