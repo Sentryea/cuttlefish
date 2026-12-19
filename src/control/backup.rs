@@ -168,9 +168,9 @@ impl Backups {
                 }),
             ),
         };
-        json!({"directory":self.directory(),"default_directory":self.default_directory,
+        json!({"directory":super::settings::display_path(self.directory()),"default_directory":super::settings::display_path(&self.default_directory),
             "automatic":self.settings.automatic,"keep":self.settings.keep,
-            "items":items.iter().map(|item| json!({"name":item.name,"path":item.path,
+            "items":items.iter().map(|item| json!({"name":item.name,"path":super::settings::display_path(&item.path),
                 "created_at":item.created_at,"bytes":item.bytes})).collect::<Vec<_>>(),"error":error})
     }
 

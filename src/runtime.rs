@@ -85,7 +85,7 @@ impl Driver {
         }
     }
 
-    fn update(&mut self, devices: &[model::VirtualDevice]) {
+    fn configure(&mut self, devices: &[model::VirtualDevice]) {
         let desired: Manifest = devices
             .iter()
             .filter(|d| d.enabled)
@@ -96,7 +96,29 @@ impl Driver {
             self.errors.clear();
             self.retry_at = Instant::now();
         }
+    }
+
+    fn update(&mut self) -> bool {
+        let mut publication_changed = false;
         while let Ok((manifest, report)) = self.response.try_recv() {
+            self.pending = false;
+            if manifest != self.desired {
+                let previous = self.published.len();
+                self.published.retain(|device| {
+                    self.desired.contains(device) && manifest.contains(device)
+                        && report.status == Status::Ready
+                        && !report.errors.iter().any(|(id, _)| *id == device.id)
+                        && {
+                            #[cfg(windows)]
+                            { !report.checking.contains(&device.id) }
+                            #[cfg(not(windows))]
+                            { true }
+                        }
+                });
+                publication_changed |= self.published.len() != previous;
+                self.retry_at = Instant::now();
+                continue;
+            }
             self.adjustable_format = report.adjustable_format;
             self.status = report.status;
             let errors: BTreeMap<_, _> = report.errors.into_iter().collect();
@@ -106,7 +128,7 @@ impl Driver {
                     .filter(|id| !manifest.iter().any(|device| device.id == *id)).collect();
             }
             if self.status == Status::Ready {
-                self.published = manifest
+                let published: Manifest = manifest
                     .iter()
                     .filter(|device| {
                         #[cfg(windows)]
@@ -115,23 +137,17 @@ impl Driver {
                     })
                     .cloned()
                     .collect();
-                // The next request publishes edits made while this one was in flight.
-                if manifest != self.desired {
-                    self.retry_at = Instant::now();
-                }
+                publication_changed |= published != self.published;
+                self.published = published;
                 #[cfg(windows)]
                 if !report.checking.is_empty() {
                     self.retry_at = self.retry_at.min(Instant::now() + Duration::from_millis(125));
                 }
             } else if cfg!(any(windows, target_os = "linux")) || self.status == Status::Unavailable {
+                publication_changed |= !self.published.is_empty();
                 self.published.clear();
             }
-            self.errors = if manifest == self.desired {
-                errors
-            } else {
-                BTreeMap::new()
-            };
-            self.pending = false;
+            self.errors = errors;
         }
         if !self.pending && Instant::now() >= self.retry_at {
             self.pending = self
@@ -140,6 +156,7 @@ impl Driver {
                 .is_some_and(|tx| tx.send(self.desired.clone()).is_ok());
             self.retry_at = Instant::now() + Duration::from_secs(4);
         }
+        publication_changed
     }
 
     fn active_format_matches(&self, device: &model::VirtualDevice) -> bool {
@@ -204,11 +221,13 @@ impl Drop for Driver {
 struct Configuration {
     profiles: Vec<model::Profile>,
     devices: Vec<model::VirtualDevice>,
+    modules: crate::control::settings::BuiltinModules,
 }
 
 #[derive(Clone, Default)]
 pub struct Snapshot {
     pub profiles: BTreeMap<u64, audio::Shared>,
+    pub last_runs: BTreeMap<u64, audio::RunSummary>,
     pub runtimes: BTreeMap<u64, ProfileRuntime>,
     pub devices: Vec<(u64, Status)>,
     pub adjustable_format: bool,
@@ -250,6 +269,29 @@ struct Running {
     plan: audio::Plan,
 }
 
+impl Running {
+    fn snapshot(&self, _driver: Option<&Driver>) -> audio::Shared {
+        #[cfg(not(windows))]
+        { self.engine.snapshot() }
+        #[cfg(windows)]
+        {
+            let mut audio = self.engine.snapshot();
+            if let Some(driver) = _driver {
+                for (streams, input) in [(&mut audio.sources, true), (&mut audio.monitors, false)] {
+                    for info in streams {
+                        if let Some(audio::Target::Virtual { id, channels, format }) = &info.target {
+                            info.usb = driver.bridge.stats(*id, *channels, *format)
+                                .map(|stats| if input { stats.playback } else { stats.capture })
+                                .filter(|direction| direction.subscribed);
+                        }
+                    }
+                }
+            }
+            audio
+        }
+    }
+}
+
 /// The UI sends changes and reads snapshots; hiding it has no effect on audio.
 pub struct Service {
     commands: Sender<Command>,
@@ -277,10 +319,20 @@ impl Service {
         }
     }
 
+    #[cfg(test)]
     pub fn configure(&mut self, model: &model::Model) {
+        self.configure_with_modules(model, &crate::control::settings::BuiltinModules::default());
+    }
+
+    pub fn configure_with_modules(
+        &mut self,
+        model: &model::Model,
+        modules: &crate::control::settings::BuiltinModules,
+    ) {
         let desired = Configuration {
             profiles: model.profiles.clone(),
             devices: model.devices.clone(),
+            modules: modules.clone(),
         };
         if !self.stopping
             && desired != self.sent
@@ -319,16 +371,31 @@ impl Drop for Service {
 }
 
 fn run(inbox: Receiver<Command>, shared: Arc<Mutex<Snapshot>>, publish: bool) {
-    let mut driver = publish.then(Driver::new);
+    let mut driver: Option<Driver> = None;
     let mut desired = Configuration::default();
     let mut engines: BTreeMap<RunKey, Running> = BTreeMap::new();
     let mut clocks = BTreeMap::new();
+    let mut last_runs = BTreeMap::new();
+    let mut configured = false;
     'running: loop {
+        let mut changed = false;
+        let mut apply = |next: Configuration| {
+            configured = true;
+            configure_clocks(&mut clocks, &next);
+            last_runs.retain(|id, _| next.profiles.iter().any(|profile| profile.id == *id && !profile.enabled));
+            engines.retain(|_, running| {
+                let id = running.plan.graph.scope;
+                let Some(profile) = next.profiles.iter().find(|profile| profile.id == id) else { return false };
+                if !profile.enabled {
+                    last_runs.insert(id, running.snapshot(driver.as_ref()).summary());
+                }
+                profile.enabled
+            });
+            desired = next;
+            changed = true;
+        };
         match inbox.recv_timeout(Duration::from_millis(33)) {
-            Ok(Command::Configure(next)) => {
-                configure_clocks(&mut clocks, &next);
-                desired = next;
-            }
+            Ok(Command::Configure(next)) => apply(next),
             Ok(Command::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
             Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
@@ -336,55 +403,37 @@ fn run(inbox: Receiver<Command>, shared: Arc<Mutex<Snapshot>>, publish: bool) {
             match command {
                 Command::Configure(next) => {
                     // Do not coalesce away a stop/start between two audio ticks.
-                    configure_clocks(&mut clocks, &next);
-                    desired = next;
+                    apply(next);
                 }
                 Command::Stop => break 'running,
             }
         }
-        if let Some(driver) = &mut driver {
-            driver.update(&desired.devices);
+        if configured {
+            let want_driver = publish && desired.modules.virtual_devices;
+            if want_driver && driver.is_none() {
+                driver = Some(Driver::new());
+                changed = true;
+            } else if !want_driver && driver.is_some() {
+                drop(driver.take());
+                changed = true;
+            }
         }
-        engines.retain(|key, _| {
-            desired
-                .profiles
-                .iter()
-                .any(|p| p.enabled && RunKey::of(p) == *key)
-        });
-        for profile in desired.profiles.iter().filter(|p| p.enabled) {
-            let plan = profile.plan(|id| {
-                let d = driver.as_ref()?;
-                desired.devices.iter().find(|v| v.id == id && d.active_format_matches(v))
-            });
-            let key = RunKey::of(profile);
-            if plan.sources.iter().all(Option::is_none) && plan.outputs.iter().all(Option::is_none)
-            {
-                engines.remove(&key);
-                continue;
-            }
-            if engines.get(&key).is_some_and(|r| r.rate != profile.sample_rate) { engines.remove(&key); }
-            let running = engines.entry(key).or_insert_with(|| Running {
-                engine: audio::Engine::at_rate(
-                    profile.sample_rate,
-                    #[cfg(windows)]
-                    driver.as_ref().map(|driver| driver.bridge.clone()),
-                ),
-                rate: profile.sample_rate,
-                plan: audio::Plan::default(),
-            });
-            if running.plan != plan {
-                running.engine.configure(plan.clone());
-                running.plan = plan;
-            }
+        if let Some(driver) = &mut driver {
+            if changed { driver.configure(&desired.devices); }
+            changed |= driver.update();
+        }
+        if changed {
+            reconcile(&desired, driver.as_ref(), &mut engines);
         }
         let state = Snapshot {
+            last_runs: last_runs.clone(),
             runtimes: clocks.iter().map(|(&id, started)| (id, ProfileRuntime {
                 started_at_ms: started.wall_ms,
                 elapsed_ms: started.monotonic.elapsed().as_millis().min(u128::from(u64::MAX)) as u64,
             })).collect(),
             profiles: engines
                 .values()
-                .map(|r| (r.plan.graph.scope, r.engine.snapshot()))
+                .map(|running| (running.plan.graph.scope, running.snapshot(driver.as_ref())))
                 .collect(),
             devices: desired
                 .devices
@@ -417,6 +466,44 @@ fn run(inbox: Receiver<Command>, shared: Arc<Mutex<Snapshot>>, publish: bool) {
     engines.clear();
     drop(driver.take());
     *shared.lock().unwrap() = Snapshot::default();
+}
+
+fn reconcile(desired: &Configuration, driver: Option<&Driver>, engines: &mut BTreeMap<RunKey, Running>) {
+    engines.retain(|key, _| {
+        desired
+            .profiles
+            .iter()
+            .any(|p| p.enabled && RunKey::of(p) == *key)
+    });
+    for profile in desired.profiles.iter().filter(|p| p.enabled) {
+        let plan = profile.plan_with_modules(
+            |id| {
+                let d = driver?;
+                desired.devices.iter().find(|v| v.id == id && d.active_format_matches(v))
+            },
+            &desired.modules,
+        );
+        let key = RunKey::of(profile);
+        if plan.sources.iter().all(Option::is_none) && plan.outputs.iter().all(Option::is_none)
+        {
+            engines.remove(&key);
+            continue;
+        }
+        if engines.get(&key).is_some_and(|r| r.rate != profile.sample_rate) { engines.remove(&key); }
+        let running = engines.entry(key).or_insert_with(|| Running {
+            engine: audio::Engine::at_rate(
+                profile.sample_rate,
+                #[cfg(windows)]
+                driver.map(|driver| driver.bridge.clone()),
+            ),
+            rate: profile.sample_rate,
+            plan: audio::Plan::default(),
+        });
+        if running.plan != plan {
+            running.engine.configure(plan.clone());
+            running.plan = plan;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -477,7 +564,11 @@ mod tests {
         model.set_running(true);
         let first = model.id;
         let mut clocks = BTreeMap::new();
-        let config = |model: &model::Model| Configuration { profiles:model.profiles.clone(), devices:model.devices.clone() };
+        let config = |model: &model::Model| Configuration {
+            profiles: model.profiles.clone(),
+            devices: model.devices.clone(),
+            modules: Default::default(),
+        };
         configure_clocks(&mut clocks, &config(&model));
         clocks.get_mut(&first).unwrap().wall_ms = 1;
         clocks.get_mut(&first).unwrap().monotonic = Instant::now() - Duration::from_secs(100);
@@ -495,6 +586,42 @@ mod tests {
         assert!(clocks[&first].wall_ms > 1);
         assert!(clocks[&first].monotonic.elapsed() < Duration::from_secs(1));
         assert!(!clocks.contains_key(&second));
+    }
+
+    #[test]
+    fn stale_publication_cannot_revive_the_old_format_or_delay_the_correct_manifest() {
+        let (send, response) = mpsc::channel();
+        let (request, receive) = mpsc::channel();
+        let original = manifest_entry(&model::Model::new().devices[0]);
+        let mut latest = original.clone();
+        latest.name.push_str(" latest");
+        let mut driver = Driver {
+            request: Some(request), response, desired: vec![latest.clone()],
+            published: vec![original.clone()], pending: true,
+            retry_at: Instant::now() + Duration::from_secs(4),
+            status: Status::Checking, errors: BTreeMap::new(), adjustable_format: false,
+            #[cfg(windows)]
+            bridge: virtual_audio::BridgeAccess::default(),
+            #[cfg(windows)]
+            withdrawing: vec![],
+            worker: None,
+        };
+        let ready = SyncReport {
+            status: Status::Ready, errors: vec![], adjustable_format: true,
+            #[cfg(windows)]
+            checking: vec![],
+        };
+        send.send((vec![original], ready.clone())).unwrap();
+        assert!(driver.update());
+        assert!(driver.published.is_empty());
+        assert_eq!(driver.status, Status::Checking);
+        assert_eq!(receive.try_recv().unwrap(), vec![latest.clone()]);
+        send.send((vec![latest.clone()], ready.clone())).unwrap();
+        assert!(driver.update());
+        assert_eq!(driver.published, vec![latest.clone()]);
+        send.send((vec![latest], ready)).unwrap();
+        assert!(!driver.update());
+        assert!(!driver.update());
     }
 
     #[test]
@@ -524,6 +651,15 @@ mod tests {
         let first = runtime.snapshot().profiles[&id].telemetry.frames;
         // No rendering and no configure call while the background owner advances.
         until(|| runtime.snapshot().profiles[&id].telemetry.frames > first + 1_000);
+        model.set_running(false);
+        runtime.configure(&model);
+        until(|| runtime.snapshot().last_runs.contains_key(&id));
+        assert!(runtime.snapshot().last_runs[&id].clock.started());
+        assert!(runtime.snapshot().profiles.is_empty());
+        model.set_running(true);
+        runtime.configure(&model);
+        until(|| runtime.snapshot().profiles.contains_key(&id));
+        assert!(runtime.snapshot().last_runs.is_empty());
         runtime.stop();
         until(|| runtime.stopped());
         assert!(runtime.snapshot().profiles.is_empty());

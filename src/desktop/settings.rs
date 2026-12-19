@@ -1,5 +1,6 @@
 //! Desktop-only file pickers and support information. Configuration restores
 //! still go through the engine's revision-checked transaction.
+use crate::control::settings::display_path;
 use super::{language::{DesktopLanguage, Language}, Connection, Shell};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -25,16 +26,28 @@ fn info(state: &Shell) -> Result<Value, String> {
     let cli = executable.with_file_name("cuttlefish-cli.exe");
     #[cfg(not(all(windows, feature = "windows-desktop")))]
     let cli = &executable;
+    let engine_settings = state.engine.request(json!({"op":"settings.status"})).ok();
+    let recordings_dir = engine_settings
+        .as_ref()
+        .and_then(|s| s["recordings_dir"].as_str())
+        .map(str::to_owned)
+        .or_else(|| recordings().ok().map(|p| display_path(&p)));
+    let extensions_dir = engine_settings
+        .as_ref()
+        .and_then(|s| s["extensions_dir"].as_str())
+        .map(str::to_owned)
+        .unwrap_or_else(|| display_path(&crate::control::settings::default_extensions_dir(store)));
     Ok(json!({
         "version": env!("CUTTLEFISH_PRODUCT_VERSION"),
         "platform": std::env::consts::OS,
         "arch": std::env::consts::ARCH,
-        "executable": executable,
-        "cli_executable": cli,
-        "config_path": store,
-        "config_dir": store.parent(),
-        "default_config_dir": crate::config::directory()?,
-        "recordings_dir": recordings()?,
+        "executable": display_path(&executable),
+        "cli_executable": display_path(&cli),
+        "config_path": display_path(store),
+        "config_dir": store.parent().map(display_path),
+        "default_config_dir": display_path(&crate::config::directory()?),
+        "extensions_dir": extensions_dir,
+        "recordings_dir": recordings_dir.ok_or_else(|| "找不到音乐目录。".to_owned())?,
         "bundle_id": "io.soundrouter.app"
     }))
 }
@@ -172,21 +185,104 @@ pub(super) async fn open_location(state: State<'_, Shell>, location: String) -> 
     tauri::async_runtime::spawn_blocking(move || {
         let parent = store.parent().ok_or("没有配置目录。")?;
         let path = match location.as_str() {
-            "config" => parent.to_owned(),
-            "extensions" => parent.join("Extensions"),
-            "recordings" => recordings()?,
+            "config" => crate::control::settings::clean_path(parent),
+            "extensions" => {
+                let status = engine.request(json!({"op":"settings.status"}))?;
+                PathBuf::from(status["extensions_dir"].as_str().ok_or("没有扩展目录。")?)
+            }
+            "recordings" => {
+                let status = engine.request(json!({"op":"settings.status"}))?;
+                match status["recordings_dir"].as_str() {
+                    Some(dir) => PathBuf::from(dir),
+                    None => recordings()?,
+                }
+            }
             "backups" => {
                 let status = engine.request(json!({"op":"backup.status"}))?;
                 PathBuf::from(status["directory"].as_str().ok_or("没有备份目录。")?)
             }
-            "application" => std::env::current_exe().map_err(|e| e.to_string())?
-                .parent().ok_or("找不到程序目录。")?.to_owned(),
+            "application" => crate::control::settings::clean_path(
+                std::env::current_exe()
+                    .map_err(|e| e.to_string())?
+                    .parent()
+                    .ok_or("找不到程序目录。")?,
+            ),
             _ => return Err("未知的位置。".into()),
         };
+        let path = crate::control::settings::clean_path(&path);
         fs::create_dir_all(&path).map_err(|e| format!("无法打开 {}：{e}", path.display()))?;
         Command::new(crate::platform::OPEN_DIRECTORY).arg(&path).spawn()
             .map(|_| ()).map_err(|e| format!("无法打开 {}：{e}", path.display()))
     }).await.map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub(super) async fn choose_directory(
+    window: tauri::WebviewWindow,
+    state: State<'_, Shell>,
+    language: State<'_, DesktopLanguage>,
+    kind: String,
+    directory: Option<String>,
+) -> Result<Option<String>, String> {
+    store(&state)?;
+    let language = language.get();
+    let title = match kind.as_str() {
+        "extensions" => language.text("选择扩展目录", "Choose extensions folder"),
+        "recordings" => language.text("选择录音目录", "Choose recordings folder"),
+        "plugins" => language.text("选择插件扫描目录", "Choose plugin search folder"),
+        _ => return Err("未知的目录类型。".into()),
+    };
+    let mut dialog = rfd::AsyncFileDialog::new()
+        .set_parent(&window)
+        .set_can_create_directories(true)
+        .set_title(title);
+    if let Some(directory) = directory.filter(|d| Path::new(d).is_dir()) {
+        dialog = dialog.set_directory(directory);
+    }
+    Ok(dialog.pick_folder().await.map(|folder| display_path(folder.path())))
+}
+
+#[tauri::command]
+pub(super) async fn choose_file(
+    window: tauri::WebviewWindow,
+    state: State<'_, Shell>,
+    language: State<'_, DesktopLanguage>,
+    kind: String,
+    directory: Option<String>,
+) -> Result<Option<String>, String> {
+    store(&state)?;
+    let language = language.get();
+    let mut dialog = rfd::AsyncFileDialog::new().set_parent(&window);
+    if let Some(directory) = directory.as_deref() {
+        let candidate = Path::new(directory);
+        let dir = if candidate.is_dir() {
+            Some(candidate)
+        } else {
+            candidate.parent().filter(|p| p.is_dir())
+        };
+        if let Some(dir) = dir {
+            dialog = dialog.set_directory(dir);
+        }
+    }
+    dialog = match kind.as_str() {
+        "rvc-model" => dialog
+            .set_title(language.text("选择 RVC 模型文件", "Choose RVC model file"))
+            .add_filter(language.text("RVC 模型", "RVC model"), &["pth", "pt", "onnx"]),
+        "rvc-index" => dialog
+            .set_title(language.text("选择 RVC 索引文件", "Choose RVC feature index"))
+            .add_filter(language.text("Faiss 索引", "Faiss index"), &["index"]),
+        "rvc-script" => dialog
+            .set_title(language.text("选择 RVC Sidecar 脚本", "Choose RVC sidecar script"))
+            .add_filter(language.text("Python 脚本", "Python script"), &["py"]),
+        "rvc-python" => {
+            let dialog = dialog.set_title(language.text("选择 Python 可执行文件", "Choose Python executable"));
+            #[cfg(windows)]
+            let dialog = dialog.add_filter(language.text("可执行文件", "Executable"), &["exe", "bat", "cmd"]);
+            dialog
+        }
+        _ => return Err("未知的文件类型。".into()),
+    };
+    Ok(dialog.pick_file().await.map(|file| display_path(file.path())))
 }
 
 #[tauri::command]

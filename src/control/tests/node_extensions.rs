@@ -423,7 +423,7 @@ fn compiled_plugin_streams_effects_and_analyzers_keep_the_editor_meter_identity(
             ..Default::default()
         },
     );
-    let reading = view::telemetry(&profile, &c.model.devices, &snapshot, true);
+    let reading = view::telemetry(&profile, &c.model.devices, &snapshot, true, c.settings.modules());
     for (node, peak) in [
         (&input, 0.25),
         (&output, 0.5),
@@ -447,11 +447,11 @@ fn compiled_plugin_streams_effects_and_analyzers_keep_the_editor_meter_identity(
         crate::plugins::nodes::bindings(&profile)[2].1,
         Node::Effect(analyzer_id)
     );
-    let reading = view::telemetry(&profile, &c.model.devices, &snapshot, true);
+    let reading = view::telemetry(&profile, &c.model.devices, &snapshot, true, c.settings.modules());
     assert_eq!(reading["analyzers"][0]["node"], analyzer);
     assert_eq!(reading["effect_errors"], json!([]));
     profile.plugins[0].enabled = false;
-    let reading = view::telemetry(&profile, &c.model.devices, &snapshot, true);
+    let reading = view::telemetry(&profile, &c.model.devices, &snapshot, true, c.settings.modules());
     assert_eq!(reading["streams"][3]["state"], "idle");
     assert!(
         reading["node_levels"]

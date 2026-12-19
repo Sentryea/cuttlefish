@@ -8,6 +8,7 @@ pub(crate) mod effect_presets;
 mod history;
 mod library;
 mod presets;
+pub(crate) mod settings;
 #[cfg(test)]
 mod tests;
 mod view;
@@ -43,6 +44,7 @@ pub struct Controller {
     legacy_inventory: Option<LegacyInventory>,
     history: history::History,
     backups: backup::Backups,
+    settings: settings::EngineSettings,
 }
 
 impl Controller {
@@ -85,13 +87,15 @@ impl Controller {
             }
             save(path, &saved)?;
         }
+        let settings = settings::EngineSettings::open(path)?;
         let mut runtime = (!preview).then(|| runtime::Service::new(publish));
         if let Some(r) = &mut runtime {
-            r.configure(&model);
+            r.configure_with_modules(&model, settings.modules());
         }
         let library = library::Library::new(
-            path.parent().unwrap_or(Path::new(".")).join("Extensions"),
+            settings.extensions_dir(),
             &model.plugin_paths,
+            settings.modules(),
         );
         let backups = backup::Backups::open(path)?;
         Ok(Self {
@@ -112,6 +116,7 @@ impl Controller {
             legacy_inventory: None,
             history: history::History::default(),
             backups,
+            settings,
         })
     }
 
@@ -134,6 +139,7 @@ impl Controller {
         let revision = self.saved.revision();
         match op {
             "status" => return Ok(self.status()),
+            "settings.status" => return Ok(self.settings.json()),
             "backup.status" => return Ok(self.backups.status()),
             "backup.inspect" => return self.backups.inspect(field(&request, "path")?),
             "sync" => {
@@ -152,7 +158,7 @@ impl Controller {
                     .unwrap_or_default();
                 return Ok(
                     json!({"revision":revision,"state":changed.then(|| self.status()),
-                    "telemetry":view::telemetry(profile,&self.model.devices,&snapshot,self.publish)}),
+                    "telemetry":view::telemetry(profile,&self.model.devices,&snapshot,self.publish && self.settings.modules().virtual_devices,self.settings.modules())}),
                 );
             }
             "io.list" => {
@@ -162,20 +168,38 @@ impl Controller {
                 let asio_drivers = Some(audio::asio::drivers());
                 #[cfg(not(all(windows, feature = "windows-asio")))]
                 let asio_drivers: Option<Vec<()>> = None;
-                let applications = self.refresh_applications();
+                let modules = self.settings.modules().clone();
+                let applications = if modules.capture {
+                    self.refresh_applications()
+                } else {
+                    self.apps.clear();
+                    Vec::new()
+                };
+                let media = if modules.media {
+                    Some(audio::media::capabilities_with_dir(self.settings.recordings_dir()))
+                } else {
+                    None
+                };
                 return Ok(json!({
                     "inputs": self.model.available_sources.iter().filter(|device| !audio::advanced_windows_device(&device.id)).collect::<Vec<_>>(),
                     "outputs": self.model.available_monitors.iter().filter(|device| !audio::advanced_windows_device(&device.id)).collect::<Vec<_>>(),
                     "asio_drivers": asio_drivers,
                     "legacy_io": cfg!(all(windows, feature = "windows-legacy-io")),
                     "virtual_devices": self.devices(),
-                    "system_capture": virtual_audio::system_capture_available(),
-                    "media": audio::media::capabilities(),
+                    "system_capture": modules.capture && virtual_audio::system_capture_available(),
+                    "media": media,
                     "applications": applications,
-                    "application_capture_error": virtual_audio::application_capture_error(),
+                    "application_capture_error": if modules.capture { virtual_audio::application_capture_error() } else { None },
                 }));
             }
             "io.applications" => {
+                if !self.settings.modules().capture {
+                    self.apps.clear();
+                    return Ok(json!({
+                        "applications": [],
+                        "application_capture_error": null,
+                    }));
+                }
                 return Ok(json!({
                     "applications": self.refresh_applications(),
                     "application_capture_error": virtual_audio::application_capture_error(),
@@ -203,6 +227,48 @@ impl Controller {
                 }
                 return Ok(json!({"busy": false, "input": formats.input, "output": formats.output, "channel_names": formats.channel_names}));
             }
+            "settings.configure" => {
+                let extensions_dir = request
+                    .get("extensions_dir")
+                    .map(|value| {
+                        Option::<String>::deserialize(value)
+                            .map_err(|e| format!("字段 extensions_dir 无效：{e}"))
+                    })
+                    .transpose()?;
+                let recordings_dir = request
+                    .get("recordings_dir")
+                    .map(|value| {
+                        Option::<String>::deserialize(value)
+                            .map_err(|e| format!("字段 recordings_dir 无效：{e}"))
+                    })
+                    .transpose()?;
+                let (extensions_changed, value) =
+                    self.settings.configure_directories(extensions_dir, recordings_dir)?;
+                if extensions_changed {
+                    self.library.set_extensions_dir(self.settings.extensions_dir());
+                    self.library.scan(&self.model.plugin_paths, self.settings.modules());
+                }
+                return Ok(value);
+            }
+            "modules.configure" => {
+                let id: &str = field(&request, "module")?;
+                let enabled: bool = field(&request, "enabled")?;
+                let before = self.settings.modules().clone();
+                let value = self.settings.configure_module(id, enabled)?;
+                let after = self.settings.modules().clone();
+                self.library.set_modules(&after);
+                if before.vst3_host != after.vst3_host
+                    || before.clap_host != after.clap_host
+                    || before.au_host != after.au_host
+                    || before.local_extensions != after.local_extensions
+                {
+                    self.library.scan(&self.model.plugin_paths, &after);
+                }
+                if let Some(runtime) = &mut self.runtime {
+                    runtime.configure_with_modules(&self.model, &after);
+                }
+                return Ok(value);
+            }
             "backup.configure" => {
                 return self.backups.configure(
                     field(&request, "directory")?,
@@ -212,7 +278,7 @@ impl Controller {
             }
             "backup.create" => {
                 let path = self.backups.create(&self.saved, backup::Kind::Manual)?;
-                return Ok(json!({"path":path,"status":self.backups.status()}));
+                return Ok(json!({"path":settings::display_path(&path),"status":self.backups.status()}));
             }
             "backup.restore" => return self.restore_backup(&request),
             "application.volume" => {
@@ -256,7 +322,7 @@ impl Controller {
             "plugins.scan" | "plugins.probe" => {
                 self.library.poll(&self.model.plugin_paths);
                 if op == "plugins.scan" {
-                    self.library.scan(&self.model.plugin_paths);
+                    self.library.scan(&self.model.plugin_paths, self.settings.modules());
                 } else {
                     self.library.probe(field(&request, "plugin_id")?)?;
                 }
@@ -295,7 +361,7 @@ impl Controller {
             if matches!(op, "effect.add" | "plugin.add") {
                 self.library.poll(&self.model.plugin_paths);
             }
-            edit::apply(&mut next, op, &request, &self.library, &self.apps, self.runtime.as_ref())?;
+            edit::apply(&mut next, op, &request, &self.library, &self.apps, self.runtime.as_ref(), &self.settings)?;
         }
         for profile in &next.profiles { profile.check_bus_io()?; }
         let mut boards = Boards::from_model_with_revision(&next, revision);
@@ -324,10 +390,10 @@ impl Controller {
                 // Service::drop sends Stop and joins its owner before this call returns.
                 drop(self.runtime.take());
             } else if let Some(r) = &mut self.runtime {
-                r.configure(&self.model);
+                r.configure_with_modules(&self.model, self.settings.modules());
             }
             if rescan {
-                self.library.scan(&self.model.plugin_paths);
+                self.library.scan(&self.model.plugin_paths, self.settings.modules());
             }
         }
         Ok(self.status())
@@ -366,11 +432,12 @@ impl Controller {
         self.saved = boards;
         self.history = history::History::default();
         if let Some(runtime) = &mut self.runtime {
-            runtime.configure(&self.model);
+            runtime.configure_with_modules(&self.model, self.settings.modules());
         }
         self.library = library::Library::new(
-            self.path.parent().unwrap_or(Path::new(".")).join("Extensions"),
+            self.settings.extensions_dir(),
             &self.model.plugin_paths,
+            self.settings.modules(),
         );
         self.backups.clear_candidate();
         let mut status = self.status();
@@ -383,9 +450,17 @@ impl Controller {
         let windows_backend = Some(virtual_audio::Publisher::configured_backend());
         #[cfg(not(windows))]
         let windows_backend = None::<&str>;
+        let plugin_paths: Vec<String> = self
+            .model
+            .plugin_paths
+            .iter()
+            .map(|p| settings::display_path(p))
+            .collect();
         json!({"revision":self.saved.revision(),"pid":std::process::id(),"active_id":self.model.id,
             "profiles":self.model.profiles.iter().map(view::profile).collect::<Vec<_>>(),"devices":self.devices(),
-            "publish":self.publish,"windows_virtual_backend":windows_backend,"config_path":self.path.to_string_lossy(),"plugin_paths":self.model.plugin_paths,"extensions_dir":self.library.extensions_dir.to_string_lossy(),
+            "publish":self.publish && self.settings.modules().virtual_devices,"windows_virtual_backend":windows_backend,"config_path":settings::display_path(&self.path),"plugin_paths":plugin_paths,"extensions_dir":settings::display_path(&self.library.extensions_dir),
+            "recordings_dir":self.settings.recordings_dir().as_deref().map(settings::display_path),
+            "modules":self.settings.modules(),
             "history":self.history.status(self.model.id), "presets":self.saved.presets.iter().map(|p| &p.name).collect::<Vec<_>>(),
             "effect_presets":effect_presets::list(&self.saved.effect_presets)})
     }

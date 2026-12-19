@@ -203,21 +203,25 @@ fn quit_disconnected(app: AppHandle, state: State<'_, Shell>) -> Result<(), Stri
 }
 
 #[tauri::command]
-fn open_extensions(state: State<'_, Shell>) -> Result<(), String> {
-    let Connection::Remote { client, .. } = &*state.engine else {
+async fn open_extensions(state: State<'_, Shell>) -> Result<(), String> {
+    if !matches!(&*state.engine, Connection::Remote { .. }) {
         return Err("只读模式不能打开扩展目录。".into());
-    };
-    let dir = client
-        .store
-        .parent()
-        .ok_or("没有配置目录。")?
-        .join("Extensions");
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    Command::new(crate::platform::OPEN_DIRECTORY)
-        .arg(dir)
-        .spawn()
-        .map(|_| ())
-        .map_err(|e| e.to_string())
+    }
+    let engine = state.engine.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let status = engine.request(json!({"op":"settings.status"}))?;
+        let dir = crate::control::settings::clean_path(Path::new(
+            status["extensions_dir"].as_str().ok_or("没有扩展目录。")?,
+        ));
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        Command::new(crate::platform::OPEN_DIRECTORY)
+            .arg(dir)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -328,6 +332,8 @@ pub fn run(store: &Path, publish: bool, shot: Option<PathBuf>) -> Result<(), Str
             shortcuts::capture_recording_shortcuts,
             settings::desktop_info,
             settings::open_location,
+            settings::choose_directory,
+            settings::choose_file,
             settings::choose_backup_path,
             settings::export_diagnostics,
             settings::component_notices,

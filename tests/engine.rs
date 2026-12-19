@@ -154,11 +154,13 @@ fn background_engine_releases_redirected_cli_output_while_remaining_available() 
 fn usb_preview_executable_uses_the_existing_preview_store_without_a_script() {
     let session = Session::new("usb-preview-default");
     let store = session.0.join("cuttlefish-uac2-preview").join("Boards.ron");
+    let xdg = session.0.join("xdg");
     fs::create_dir(store.parent().unwrap()).unwrap();
     fs::write(&store, EMPTY).unwrap();
     let preview = |args: &[&str]| {
         Command::new(env!("CARGO_BIN_EXE_cuttlefish"))
             .env("LOCALAPPDATA", &session.0)
+            .env("XDG_CONFIG_HOME", &xdg)
             .env_remove("CUTTLEFISH_WINDOWS_BACKEND")
             .arg("--no-virtual-devices")
             .args(args)
@@ -172,6 +174,9 @@ fn usb_preview_executable_uses_the_existing_preview_store_without_a_script() {
     assert_eq!(state(status)["pid"], started["pid"]);
     assert_eq!(started["windows_virtual_backend"], "uac2");
     assert_eq!(started["profiles"][0]["name"], "Studio");
+    assert!(!started["config_path"].as_str().unwrap().starts_with(r"\\?\"));
+    assert!(!started["extensions_dir"].as_str().unwrap().starts_with(r"\\?\"));
+    assert_eq!(PathBuf::from(started["extensions_dir"].as_str().unwrap()), xdg.join("cuttlefish").join("Extensions"));
     assert_eq!(fs::canonicalize(started["config_path"].as_str().unwrap()).unwrap(), fs::canonicalize(store).unwrap());
 }
 

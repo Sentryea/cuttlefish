@@ -227,8 +227,22 @@ impl Profile {
             }))
     }
 
+    #[cfg(test)]
     pub fn plan<'a>(&self, published: impl Fn(u64) -> Option<&'a VirtualDevice>) -> audio::Plan {
-        let bridge = |id| published(id).map(VirtualDevice::target);
+        self.plan_with_modules(published, &crate::control::settings::BuiltinModules::default())
+    }
+
+    pub fn plan_with_modules<'a>(
+        &self,
+        published: impl Fn(u64) -> Option<&'a VirtualDevice>,
+        modules: &crate::control::settings::BuiltinModules,
+    ) -> audio::Plan {
+        let bridge = |id| {
+            if !modules.virtual_devices {
+                return None;
+            }
+            published(id).map(VirtualDevice::target)
+        };
         let device_target = |uid: &str| match virtual_io_id(uid) {
             Some(id) => bridge(id),
             None => Some(Target::Device(uid.to_owned())),
@@ -237,24 +251,42 @@ impl Profile {
             if !source.enabled || self.pending.contains(&Node::Source(i)) { return None; }
             match source.kind {
                 SourceKind::Device => device_target(&source.id),
-                SourceKind::Application => Some(Target::Application(source.id.clone())),
+                SourceKind::Application => modules.capture.then(|| Target::Application(source.id.clone())),
                 SourceKind::PassThru => None, // legacy input; converted before planning
-                SourceKind::System => Some(Target::System),
-                SourceKind::Network => self.network.get(&source.id).map(|s| Target::Network { id:source.id.clone(),settings:s.clone() }),
-                SourceKind::File => self.files.get(&source.id).map(|file| Target::MediaInput { id: source.id.clone(), file: file.clone() }),
+                SourceKind::System => modules.capture.then_some(Target::System),
+                SourceKind::Network => modules.network.then(|| self.network.get(&source.id).map(|s| Target::Network { id:source.id.clone(),settings:s.clone() })).flatten(),
+                SourceKind::File => modules.media.then(|| self.files.get(&source.id).map(|file| Target::MediaInput { id: source.id.clone(), file: file.clone() })).flatten(),
             }
         }).collect();
         let outputs: Vec<_> = self.monitors.iter().enumerate().map(|(i, monitor)| {
             if !monitor.enabled || self.pending.contains(&Node::Monitor(i)) { return None; }
             if let Some(recorder) = self.recorders.get(&monitor.id) {
-                return Some(Target::MediaOutput { id: monitor.id.clone(), recorder: recorder.clone() });
+                return modules.media.then(|| Target::MediaOutput { id: monitor.id.clone(), recorder: recorder.clone() });
             }
             if let Some(settings) = self.network.get(&monitor.id) {
-                return Some(Target::Network { id: monitor.id.clone(), settings: settings.clone() });
+                return modules.network.then(|| Target::Network { id: monitor.id.clone(), settings: settings.clone() });
             }
             device_target(&monitor.id)
         }).collect();
         let bus_gain = if self.muted { 0.0 } else { self.volume };
+        let effects: Vec<_> = self.effects.iter().cloned().map(|mut effect| {
+            let enabled = match &effect.kind {
+                EffectKind::Mix { .. } => true,
+                EffectKind::Builtin(_) => modules.builtin_effects,
+                EffectKind::Analyzer(_) => modules.analyzers,
+                EffectKind::VoiceChanger(_) => modules.voice_changer,
+                EffectKind::Extension { .. } => modules.local_extensions && modules.builtin_effects,
+                EffectKind::Vst3 { .. } => modules.vst3_host,
+                EffectKind::Hosted { key, .. } => match key {
+                    soundrouter_hosted::PluginKey::Clap { .. } => modules.clap_host,
+                    soundrouter_hosted::PluginKey::AudioUnit { .. } => modules.au_host,
+                },
+            };
+            if !enabled {
+                effect.bypass = true;
+            }
+            effect
+        }).collect();
         let graph = audio::Graph {
             output_clock: None,
             scope: self.id,
@@ -262,11 +294,11 @@ impl Profile {
             out_channels: if self.bus_present { self.out_channels } else { 0 },
             source_gain: self.sources.iter().map(|s| if s.enabled && !s.muted { s.volume } else { 0.0 }).collect(),
             monitor_gain: self.monitors.iter().map(|m| if m.enabled && !m.muted { m.volume } else { 0.0 }).collect(),
-            effects: self.effects.clone(),
+            effects,
             wires: self.wires.clone(),
         };
         let mut plan = audio::Plan { graph, sources, outputs };
-        crate::plugins::nodes::compile(self, &mut plan, bridge);
+        crate::plugins::nodes::compile_with_modules(self, &mut plan, bridge, modules);
         if let Some(uid) = &self.output_clock {
             plan.graph.output_clock = plan.outputs.iter().position(|target|
                 matches!(target, Some(Target::Device(device)) if device == uid));

@@ -140,6 +140,7 @@ pub(super) fn profile(p: &Profile) -> Value {
             "channels":e.channels,"bypass":e.bypass,"stages":stages,"position":pos(Node::Effect(e.id))});
         if let crate::profile::EffectKind::Vst3 { state, .. } = &e.kind { node["parameters"] = json!(state.parameters); }
         if let crate::profile::EffectKind::Hosted { state, .. } = &e.kind { node["parameters"] = json!(state.parameters); }
+        if let crate::profile::EffectKind::VoiceChanger(config) = &e.kind { node["voice_changer"] = json!(config); }
         if matches!(&e.kind, crate::profile::EffectKind::Builtin(s) if s.accepts_sidechain()) { node["sidechain"] = true.into(); }
         node
     }));
@@ -180,6 +181,7 @@ pub(super) fn telemetry(
     devices: &[VirtualDevice],
     snapshot: &runtime::Snapshot,
     publish: bool,
+    modules: &super::settings::BuiltinModules,
 ) -> Value {
     let idle = Shared::default();
     let audio = snapshot
@@ -290,7 +292,7 @@ pub(super) fn telemetry(
     let analyzers: Vec<_> = audio.analyzers.iter()
         .filter_map(|(id, reading)| effect_node(*id).map(|node| json!({"node":node_id(p, node), "reading":reading}))).collect();
     let runtime = snapshot.runtimes.get(&p.id).filter(|_| p.enabled);
-    let plan = p.plan(|id| devices.iter().find(|d| d.id == id && d.enabled));
+    let plan = p.plan_with_modules(|id| devices.iter().find(|d| d.id == id && d.enabled), modules);
     let latency_matches = audio.latency.sample_rate == p.sample_rate
         && audio.latency.graph.as_ref().is_some_and(|graph| graph.scope == plan.graph.scope
             && graph.wires == plan.graph.wires && graph.effects == plan.graph.effects
@@ -335,10 +337,23 @@ pub(super) fn telemetry(
     };
     let path: Vec<_> = latency.path.iter().map(|&node| latency_node(node)).collect();
     let unknowns: Vec<_> = latency.unknowns.iter().map(|i| json!({"node":latency_node(i.node), "reason":i.reason})).collect();
+    let routes: Vec<_> = latency.routes.iter().map(|route| json!({
+        "status": route.status,
+        "total_ms": route.total_ms,
+        "known_ms": route.known_ms,
+        "input_ms": route.input_ms,
+        "nodes_ms": route.nodes_ms,
+        "output_ms": route.output_ms,
+        "scheduling_ms": route.scheduling_ms,
+        "path": route.path.iter().map(|&node| latency_node(node)).collect::<Vec<_>>(),
+        "hops": route.hops.iter().map(|hop| json!({"node": latency_node(hop.node), "delay_ms": hop.delay_ms})).collect::<Vec<_>>(),
+        "unknowns": route.unknowns.iter().map(|i| json!({"node": latency_node(i.node), "reason": i.reason})).collect::<Vec<_>>(),
+        "exclusions": route.exclusions,
+    })).collect();
     let latency = json!({"method":"buffer-estimate", "status":latency.status,
         "total_ms":latency.total_ms,"known_ms":latency.known_ms,"input_ms":latency.input_ms,
         "nodes_ms":latency.nodes_ms,"output_ms":latency.output_ms,"scheduling_ms":latency.scheduling_ms,
-        "path":path,"unknowns":unknowns,"exclusions":latency.exclusions});
+        "path":path,"unknowns":unknowns,"exclusions":latency.exclusions,"routes":routes});
     let statuses: Vec<_> = devices
         .iter()
         .map(|d| {
@@ -369,6 +384,8 @@ pub(super) fn telemetry(
     json!({"profile_id":p.id,"sample_rate":p.sample_rate,"bin_frames":audio::WAVE_BIN_FRAMES,"max_bins":audio::WAVE_BINS,
         "frames":report.frames,"channels":channels,"bus":&audio.bus[..audio.bus.len().min(bus_width)],"streams":streams,"node_levels":node_levels,"effect_errors":errors,"analyzers":analyzers,
         "device_statuses":statuses,"driver_status":driver_status,"adjustable_format":snapshot.adjustable_format,"runtime":runtime,"latency":latency,
+        "clock":audio.clock.started().then_some(&audio.clock),
+        "last_run":snapshot.last_runs.get(&p.id).filter(|_| !p.enabled),
         "output_clock_active":p.enabled && audio.active_output_clock.is_some()
             && audio.active_output_clock == plan.graph.output_clock
             && plan.graph.output_clock.is_some_and(|i| audio.monitors.get(i).is_some_and(|stream| stream.target == plan.outputs[i]))})
@@ -398,6 +415,20 @@ fn stream(info: Option<&StreamInfo>, node: Option<String>, name: &str, direction
     let mut row = json!({"node":node,"name":name,"direction":direction,"state":state,"error":i.error,"frames":i.frames,"dropouts":i.dropouts,
         "levels":i.levels,"sample_rate":i.sample_rate,"buffer_frames":i.buffer_frames,"channels":i.channels,"latency":i.latency});
     if let Some(media) = &i.media { row["media"] = json!(media); }
+    if i.diagnostics.present() { row["diagnostics"] = json!(&i.diagnostics); }
+    #[cfg(windows)]
+    if let Some(usb) = i.usb {
+        row["usb"] = json!({
+            "generation":usb.generation, "subscribed":usb.subscribed,
+            "usb_active":usb.usb_active, "primed":usb.primed,
+            "usb_frames":usb.usb_frames, "pcm_frames":usb.pcm_frames,
+            "capacity_frames":usb.capacity_frames, "queued_frames":usb.queued_frames,
+            "min_queued_frames":usb.min_queued_frames, "max_queued_frames":usb.max_queued_frames,
+            "prefill_frames":usb.prefill_frames, "zero_filled_frames":usb.zero_filled_frames,
+            "overwritten_frames":usb.overwritten_frames, "late_exchanges":usb.late_exchanges,
+            "catch_up_exchanges":usb.catch_up_exchanges
+        });
+    }
     #[cfg(all(windows, feature = "windows-asio"))]
     if let Some(names) = _device_uid.and_then(crate::audio::asio::cached_channels) {
         row["asio_channels"] = json!(names);
@@ -426,12 +457,12 @@ mod tests {
         model.set_running(true);
         let mut snapshot = runtime::Snapshot::default();
         snapshot.runtimes.insert(model.id,runtime::ProfileRuntime {started_at_ms:1_800_000_000_000,elapsed_ms:1234});
-        let value = telemetry(&model,&model.devices,&snapshot,false);
+        let value = telemetry(&model,&model.devices,&snapshot,false,&Default::default());
         assert_eq!(value["runtime"],json!({"started_at_ms":1_800_000_000_000u64,"elapsed_ms":1234}));
         assert_eq!(value["latency"]["status"],"no-path");
         assert!(value["latency"]["total_ms"].is_null());
         model.set_running(false);
-        let value = telemetry(&model,&model.devices,&snapshot,false);
+        let value = telemetry(&model,&model.devices,&snapshot,false,&Default::default());
         assert!(value["runtime"].is_null());
         assert_eq!(value["latency"]["status"],"idle");
     }
@@ -470,12 +501,12 @@ mod tests {
             &[audio::latency::EffectLatency {id:effect,frames:Some(240),unknown:Some("plugin-latency-unreported")}],48_000,0.);
         let mut snapshot = runtime::Snapshot::default();
         snapshot.profiles.insert(model.id,shared);
-        let value = telemetry(&model,&model.devices,&snapshot,false);
+        let value = telemetry(&model,&model.devices,&snapshot,false,&Default::default());
         assert_eq!(value["latency"]["path"],json!([format!("plugin:{input}"),format!("plugin:{fx}"),format!("plugin:{output}")]));
         assert_eq!(value["latency"]["unknowns"],json!([{"node":format!("plugin:{fx}"),"reason":"plugin-latency-unreported"}]));
         model.plugins.clear();
         model.wires.clear();
-        let value = telemetry(&model,&model.devices,&snapshot,false);
+        let value = telemetry(&model,&model.devices,&snapshot,false,&Default::default());
         assert_eq!(value["latency"]["status"],"no-path");
         assert_eq!(value["latency"]["path"],json!([]));
     }

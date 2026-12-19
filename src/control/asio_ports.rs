@@ -91,7 +91,7 @@ mod tests {
         let old = Endpoint::Source { device: 0, channel: 0 };
         let out = Endpoint::Monitor { device: 0, channel: 0 };
         assert!(model.connect(old, out));
-        let value = super::super::view::telemetry(&model, &model.devices, &snap, false);
+        let value = super::super::view::telemetry(&model, &model.devices, &snap, false, &Default::default());
         for row in value["node_levels"].as_array().unwrap() {
             assert_eq!(row["levels"].as_array().unwrap().len(), 4);
         }
@@ -111,7 +111,7 @@ mod tests {
         adopt_port(&mut model, b, &snap);
         assert!(model.has_wire(old, out) && model.has_wire(a, b));
         assert!(model.valid_endpoint(a) && model.valid_endpoint(b));
-        let value = super::super::view::telemetry(&model, &model.devices, &snap, false);
+        let value = super::super::view::telemetry(&model, &model.devices, &snap, false, &Default::default());
         assert_eq!(value["node_levels"][0]["levels"].as_array().unwrap().len(), 2);
     }
 

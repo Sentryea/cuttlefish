@@ -57,7 +57,12 @@ pub fn target(
     }
 }
 
-pub fn compile(profile: &Profile, plan: &mut Plan, virtual_device: impl Fn(u64) -> Option<Target>) {
+pub fn compile_with_modules(
+    profile: &Profile,
+    plan: &mut Plan,
+    virtual_device: impl Fn(u64) -> Option<Target>,
+    modules: &crate::control::settings::BuiltinModules,
+) {
     let mapping = bindings(profile);
     for (plugin, &(_, node)) in profile.plugins.iter().zip(&mapping) {
         let gain = if plugin.enabled && !plugin.muted {
@@ -65,30 +70,46 @@ pub fn compile(profile: &Profile, plan: &mut Plan, virtual_device: impl Fn(u64) 
         } else {
             0.0
         };
+        let target_allowed = match plugin.runtime {
+            PluginRuntime::ApplicationInput | PluginRuntime::SystemInput => modules.capture,
+            PluginRuntime::NetworkReceive | PluginRuntime::NetworkSend => modules.network,
+            _ => true,
+        };
         match node {
             Node::Source(_) => {
-                plan.sources.push(target(plugin, &virtual_device));
-                plan.graph.source_gain.push(gain);
+                plan.sources.push(if target_allowed {
+                    target(plugin, &virtual_device)
+                } else {
+                    None
+                });
+                plan.graph.source_gain.push(if target_allowed { gain } else { 0.0 });
             }
             Node::Monitor(_) => {
-                plan.outputs.push(target(plugin, &virtual_device));
-                plan.graph.monitor_gain.push(gain);
+                plan.outputs.push(if target_allowed {
+                    target(plugin, &virtual_device)
+                } else {
+                    None
+                });
+                plan.graph.monitor_gain.push(if target_allowed { gain } else { 0.0 });
             }
             Node::Effect(id) => {
-                let kind = match plugin.runtime {
-                    PluginRuntime::Analyzer(kind) => EffectKind::Analyzer(kind),
-                    PluginRuntime::Stages => EffectKind::Extension {
-                        id: plugin.plugin_id.clone(),
-                        name: plugin.name.clone(),
-                        stages: plugin.stages.clone(),
-                    },
+                let (kind, module_enabled) = match plugin.runtime {
+                    PluginRuntime::Analyzer(kind) => (EffectKind::Analyzer(kind), modules.analyzers),
+                    PluginRuntime::Stages => (
+                        EffectKind::Extension {
+                            id: plugin.plugin_id.clone(),
+                            name: plugin.name.clone(),
+                            stages: plugin.stages.clone(),
+                        },
+                        modules.local_extensions && modules.builtin_effects,
+                    ),
                     _ => unreachable!("validated processor adapter"),
                 };
                 plan.graph.effects.push(Effect {
                     id,
                     kind,
                     channels: plugin.channels(),
-                    bypass: plugin.bypass,
+                    bypass: plugin.bypass || !module_enabled,
                 });
             }
             _ => unreachable!("compiled node kind"),

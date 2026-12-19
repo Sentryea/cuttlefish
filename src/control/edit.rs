@@ -6,7 +6,7 @@ use super::view::{resolve_node, Port};
 use super::{field, optional};
 use crate::audio::media::{self, MediaInput, MediaOutput};
 use crate::model::{DeviceSlot, Model, SourceKind, VirtualDevice, MAX_CHANNELS};
-use crate::profile::{self, EffectKind, Endpoint, Node, PluginRuntime, PluginTarget, Stage};
+use crate::profile::{self, EffectKind, Endpoint, Node, PluginRuntime, PluginTarget, Stage, VoiceChangerConfig};
 use crate::virtual_audio::{Application, Format};
 use serde::Deserialize;
 use serde_json::Value;
@@ -19,7 +19,9 @@ pub(super) fn apply(
     plugins: &Library,
     apps: &[Application],
     runtime: Option<&crate::runtime::Service>,
+    settings: &super::settings::EngineSettings,
 ) -> Result<(), String> {
+    let modules = settings.modules();
     if matches!(op, "device.create" | "device.update" | "device.delete") {
         return device_edit(model, op, req);
     }
@@ -34,7 +36,9 @@ pub(super) fn apply(
         if !path.is_absolute() || !path.is_dir() {
             return Err("请输入存在的插件目录的完整路径。".into());
         }
-        let path = path.canonicalize().map_err(|e| e.to_string())?;
+        let path = crate::control::settings::clean_path(
+            &path.canonicalize().map_err(|e| e.to_string())?,
+        );
         if model.plugin_paths.contains(&path) {
             return Err("这个插件目录已在列表中。".into());
         }
@@ -126,15 +130,20 @@ pub(super) fn apply(
             let index = model.sources.len();
             let inserted = match field::<&str>(req, "source_kind")? {
                 "passthru" => return Err("请直接添加虚拟设备输入节点。".into()),
+                "system" if !modules.capture => return Err("系统与应用音频捕获模块已关闭，请在插件页启用后再添加。".into()),
                 "system" if crate::virtual_audio::system_capture_available() => model.add_system(),
                 "system" => return Err("当前系统没有可用的混音捕获端点。".into()),
                 "file" => {
+                    if !modules.media { return Err("媒体文件与录音模块已关闭，请在插件页启用后再添加。".into()); }
                     let path: PathBuf = field(req, "path")?;
                     let file = MediaInput::inspect(&path, optional(req, "paused")?.unwrap_or(false), optional(req, "looped")?.unwrap_or(false))?;
                     model.add_file(file)?;
                     true
                 }
                 kind @ ("device" | "application") => {
+                    if kind == "application" && !modules.capture {
+                        return Err("系统与应用音频捕获模块已关闭，请在插件页启用后再添加。".into());
+                    }
                     let slot = if kind == "device" { DeviceSlot::Input } else { DeviceSlot::Application };
                     model.add_io(slot, optional(req, "uid")?, apps)?;
                     true
@@ -146,7 +155,10 @@ pub(super) fn apply(
             }
             added = Some(Node::Source(index));
         }
-        "network.add" => added = Some(model.add_network(field(req,"direction")?,field(req,"settings")?)?),
+        "network.add" => {
+            if !modules.network { return Err("网络音频模块已关闭，请在插件页启用后再添加。".into()); }
+            added = Some(model.add_network(field(req,"direction")?,field(req,"settings")?)?)
+        }
         "network.update" => {
             use crate::audio::network::{Direction, Settings};
             let settings: Settings=field(req,"settings")?; let n=resolve_node(model,field(req,"node")?)?;
@@ -186,11 +198,13 @@ pub(super) fn apply(
             }
         }
         "recorder.add" => {
+            if !modules.media { return Err("媒体文件与录音模块已关闭，请在插件页启用后再添加。".into()); }
             let path: PathBuf = field(req, "path")?;
             let channels = optional(req, "channels")?.unwrap_or(model.out_channels);
-            let recorder = MediaOutput::new(&path, channels, optional(req, "wav_encoding")?,
+            let configured_dir = settings.recordings_dir();
+            let recorder = MediaOutput::new_in(&path, channels, optional(req, "wav_encoding")?,
                 optional(req, "append")?.unwrap_or(false), optional::<Option<u32>>(req, "sample_rate")?.flatten(), model.sample_rate,
-                optional(req, "timestamped")?.unwrap_or(false), optional(req, "policy")?.unwrap_or_default())?;
+                optional(req, "timestamped")?.unwrap_or(false), optional(req, "policy")?.unwrap_or_default(), configured_dir.as_deref())?;
             added = Some(Node::Monitor(model.monitors.len()));
             model.add_recorder(recorder)?;
         }
@@ -205,7 +219,8 @@ pub(super) fn apply(
             let rate = optional::<Option<u32>>(req, "sample_rate")?.unwrap_or(old.sample_rate);
             let timestamped = optional(req, "timestamped")?.unwrap_or(old.timestamped);
             let policy = optional(req, "policy")?.unwrap_or_else(|| old.policy.clone());
-            let recorder = MediaOutput::new(&path, old.channels, encoding, append, rate, model.sample_rate, timestamped, policy)?;
+            let configured_dir = settings.recordings_dir();
+            let recorder = MediaOutput::new_in(&path, old.channels, encoding, append, rate, model.sample_rate, timestamped, policy, configured_dir.as_deref())?;
             if model.recorders.iter().any(|(other, r)| other != &id && r.path == recorder.path) {
                 return Err("此方案已有录音节点使用该文件名。".into());
             }
@@ -223,7 +238,7 @@ pub(super) fn apply(
         "effect.add" => {
             let kind = plugins.effect(field(req, "plugin_id")?)?;
             let channels = optional(req, "channels")?.unwrap_or_else(|| {
-                if matches!(kind, EffectKind::Vst3 { .. } | EffectKind::Hosted {..}) {
+                if matches!(kind, EffectKind::Vst3 { .. } | EffectKind::Hosted { .. } | EffectKind::VoiceChanger(_)) {
                     model.out_channels.min(2)
                 } else {
                     model.out_channels
@@ -259,13 +274,116 @@ pub(super) fn apply(
             match op {
                 "node.update" => update_node(model, node, field(req, "patch")?)?,
                 "node.move" => place(model, node, &req["position"])?,
-                _ => match node {
-                    Node::Source(i) => model.remove_source(i),
-                    Node::Monitor(i) => model.remove_monitor(i),
+                _ => remove_node(model, node),
+            }
+        }
+        "nodes.move" => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct MoveEntry {
+                node: String,
+                position: Value,
+            }
+            let moves: Vec<MoveEntry> = field(req, "moves")?;
+            if moves.is_empty() {
+                return Err("请至少选择一个节点。".into());
+            }
+            let mut resolved = Vec::with_capacity(moves.len());
+            for entry in &moves {
+                if entry.node == "bus" {
+                    model.ensure_routed_bus();
+                }
+                let node = resolve_node(model, &entry.node)?;
+                resolved.push((node, &entry.position));
+            }
+            for (node, position) in resolved {
+                place(model, node, position)?;
+            }
+        }
+        "nodes.update" => {
+            let ids: Vec<String> = field(req, "nodes")?;
+            if ids.is_empty() {
+                return Err("请至少选择一个节点。".into());
+            }
+            let patch: NodePatch = field(req, "patch")?;
+            let mut seen = std::collections::HashSet::new();
+            let mut resolved = Vec::with_capacity(ids.len());
+            for id in &ids {
+                if id == "bus" {
+                    model.ensure_routed_bus();
+                }
+                let node = resolve_node(model, id)?;
+                if seen.insert(node) {
+                    resolved.push(node);
+                }
+            }
+            for node in resolved {
+                update_node(model, node, patch.clone())?;
+            }
+        }
+        "selection.remove" => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct WireRef {
+                from: Port,
+                to: Port,
+            }
+            let node_ids: Vec<String> = optional(req, "nodes")?.unwrap_or_default();
+            let wire_refs: Vec<WireRef> = optional(req, "wires")?.unwrap_or_default();
+            if node_ids.is_empty() && wire_refs.is_empty() {
+                return Err("请至少选择一个节点或一条接线。".into());
+            }
+            let mut seen = std::collections::HashSet::new();
+            let mut nodes = Vec::with_capacity(node_ids.len());
+            for id in &node_ids {
+                let node = resolve_node(model, id)?;
+                if seen.insert(node) {
+                    nodes.push(node);
+                }
+            }
+            let mut wires = Vec::with_capacity(wire_refs.len());
+            for item in &wire_refs {
+                let from = item.from.endpoint(model, true)?;
+                let to = item.to.endpoint(model, false)?;
+                wires.push((from, to));
+            }
+            // Disconnect explicitly selected wires first while positional node indices are intact.
+            for (from, to) in wires {
+                if let Some(index) = model.wires.iter().position(|w| w.from == from && w.to == to) {
+                    model.disconnect(index);
+                }
+            }
+            // Remove positional Source/Monitor entries in descending index order so earlier
+            // indices stay valid as elements shift left.
+            let mut sources: Vec<usize> = nodes
+                .iter()
+                .filter_map(|n| match *n {
+                    Node::Source(i) => Some(i),
+                    _ => None,
+                })
+                .collect();
+            sources.sort_unstable_by(|a, b| b.cmp(a));
+            let mut monitors: Vec<usize> = nodes
+                .iter()
+                .filter_map(|n| match *n {
+                    Node::Monitor(i) => Some(i),
+                    _ => None,
+                })
+                .collect();
+            monitors.sort_unstable_by(|a, b| b.cmp(a));
+            for i in sources {
+                model.remove_source(i);
+            }
+            for i in monitors {
+                model.remove_monitor(i);
+            }
+            for node in nodes {
+                match node {
                     Node::Effect(id) => model.remove_effect(id),
                     Node::Plugin(id) => model.remove_plugin_node(id),
                     Node::Bus => model.remove_bus(),
-                },
+                    Node::Source(_) | Node::Monitor(_) => {}
+                }
             }
         }
         "application.route" => {
@@ -398,7 +516,17 @@ fn place(model: &mut Model, node: Node, position: &Value) -> Result<(), String> 
     Ok(())
 }
 
-#[derive(Deserialize)]
+fn remove_node(model: &mut Model, node: Node) {
+    match node {
+        Node::Source(i) => model.remove_source(i),
+        Node::Monitor(i) => model.remove_monitor(i),
+        Node::Effect(id) => model.remove_effect(id),
+        Node::Plugin(id) => model.remove_plugin_node(id),
+        Node::Bus => model.remove_bus(),
+    }
+}
+
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct NodePatch {
     name: Option<String>,
@@ -407,6 +535,7 @@ struct NodePatch {
     enabled: Option<bool>,
     bypass: Option<bool>,
     stages: Option<Vec<Stage>>,
+    voice_changer: Option<VoiceChangerConfig>,
 }
 
 fn update_node(model: &mut Model, node: Node, patch: NodePatch) -> Result<(), String> {
@@ -417,6 +546,7 @@ fn update_node(model: &mut Model, node: Node, patch: NodePatch) -> Result<(), St
         enabled,
         bypass,
         stages,
+        voice_changer,
     } = patch;
     let profile = &mut **model;
     let bus = match node {
@@ -428,7 +558,7 @@ fn update_node(model: &mut Model, node: Node, patch: NodePatch) -> Result<(), St
         _ => None,
     };
     if let Some((label, gain, mute)) = bus {
-        if enabled.is_some() || bypass.is_some() || stages.is_some() { return Err("混音总线只接受名称、增益和静音。".into()); }
+        if enabled.is_some() || bypass.is_some() || stages.is_some() || voice_changer.is_some() { return Err("混音总线只接受名称、增益和静音。".into()); }
         if let Some(value) = name { *label = crate::model::checked_name(&value)?.to_owned(); }
         if let Some(value) = volume {
             if !crate::model::valid_gain(value) { return Err("节点增益须在静音到 +24 dB 之间。".into()); }
@@ -440,6 +570,9 @@ fn update_node(model: &mut Model, node: Node, patch: NodePatch) -> Result<(), St
     if name.is_some() { return Err("仅混音总线支持此重命名操作。".into()); }
     if let Node::Plugin(id) = node {
         let plugin = model.plugins.iter_mut().find(|p| p.id == id).unwrap();
+        if voice_changer.is_some() {
+            return Err("只有 RVC 实时变声节点支持变声参数。".into());
+        }
         if plugin.runtime.is_processor() {
             if volume.is_some() || muted.is_some() || enabled.is_some() {
                 return Err("处理与分析扩展只接受旁通和效果参数。".into());
@@ -490,8 +623,15 @@ fn update_node(model: &mut Model, node: Node, patch: NodePatch) -> Result<(), St
                 _ => return Err("效果类型或参数不受支持。".into()),
             }
         }
+        if let Some(config) = voice_changer {
+            match &mut effect.kind {
+                EffectKind::VoiceChanger(old) if config.valid() => *old = config,
+                EffectKind::VoiceChanger(_) => return Err("RVC 变声参数超出支持范围。".into()),
+                _ => return Err("只有 RVC 实时变声节点支持变声参数。".into()),
+            }
+        }
     } else {
-        if bypass.is_some() || stages.is_some() {
+        if bypass.is_some() || stages.is_some() || voice_changer.is_some() {
             return Err("此节点没有效果参数。".into());
         }
         if let Node::Monitor(i) = node {

@@ -97,9 +97,15 @@ fn default_migrates_every_sibling_and_explicit_old_alias_connects_same_engine() 
     let pid = session.start(None);
     let status = session.json(&["status", "--json"], None);
     assert_eq!(status["pid"], pid);
-    assert_eq!(status["config_path"], target.join("Boards.ron").canonicalize().unwrap().to_str().unwrap());
+    assert_eq!(
+        PathBuf::from(status["config_path"].as_str().unwrap()).canonicalize().unwrap(),
+        target.join("Boards.ron").canonicalize().unwrap()
+    );
     assert_eq!(session.json(&["status", "--json"], Some(&source.join("Boards.ron")))["pid"], pid);
-    assert_eq!(status["plugin_paths"][0], serde_json::json!(extension_path));
+    assert_eq!(
+        PathBuf::from(status["plugin_paths"][0].as_str().unwrap()),
+        extension_path
+    );
     let backup = session.json(&["request", "{\"op\":\"backup.status\"}"], None);
     assert_eq!(PathBuf::from(backup["directory"].as_str().unwrap()).canonicalize().unwrap(), target.join("Backups").canonicalize().unwrap());
     for path in ["Extensions/voice.srfx.ron", "Backups/manual.json", "backup-settings.json", "recording-shortcuts.json", "ui-preferences.json"] {
@@ -119,13 +125,19 @@ fn default_keeps_in_use_legacy_session_and_only_migrates_after_it_exits() {
     let pid = session.start(Some(&source.join("Boards.ron")));
     let status = session.json(&["status", "--json"], None);
     assert_eq!(status["pid"], pid);
-    assert_eq!(status["config_path"], source.join("Boards.ron").canonicalize().unwrap().to_str().unwrap());
+    assert_eq!(
+        PathBuf::from(status["config_path"].as_str().unwrap()).canonicalize().unwrap(),
+        source.join("Boards.ron").canonicalize().unwrap()
+    );
     assert!(!target.exists());
     assert_eq!(fs::read(source.join("Boards.ron")).unwrap(), original);
     session.stop(&source.join("Boards.ron"));
     let next = session.start(None);
     assert_ne!(pid, next);
-    assert_eq!(session.json(&["status", "--json"], None)["config_path"], target.join("Boards.ron").canonicalize().unwrap().to_str().unwrap());
+    assert_eq!(
+        PathBuf::from(session.json(&["status", "--json"], None)["config_path"].as_str().unwrap()).canonicalize().unwrap(),
+        target.join("Boards.ron").canonicalize().unwrap()
+    );
     session.stop(&target.join("Boards.ron"));
 }
 
@@ -164,8 +176,23 @@ fn explicit_configuration_bypasses_legacy_scanning_and_default_conflicts() {
     let pid = session.start(Some(&explicit));
     let status = session.json(&["status", "--json"], Some(&explicit));
     assert_eq!(status["pid"], pid);
-    assert_eq!(status["config_path"], explicit.canonicalize().unwrap().to_str().unwrap());
-    assert_eq!(status["extensions_dir"], explicit.parent().unwrap().canonicalize().unwrap().join("Extensions").to_str().unwrap());
+    assert_eq!(
+        PathBuf::from(status["config_path"].as_str().unwrap()).canonicalize().unwrap(),
+        explicit.canonicalize().unwrap()
+    );
+    assert_eq!(
+        PathBuf::from(status["extensions_dir"].as_str().unwrap()).parent().unwrap().canonicalize().unwrap(),
+        explicit.parent().unwrap().canonicalize().unwrap()
+    );
+    assert_eq!(
+        PathBuf::from(status["extensions_dir"].as_str().unwrap()).file_name().unwrap(),
+        "Extensions"
+    );
+    #[cfg(windows)]
+    {
+        assert!(!status["config_path"].as_str().unwrap().starts_with(r"\\?\"));
+        assert!(!status["extensions_dir"].as_str().unwrap().starts_with(r"\\?\"));
+    }
     assert_eq!(fs::read_to_string(source.join("Boards.ron")).unwrap(), "invalid legacy data");
     assert_eq!(fs::read_to_string(target.join("Boards.ron")).unwrap(), EMPTY);
     assert!(!source.join(".legacy-location.json").exists());

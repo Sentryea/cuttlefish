@@ -136,13 +136,18 @@ fn available(name: &str) -> bool {
         .is_ok_and(|status| status.success())
 }
 
-pub fn capabilities() -> Capabilities {
+pub fn capabilities_with_dir(recording_dir: Option<PathBuf>) -> Capabilities {
     Capabilities {
         ffmpeg: available("ffmpeg"),
         ffprobe: available("ffprobe"),
         formats: FORMATS,
-        recording_directory: recording_directory(),
+        recording_directory: recording_dir.or_else(recording_directory),
     }
+}
+
+#[cfg(test)]
+pub fn capabilities() -> Capabilities {
+    capabilities_with_dir(None)
 }
 
 fn require_ffmpeg() -> Result<(), String> {
@@ -303,6 +308,7 @@ impl MediaOutput {
         Ok(rate)
     }
 
+    #[cfg(test)]
     pub fn new(
         path: &Path,
         channels: usize,
@@ -312,6 +318,30 @@ impl MediaOutput {
         engine_rate: u32,
         timestamped: bool,
         policy: RecordingPolicy,
+    ) -> Result<Self, String> {
+        Self::new_in(
+            path,
+            channels,
+            wav_encoding,
+            append,
+            sample_rate,
+            engine_rate,
+            timestamped,
+            policy,
+            None,
+        )
+    }
+
+    pub fn new_in(
+        path: &Path,
+        channels: usize,
+        wav_encoding: Option<WavEncoding>,
+        append: bool,
+        sample_rate: Option<u32>,
+        engine_rate: u32,
+        timestamped: bool,
+        policy: RecordingPolicy,
+        configured_dir: Option<&Path>,
     ) -> Result<Self, String> {
         if wav_encoding.is_some() && format(path)? != "wav" {
             return Err("只有 WAV 录音可以设定采样位深。".into());
@@ -323,21 +353,26 @@ impl MediaOutput {
         if !(1..=max).contains(&channels) {
             return Err(format!("此录音格式支持 1–{max} 个通道。"));
         }
-        // Create our app's default recording directory on first use. Other paths
+        // Create our app's default or configured recording directory on first use. Other paths
         // still require an existing parent so a typo never creates a directory tree.
-        if let Some(default) = recording_directory() {
-            if path.is_absolute() && path.parent() == Some(default.as_path()) {
-                std::fs::create_dir_all(&default).map_err(|e| media_error("无法创建录音目录", &default, e))?;
+        for candidate in configured_dir
+            .into_iter()
+            .map(PathBuf::from)
+            .chain(recording_directory())
+        {
+            if path.is_absolute() && path.parent() == Some(candidate.as_path()) {
+                std::fs::create_dir_all(&candidate)
+                    .map_err(|e| media_error("无法创建录音目录", &candidate, e))?;
             }
         }
         let parent = path
             .parent()
             .filter(|p| path.is_absolute() && p.is_dir())
             .ok_or("请输入已有目录中录音文件的完整路径。")?;
-        let path = parent
-            .canonicalize()
-            .map_err(|e| e.to_string())?
-            .join(path.file_name().ok_or("请输入录音文件名。")?);
+        let path = crate::control::settings::clean_path(
+            &parent.canonicalize().map_err(|e| e.to_string())?,
+        )
+        .join(path.file_name().ok_or("请输入录音文件名。")?);
         let settings = Self {
             path,
             channels,

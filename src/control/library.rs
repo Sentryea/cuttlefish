@@ -1,5 +1,6 @@
+use super::settings::{display_path, BuiltinModules};
 use crate::plugins::{extension, vst3};
-use crate::profile::{EffectKind, PluginDefinition, PluginNode, Stage};
+use crate::profile::{EffectKind, PluginDefinition, PluginNode, Stage, VoiceChangerConfig};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::collections::HashMap;
@@ -65,6 +66,7 @@ fn builtins() -> impl Iterator<Item = EffectKind> {
     ]
     .into_iter()
     .map(EffectKind::Builtin)
+    .chain(std::iter::once(EffectKind::VoiceChanger(VoiceChangerConfig::default())))
     .chain(crate::analysis::Kind::ALL.into_iter().map(EffectKind::Analyzer))
 }
 
@@ -94,6 +96,7 @@ fn vst_id(key: &vst3::PluginKey) -> String {
 pub(super) fn describe(kind: &EffectKind) -> (&'static str, String, &[Stage]) {
     match kind {
         EffectKind::Analyzer(k) => ("analyzer", k.id().into(), &[]),
+        EffectKind::VoiceChanger(_) => ("voice_changer", "builtin:rvc-voice-changer".into(), &[]),
         EffectKind::Builtin(stage) => (
             "builtin",
             match stage {
@@ -146,6 +149,7 @@ pub(super) struct Library {
     defaults: Vec<PathBuf>,
     worker: Option<Receiver<Result<Update, String>>>,
     rescan: bool,
+    modules: BuiltinModules,
     parameters: HashMap<(String,usize,u32), ParamProbe>,
 }
 
@@ -156,17 +160,26 @@ enum ParamProbe {
 }
 
 impl Library {
-    pub fn new(dir: PathBuf, paths: &[PathBuf]) -> Self {
+    pub fn new(dir: PathBuf, paths: &[PathBuf], modules: &BuiltinModules) -> Self {
         let mut library = Self {
             catalog: Catalog::default(),
             extensions_dir: dir,
             defaults: vst3::default_paths().into_iter().chain(soundrouter_hosted::default_clap_paths()).collect(),
             worker: None,
             rescan: false,
+            modules: modules.clone(),
             parameters: HashMap::new(),
         };
-        library.scan(paths);
+        library.scan(paths, modules);
         library
+    }
+
+    pub fn set_extensions_dir(&mut self, dir: PathBuf) {
+        self.extensions_dir = dir;
+    }
+
+    pub fn set_modules(&mut self, modules: &BuiltinModules) {
+        self.modules = modules.clone();
     }
 
     fn start(&mut self, work: impl FnOnce() -> Result<Update, String> + Send + 'static) {
@@ -184,19 +197,47 @@ impl Library {
         }
     }
 
-    pub fn scan(&mut self, paths: &[PathBuf]) {
+    pub fn scan(&mut self, paths: &[PathBuf], modules: &BuiltinModules) {
+        self.modules = modules.clone();
         self.parameters.clear();
         if self.worker.is_some() {
             self.rescan = true;
             return;
         }
+        let scan_vst3 = modules.vst3_host;
+        let scan_clap = modules.clap_host;
+        let scan_au = cfg!(target_os = "macos") && modules.au_host;
+        let scan_extensions = modules.local_extensions;
+        if !scan_vst3 && !scan_clap && !scan_au && !scan_extensions {
+            self.catalog = Catalog::default();
+            return;
+        }
         let roots: Vec<_> = self.defaults.iter().chain(paths).cloned().collect();
         let dir = self.extensions_dir.clone();
         self.start(move || {
-            let clap = soundrouter_hosted::clap_candidates(&roots);
-            let vst = vst3::scan_paths(roots);
-            let (extensions, nodes, mut errors) = extension::scan_all(&dir);
-            let hosted = if cfg!(target_os="macos") { probe_child([std::ffi::OsString::from("--list-au")]).unwrap_or_else(|e| { errors.push(e); Vec::new() }) } else { Vec::new() };
+            let clap = if scan_clap {
+                soundrouter_hosted::clap_candidates(&roots)
+            } else {
+                Vec::new()
+            };
+            let vst = if scan_vst3 {
+                vst3::scan_paths(roots)
+            } else {
+                Vec::new()
+            };
+            let (extensions, nodes, mut errors) = if scan_extensions {
+                extension::scan_all(&dir)
+            } else {
+                (Vec::new(), Vec::new(), Vec::new())
+            };
+            let hosted = if scan_au {
+                probe_child([std::ffi::OsString::from("--list-au")]).unwrap_or_else(|e| {
+                    errors.push(e);
+                    Vec::new()
+                })
+            } else {
+                Vec::new()
+            };
             Ok(Update::Scan(Catalog {
                 vst, clap, hosted,
                 extensions,
@@ -215,7 +256,8 @@ impl Library {
         };
         self.worker = None;
         if std::mem::take(&mut self.rescan) {
-            self.scan(paths);
+            let modules = self.modules.clone();
+            self.scan(paths, &modules);
             return;
         }
         match result {
@@ -238,11 +280,17 @@ impl Library {
             return Err("请等待插件扫描完成。".into());
         }
         if let Some(path) = self.catalog.clap.iter().find(|p| format!("clap-file:{}",p.display()) == id).cloned() {
+            if !self.modules.clap_host {
+                return Err("CLAP 插件宿主模块已关闭，请在插件页启用后再试。".into());
+            }
             self.start(move || {
                 let entries:Vec<soundrouter_hosted::Entry> = probe_child(["--probe-clap".into(), path.clone().into_os_string()])?;
                 if entries.is_empty() { return Err("此 CLAP 没有支持的音频效果。".into()); }
                 Ok(Update::Clap(path, entries))
             }); return Ok(());
+        }
+        if !self.modules.vst3_host {
+            return Err("VST3 插件宿主模块已关闭，请在插件页启用后再试。".into());
         }
         if !vst3::HOST_AVAILABLE { return Err("当前平台不支持原生 VST3。".into()); }
         let entry = self
@@ -305,15 +353,38 @@ impl Library {
 
     pub fn effect(&self, id: &str) -> Result<EffectKind, String> {
         if let Some(kind) = builtins().find(|k| describe(k).1 == id) {
-            return Ok(kind);
+            match kind {
+                EffectKind::Builtin(_) if !self.modules.builtin_effects => {
+                    return Err("内建效果模块已关闭，请在插件页启用后再添加。".into());
+                }
+                EffectKind::Analyzer(_) if !self.modules.analyzers => {
+                    return Err("信号分析模块已关闭，请在插件页启用后再添加。".into());
+                }
+                EffectKind::VoiceChanger(_) if !self.modules.voice_changer => {
+                    return Err("RVC 实时变声模块已关闭，请在插件页启用后再添加。".into());
+                }
+                _ => return Ok(kind),
+            }
         }
         if self.worker.is_some() {
             return Err("请等待插件扫描完成后再插入。".into());
         }
         if let Some(kind) = self.catalog.extensions.iter().find(|k| describe(k).1 == id) {
+            if !self.modules.local_extensions || !self.modules.builtin_effects {
+                return Err("本地扩展或内建效果模块已关闭，请在插件页启用后再添加。".into());
+            }
             return Ok(kind.clone());
         }
         if let Some(e) = self.catalog.hosted.iter().find(|e| hosted_id(&e.key)==id) {
+            match &e.key {
+                soundrouter_hosted::PluginKey::Clap { .. } if !self.modules.clap_host => {
+                    return Err("CLAP 插件宿主模块已关闭，请在插件页启用后再试。".into());
+                }
+                soundrouter_hosted::PluginKey::AudioUnit { .. } if !self.modules.au_host => {
+                    return Err("Audio Unit 插件宿主模块已关闭，请在插件页启用后再试。".into());
+                }
+                _ => {}
+            }
             return Ok(EffectKind::Hosted { name:e.name.clone(), key:e.key.clone(), state:Default::default() });
         }
         let entry = self
@@ -322,6 +393,9 @@ impl Library {
             .iter()
             .find(|e| vst_id(&e.key) == id)
             .ok_or("插件不在当前库中，请重新扫描。")?;
+        if !self.modules.vst3_host {
+            return Err("VST3 插件宿主模块已关闭，请在插件页启用后再试。".into());
+        }
         if !vst3::HOST_AVAILABLE {
             return Err("当前平台不支持原生 VST3。".into());
         }
@@ -336,33 +410,82 @@ impl Library {
     }
 
     pub fn node(&self, id: &str) -> Result<PluginNode, String> {
+        if !self.modules.local_extensions {
+            return Err("本地扩展模块已关闭，请在插件页启用后再添加。".into());
+        }
         if self.worker.is_some() { return Err("请等待插件扫描完成后再添加。".into()); }
         let id = id.strip_prefix("node:").ok_or("请选择节点扩展。")?;
-        self.catalog.nodes.iter().find(|node| node.id == id)
-            .map(PluginDefinition::instantiate).ok_or_else(|| "节点扩展不在当前库中，请重新扫描。".into())
+        let def = self.catalog.nodes.iter().find(|node| node.id == id)
+            .ok_or_else(|| "节点扩展不在当前库中，请重新扫描。".to_string())?;
+        match def.runtime {
+            crate::profile::PluginRuntime::ApplicationInput | crate::profile::PluginRuntime::SystemInput if !self.modules.capture => {
+                return Err("系统与应用音频捕获模块已关闭，请在插件页启用后再添加。".into());
+            }
+            crate::profile::PluginRuntime::NetworkReceive | crate::profile::PluginRuntime::NetworkSend if !self.modules.network => {
+                return Err("网络音频模块已关闭，请在插件页启用后再添加。".into());
+            }
+            crate::profile::PluginRuntime::Stages if !self.modules.builtin_effects => {
+                return Err("内建效果模块已关闭，请在插件页启用后再添加。".into());
+            }
+            crate::profile::PluginRuntime::Analyzer(_) if !self.modules.analyzers => {
+                return Err("信号分析模块已关闭，请在插件页启用后再添加。".into());
+            }
+            _ => {}
+        }
+        Ok(def.instantiate())
     }
 
     pub fn json(&self) -> Value {
-        let mut entries: Vec<_> = builtins().chain(self.catalog.extensions.iter().cloned()).map(|effect| {
-            let (kind, id, stages) = describe(&effect);
-            json!({"id":id,"kind":kind,"name":effect.name(),"stages":stages,"vendor":null,"class_id":null,"bundle":null,
-                "discovery": if matches!(kind, "builtin" | "analyzer") { "builtin" } else { "manifest" }, "can_insert": matches!(kind, "builtin" | "analyzer") || self.worker.is_none(),"can_probe":false})
-        }).collect();
-        entries.extend(self.catalog.nodes.iter().map(|node| json!({
-            "id":format!("node:{}",node.id),"kind":"node","name":node.name,"category":node.category.key(),
-            "runtime":node.runtime.key(),"input_channels":node.input_channels,"output_channels":node.output_channels,
-            "stages":node.stages,"parameters":node.parameters,"vendor":null,"class_id":null,"bundle":node.library,
-            "discovery":"manifest","can_insert":self.worker.is_none(),"can_probe":false,
-        })));
-        entries.extend(self.catalog.vst.iter().map(|e| {
-            let discovery = match e.discovery { vst3::Discovery::Metadata => "metadata", vst3::Discovery::Factory => "factory", vst3::Discovery::BundleOnly => "bundle" };
-            let available = vst3::HOST_AVAILABLE && self.worker.is_none();
-            json!({"id":vst_id(&e.key),"kind":"vst3","name":e.name,"stages":[],"vendor":e.vendor,"class_id":cid(&e.key),"bundle":e.key.bundle().to_string_lossy(),
-                "discovery":discovery,"can_insert":available && e.key.class_id().is_some(),"can_probe":available && e.key.class_id().is_none()})
-        }));
-        entries.extend(self.catalog.clap.iter().map(|p| json!({"id":format!("clap-file:{}",p.display()),"kind":"clap","name":p.file_stem().unwrap_or_default().to_string_lossy(),"vendor":null,"stages":[],"bundle":p,"class_id":null,"discovery":"bundle","can_probe":self.worker.is_none(),"can_insert":false})));
-        entries.extend(self.catalog.hosted.iter().map(|e| json!({"id":hosted_id(&e.key),"kind":hosted_kind(&e.key),"name":e.name,"vendor":e.vendor,"stages":[],"bundle":match &e.key {soundrouter_hosted::PluginKey::Clap{path,..}=>Some(path),_=>None},"class_id":match &e.key {soundrouter_hosted::PluginKey::Clap{plugin_id,..}=>Some(plugin_id),_=>None},"discovery":"factory","can_probe":false,"can_insert":self.worker.is_none()})));
-        json!({"busy":self.worker.is_some(),"entries":entries,"errors":self.catalog.errors,"default_paths":self.defaults.iter().map(|p|p.to_string_lossy()).collect::<Vec<_>>(),"extensions_dir":self.extensions_dir.to_string_lossy()})
+        let mut entries: Vec<_> = builtins()
+            .filter(|effect| match effect {
+                EffectKind::Builtin(_) => self.modules.builtin_effects,
+                EffectKind::Analyzer(_) => self.modules.analyzers,
+                EffectKind::VoiceChanger(_) => self.modules.voice_changer,
+                _ => true,
+            })
+            .chain(
+                self.catalog
+                    .extensions
+                    .iter()
+                    .filter(|_| self.modules.local_extensions && self.modules.builtin_effects)
+                    .cloned(),
+            )
+            .map(|effect| {
+                let (kind, id, stages) = describe(&effect);
+                json!({"id":id,"kind":kind,"name":effect.name(),"stages":stages,"vendor":null,"class_id":null,"bundle":null,
+                    "discovery": if matches!(kind, "builtin" | "analyzer" | "voice_changer") { "builtin" } else { "manifest" }, "can_insert": matches!(kind, "builtin" | "analyzer" | "voice_changer") || self.worker.is_none(),"can_probe":false})
+            })
+            .collect();
+        if self.modules.local_extensions {
+            entries.extend(self.catalog.nodes.iter().filter(|node| match node.runtime {
+                crate::profile::PluginRuntime::ApplicationInput | crate::profile::PluginRuntime::SystemInput => self.modules.capture,
+                crate::profile::PluginRuntime::NetworkReceive | crate::profile::PluginRuntime::NetworkSend => self.modules.network,
+                crate::profile::PluginRuntime::Stages => self.modules.builtin_effects,
+                crate::profile::PluginRuntime::Analyzer(_) => self.modules.analyzers,
+                _ => true,
+            }).map(|node| json!({
+                "id":format!("node:{}",node.id),"kind":"node","name":node.name,"category":node.category.key(),
+                "runtime":node.runtime.key(),"input_channels":node.input_channels,"output_channels":node.output_channels,
+                "stages":node.stages,"parameters":node.parameters,"vendor":null,"class_id":null,"bundle":display_path(&node.library),
+                "discovery":"manifest","can_insert":self.worker.is_none(),"can_probe":false,
+            })));
+        }
+        if self.modules.vst3_host {
+            entries.extend(self.catalog.vst.iter().map(|e| {
+                let discovery = match e.discovery { vst3::Discovery::Metadata => "metadata", vst3::Discovery::Factory => "factory", vst3::Discovery::BundleOnly => "bundle" };
+                let available = vst3::HOST_AVAILABLE && self.worker.is_none();
+                json!({"id":vst_id(&e.key),"kind":"vst3","name":e.name,"stages":[],"vendor":e.vendor,"class_id":cid(&e.key),"bundle":display_path(e.key.bundle()),
+                    "discovery":discovery,"can_insert":available && e.key.class_id().is_some(),"can_probe":available && e.key.class_id().is_none()})
+            }));
+        }
+        if self.modules.clap_host {
+            entries.extend(self.catalog.clap.iter().map(|p| json!({"id":format!("clap-file:{}",p.display()),"kind":"clap","name":p.file_stem().unwrap_or_default().to_string_lossy(),"vendor":null,"stages":[],"bundle":display_path(p),"class_id":null,"discovery":"bundle","can_probe":self.worker.is_none(),"can_insert":false})));
+        }
+        entries.extend(self.catalog.hosted.iter().filter(|e| match &e.key {
+            soundrouter_hosted::PluginKey::Clap { .. } => self.modules.clap_host,
+            soundrouter_hosted::PluginKey::AudioUnit { .. } => self.modules.au_host,
+        }).map(|e| json!({"id":hosted_id(&e.key),"kind":hosted_kind(&e.key),"name":e.name,"vendor":e.vendor,"stages":[],"bundle":match &e.key {soundrouter_hosted::PluginKey::Clap{path,..}=>Some(display_path(path)),_=>None},"class_id":match &e.key {soundrouter_hosted::PluginKey::Clap{plugin_id,..}=>Some(plugin_id),_=>None},"discovery":"factory","can_probe":false,"can_insert":self.worker.is_none()})));
+        json!({"busy":self.worker.is_some(),"entries":entries,"errors":self.catalog.errors,"default_paths":self.defaults.iter().map(|p| display_path(p)).collect::<Vec<_>>(),"extensions_dir":display_path(&self.extensions_dir)})
     }
 }
 
@@ -444,7 +567,7 @@ mod builtin_tests {
         let (_tx, worker) = mpsc::channel();
         let library = Library {
             catalog: Catalog::default(), extensions_dir: PathBuf::new(), defaults: vec![],
-            worker: Some(worker), rescan: false, parameters: HashMap::new(),
+            worker: Some(worker), rescan: false, modules: BuiltinModules::default(), parameters: HashMap::new(),
         };
         let catalog = library.json();
         let entries = catalog["entries"].as_array().unwrap();

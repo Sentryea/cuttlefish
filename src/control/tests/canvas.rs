@@ -305,7 +305,7 @@ fn virtual_devices_are_independent_io_nodes_and_keep_direction_and_meter_identit
     monitor.target = Some(target(b)); monitor.state = audio::StreamState::Running;
     monitor.levels = vec![audio::Level { peak: 0.5, ..Default::default() }; 4];
     snapshot.profiles.insert(1, audio::Shared { scope: 1, sources: vec![source], monitors: vec![monitor], ..Default::default() });
-    let telemetry = view::telemetry(&c.model, &c.model.devices, &snapshot, true);
+    let telemetry = view::telemetry(&c.model, &c.model.devices, &snapshot, true, c.settings.modules());
     assert_eq!(telemetry["streams"].as_array().unwrap().len(), 2);
     for (index, id, peak) in [(0, &input, 0.25), (1, &output, 0.5)] {
         assert_eq!(telemetry["streams"][index]["node"], id.as_str());
@@ -450,4 +450,184 @@ fn main_output_clock_is_saved_and_rejects_changes_while_running() {
     let reset = edit(&mut c, json!({"op":"profile.clock","id":1,"uid":null})).unwrap();
     assert!(first_profile(&reset)["output_clock"].is_null());
     assert!(c.model.profiles[0].plan(|_| None).graph.output_clock.is_none());
+}
+
+#[test]
+fn batch_move_update_and_selection_remove_commit_and_undo_atomically() {
+    let dir = Sandbox::new();
+    let mut c = Controller::open(&dir.file(), false).unwrap();
+    let src_a = add(&mut c, json!({"op":"source.add","source_kind":"device"}));
+    let src_b = add(&mut c, json!({"op":"source.add","source_kind":"device"}));
+    let fx = add(&mut c, json!({"op":"effect.add","plugin_id":"builtin:gain"}));
+    let out = add(&mut c, json!({"op":"monitor.add"}));
+    let w1 = wire(&mut c, &src_a, 0, &fx, 0);
+    let w2 = wire(&mut c, &fx, 0, &out, 0);
+    let w3 = wire(&mut c, &src_b, 0, &out, 1);
+    let rev = c.saved.revision();
+
+    let moved = edit(
+        &mut c,
+        json!({"op":"nodes.move","id":1,"moves":[
+            {"node":src_a,"position":{"x":10,"y":20}},
+            {"node":src_b,"position":{"x":10,"y":120}},
+            {"node":fx,"position":{"x":300,"y":20}}
+        ]}),
+    )
+    .unwrap();
+    assert_eq!(moved["revision"], rev + 1);
+    assert_eq!(tile(first_profile(&moved), &src_a)["position"], json!({"x":10.0,"y":20.0}));
+    assert_eq!(tile(first_profile(&moved), &src_b)["position"], json!({"x":10.0,"y":120.0}));
+    assert_eq!(tile(first_profile(&moved), &fx)["position"], json!({"x":300.0,"y":20.0}));
+
+    let muted = edit(
+        &mut c,
+        json!({"op":"nodes.update","id":1,"nodes":[src_a,src_b,out],"patch":{"muted":true}}),
+    )
+    .unwrap();
+    for id in [&src_a, &src_b, &out] {
+        assert_eq!(tile(first_profile(&muted), id)["muted"], true);
+    }
+
+    let bypassed = edit(
+        &mut c,
+        json!({"op":"nodes.update","id":1,"nodes":[fx],"patch":{"bypass":true}}),
+    )
+    .unwrap();
+    assert_eq!(tile(first_profile(&bypassed), &fx)["bypass"], true);
+
+    let removed = edit(
+        &mut c,
+        json!({"op":"selection.remove","id":1,"nodes":[src_a,src_b],"wires":[w2,w1]}),
+    )
+    .unwrap();
+    let remaining_nodes = first_profile(&removed)["nodes"].as_array().unwrap();
+    assert_eq!(remaining_nodes.len(), 2);
+    assert!(remaining_nodes.iter().any(|n| n["id"] == fx));
+    assert!(remaining_nodes.iter().any(|n| n["id"] == out));
+    assert_eq!(first_profile(&removed)["wires"], json!([]));
+
+    let undone = edit(&mut c, json!({"op":"history.undo","id":1})).unwrap();
+    assert_eq!(first_profile(&undone)["nodes"].as_array().unwrap().len(), 4);
+    assert_eq!(first_profile(&undone)["wires"], json!([w1, w2, w3]));
+}
+
+#[test]
+fn engine_settings_customize_directories_and_toggle_builtin_modules() {
+    let dir = Sandbox::new();
+    let mut c = Controller::open(&dir.file(), false).unwrap();
+    let initial = c.request(json!({"op":"settings.status"})).unwrap();
+    assert!(initial["custom_extensions_dir"].is_null());
+    assert!(initial["custom_recordings_dir"].is_null());
+    assert_eq!(initial["modules"]["builtin_effects"], true);
+
+    let custom_ext = dir.0.join("MyExtensions");
+    let custom_rec = dir.0.join("MyRecordings");
+    fs::create_dir(&custom_ext).unwrap();
+    fs::write(
+        custom_ext.join("voice.srfx.ron"),
+        include_bytes!("../../../plugins/examples/voice-cleanup.srfx.ron"),
+    )
+    .unwrap();
+    let updated = c
+        .request(json!({
+            "op":"settings.configure",
+            "extensions_dir": custom_ext,
+            "recordings_dir": custom_rec
+        }))
+        .unwrap();
+    assert_eq!(updated["extensions_dir"], settings::display_path(&custom_ext));
+    assert_eq!(updated["recordings_dir"], settings::display_path(&custom_rec));
+    assert_eq!(c.status()["extensions_dir"], settings::display_path(&custom_ext));
+    assert_eq!(c.status()["recordings_dir"], settings::display_path(&custom_rec));
+    let entries = catalog(&mut c)["entries"].as_array().unwrap().clone();
+    assert!(entries.iter().any(|e| e["name"] == "人声清理"));
+
+    // Add a built-in effect, then disable the built-in effects module: saved graph stays,
+    // runtime plan bypasses it, and adding new built-in effects is rejected until re-enabled.
+    let fx = add(&mut c, json!({"op":"effect.add","plugin_id":"builtin:gain"}));
+    c.request(json!({"op":"modules.configure","module":"builtin_effects","enabled":false}))
+        .unwrap();
+    assert_eq!(c.status()["modules"]["builtin_effects"], false);
+    assert!(edit(&mut c, json!({"op":"effect.add","id":1,"plugin_id":"builtin:limiter"})).is_err());
+    let plan = c.model.plan_with_modules(|_| None, c.settings.modules());
+    assert_eq!(plan.graph.effects.len(), 1);
+    assert!(plan.graph.effects[0].bypass);
+    assert!(tile(first_profile(&c.status()), &fx)["bypass"] == false);
+
+    // Persists across restart and can be reset to defaults.
+    drop(c);
+    let mut reopened = Controller::open(&dir.file(), false).unwrap();
+    assert_eq!(reopened.status()["modules"]["builtin_effects"], false);
+    assert_eq!(reopened.status()["extensions_dir"], settings::display_path(&custom_ext));
+    reopened
+        .request(json!({"op":"settings.configure","extensions_dir":null,"recordings_dir":null}))
+        .unwrap();
+    reopened
+        .request(json!({"op":"modules.configure","module":"builtin_effects","enabled":true}))
+        .unwrap();
+    let after = reopened.request(json!({"op":"settings.status"})).unwrap();
+    assert!(after["custom_extensions_dir"].is_null());
+    assert!(after["custom_recordings_dir"].is_null());
+    assert_eq!(after["modules"]["builtin_effects"], true);
+}
+
+#[test]
+fn rvc_voice_changer_persists_validates_presets_and_respects_module_toggle() {
+    let dir = Sandbox::new();
+    let mut c = Controller::open(&dir.file(), false).unwrap();
+
+    // Appears in catalog and can be added as a stereo effect.
+    let entries = catalog(&mut c)["entries"].as_array().unwrap().clone();
+    assert!(entries.iter().any(|e| e["id"] == "builtin:rvc-voice-changer" && e["kind"] == "voice_changer"));
+
+    let rvc = add(&mut c, json!({"op":"effect.add","plugin_id":"builtin:rvc-voice-changer"}));
+    let node = tile(first_profile(&c.status()), &rvc).clone();
+    assert_eq!(node["effect_kind"], "voice_changer");
+    assert_eq!(node["channels"], 2);
+    assert_eq!(node["voice_changer"]["sidecar_mode"], "managed");
+    assert_eq!(node["voice_changer"]["pitch_semitones"], 0.0);
+
+    // Update parameters and verify persistence across reopen.
+    let mut next_cfg = node["voice_changer"].clone();
+    next_cfg["pitch_semitones"] = json!(6.5);
+    next_cfg["formant_shift"] = json!(0.35);
+    next_cfg["f0_method"] = json!("fcpe");
+    next_cfg["sidecar_mode"] = json!("external");
+    next_cfg["external_address"] = json!("127.0.0.1:19999");
+    let updated = edit(
+        &mut c,
+        json!({"op":"node.update","id":1,"node":rvc,"patch":{"voice_changer":next_cfg}}),
+    )
+    .unwrap();
+    assert_eq!(tile(first_profile(&updated), &rvc)["voice_changer"]["pitch_semitones"], 6.5);
+    assert_eq!(tile(first_profile(&updated), &rvc)["voice_changer"]["f0_method"], "fcpe");
+
+    // Out-of-range parameters are rejected without mutating revision.
+    let rev = c.saved.revision();
+    let mut invalid = next_cfg.clone();
+    invalid["pitch_semitones"] = json!(36.0);
+    assert!(edit(&mut c, json!({"op":"node.update","id":1,"node":rvc,"patch":{"voice_changer":invalid}})).is_err());
+    let mut invalid_fade = next_cfg.clone();
+    invalid_fade["block_ms"] = json!(60);
+    invalid_fade["crossfade_ms"] = json!(80);
+    assert!(edit(&mut c, json!({"op":"node.update","id":1,"node":rvc,"patch":{"voice_changer":invalid_fade}})).is_err());
+    assert_eq!(c.saved.revision(), rev);
+
+    // Effect presets work for voice_changer nodes.
+    edit(&mut c, json!({"op":"effect.preset.save","id":1,"node":rvc,"name":"女声预设"})).unwrap();
+    edit(&mut c, json!({"op":"effect.preset.factory","id":1,"node":rvc})).unwrap();
+    assert_eq!(tile(first_profile(&c.status()), &rvc)["voice_changer"]["pitch_semitones"], 0.0);
+    edit(&mut c, json!({"op":"effect.preset.apply","id":1,"node":rvc,"name":"女声预设"})).unwrap();
+    assert_eq!(tile(first_profile(&c.status()), &rvc)["voice_changer"]["pitch_semitones"], 6.5);
+
+    // Disabling voice_changer module hides it from new adds and bypasses in runtime plan while keeping saved node.
+    c.request(json!({"op":"modules.configure","module":"voice_changer","enabled":false})).unwrap();
+    assert!(edit(&mut c, json!({"op":"effect.add","id":1,"plugin_id":"builtin:rvc-voice-changer"})).is_err());
+    let plan = c.model.plan_with_modules(|_| None, c.settings.modules());
+    assert_eq!(plan.graph.effects.len(), 1);
+    assert!(plan.graph.effects[0].bypass);
+
+    // RON round-trip via preview reopen.
+    let reopened = Controller::preview(&dir.file()).unwrap();
+    assert_eq!(reopened.model.profiles, c.model.profiles);
 }

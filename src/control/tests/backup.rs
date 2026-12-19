@@ -132,7 +132,7 @@ fn backup_envelope_round_trips_the_complete_store_and_is_portable() {
     let mut c = Controller::open(&source.file(), false).unwrap();
     let before = c.status();
     let status = listing(&mut c);
-    assert_eq!(status["directory"], json!(source.0.join("Backups")));
+    assert_eq!(status["directory"], json!(settings::display_path(&source.0.join("Backups"))));
     assert_eq!(status["default_directory"], status["directory"]);
     assert_eq!(status["automatic"], true);
     assert_eq!(status["keep"], 20);
@@ -631,7 +631,7 @@ fn backup_directory_settings_persist_and_failed_configuration_rolls_back() {
     drop(c);
     let mut c = Controller::open(&dir.file(), false).unwrap();
     let status = listing(&mut c);
-    assert_eq!(status["directory"], json!(shared));
+    assert_eq!(status["directory"], json!(settings::display_path(&shared)));
     assert_eq!(status["automatic"], false);
     assert_eq!(status["keep"], 5);
     let persisted = fs::read(dir.0.join("backup-settings.json")).unwrap();
