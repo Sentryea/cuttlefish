@@ -46,11 +46,13 @@ ASIO 流打开后先报告 `starting`，收到第一批音频帧后切换为 `ru
 
 `plugins.list` 还返回 `kind: "node"` 的五类声明式节点。用 `plugin.add` 加入方案，以返回的 `plugin:<实例 ID>` 进行接线、`plugin.parameter` 编辑、设备选择及节点移动或删除。参数绑定实际增益或效果字段，保存后才应用到音频；节点定义随方案保存，恢复不依赖扫描目录。协议和清单示例见[节点扩展](plugins.md#在五类节点库中注册节点)。
 
+画布批量操作使用 `nodes.move`、`nodes.update` 和 `selection.remove`，在同一 `expected_revision` 下完成原子保存并记为单步撤销历史。RVC 实时变声节点通过 `effect.add`（`plugin_id: "builtin:rvc-voice-changer"`）添加，使用 `node.update` 的 `patch.voice_changer` 更新配置并支持 `effect.preset.*` 预设管理。本机引擎目录与内置模块开关保存在与 `Boards.ron` 相邻的 `engine-settings.json`，通过 `settings.status`、`settings.configure`（配置 `extensions_dir`／`recordings_dir`，传 `null` 恢复默认）和 `modules.configure` 读写，不改变 `Boards.ron` 修订号。
+
 ### 方案运行时间与延迟预算
 
 `sync.telemetry.runtime` 在方案运行时返回 `{started_at_ms, elapsed_ms}`，停止时为 `null`。起点为 Unix epoch 毫秒，时长来自单调时钟。生命周期按方案 ID 与 `enabled` 维护：空图也计时，图编辑、增益变化和设备重开保留起点；停止再启动或引擎重启创建新起点。计时属于运行进程，不写入接线存档。
 
-`sync.telemetry.latency` 的 `method` 固定为 `buffer-estimate`。它沿实际声道的输入→处理节点→输出计算软件缓冲预算，并行路径取最长，侧链不计入主信号路径。设备回调周期取当前流已观测的最大帧数；ring 使用实时目标深度，其中已含 sinc 前瞻，不重复相加。处理节点使用固定算法样本延迟或原生插件当前声明，网络节点加入已知 jitter 缓冲和编码前瞻；定时混音另计调度预算。
+`sync.telemetry.latency` 的 `method` 固定为 `buffer-estimate`。它沿实际声道的输入→处理节点→输出计算软件缓冲预算，并行路径取最长，侧链不计入主信号路径。设备回调预算遇到更大块时立即上调，每满约 5 秒的音频帧按该窗口最大块更新，避免一次突发永久推高预算；ring 使用实时目标深度，其中已含 sinc 前瞻，不重复相加。处理节点使用固定算法样本延迟或原生插件当前声明，网络节点加入已知 jitter 缓冲和编码前瞻。只给采用定时调度的支路计入调度预算。图、协商格式、支路调度或效果延迟发生变化时，在读取快照的一侧重算预算，不在回调内遍历路径。
 
 | 字段 | 含义 |
 | --- | --- |
@@ -63,6 +65,13 @@ ASIO 流打开后先报告 `starting`，收到第一批音频帧后切换为 `ru
 | `exclusions` | 此估算以外的硬件及系统队列、网络传输及远端设备、文件编解码及磁盘、效果尾音及频率相关相位。 |
 
 `partial` 时界面显示「已知小计 + ?」，不将它当作整链路读数。真实设备内部延迟与实际往返时间仍用回环测量。图编辑的中间帧会校验报告对应的图与采样率，避免把旧的流索引映射到新节点。实现和覆盖见 [`audio/latency.rs`](../../src/audio/latency.rs) 与 [`runtime.rs`](../../src/runtime.rs)。
+
+### 音频中断与恢复
+
+- `sync.telemetry.clock`：主支路的 `mode`（`timer`、`capture`、`output`、`coasting`、`fallback`）、已混帧数和模式切换次数，另有支路数、混音线程最大间隔、耗时、迟到次数和跳过帧数。线程间隔达到两个调度周期算一次迟到，不能直接等同于可闻爆音。
+- `streams[].diagnostics`：开流次数、可恢复的 `xruns`、警告、缓冲缺帧／覆盖／主动丢弃、水位、回调间隔和耗时。计数随同一端点的重开保留。`drift_ppm` 是当前重采样修正量，不是硬件晶振实测偏差。`callback_p999_us` 和 `clock.mix_p999_us` 取最近 1024 次回调或混音耗时的 P99.9，未满一个窗口为 `null`。
+- 物理设备偶发 `Xrun` 且继续送帧时只计数；致命错误或持续无回调才进入恢复流程。同一 ASIO 驱动重开后，如果原先已知的已接输入通道名称不再匹配，相关通道先静音。核对设备和接线后停止并重新启动方案。空名或重名不证明物理设备身份，也不会自动合并声道。
+- `streams[].usb` 单列 [Windows USB 桥接](virtual-devices.md#windowsusb-音频预览) 的队列与补零统计。停止后 `last_run` 保留最近一次的时钟、重开、异常和削波摘要，便于暂停后检查；不保存音频，不写进接线存档。旧引擎可能没有这些字段。
 
 ### 配置备份与文件夹交换
 

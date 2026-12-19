@@ -23,8 +23,9 @@
 | 高通 `high-pass` | 截止 20…2000 Hz（100）。 |
 | 参数均衡 `peak-eq` | 中心频率 20…18000 Hz（1000）；增益 −24…+24 dB（0）；Q 0.2…12（1）。 |
 | 增益 `gain` | −48…+18 dB（−3）。 |
+| RVC 实时变声 `rvc-voice-changer` | 独立 Sidecar 进程实时变声（单声道或立体声）。音调偏移 −24…+24 半音（0）；共振峰偏移 −2…+2（0）；特征索引 0…100%（50%）；音量包络融合 0…100%（25%）；清辅音保护 0…50%（33%）；湿声比例 0…100%（100%）；推理切片 40…500 ms（120）；SOLA 淡入淡出 10…150 ms 且不大于切片（40）；上下文历史 100…2000 ms（600）；静音门限 −80…0 dB（−55）。 |
 
-独立节点使用一个 `Stage`。例如 `node.update` 的 `patch.stages` 可写为 `[{"Delay":{"time_ms":250,"feedback":0.4,"mix":0.35}}]`；字段、类型及取值以 [`Stage::valid`](../../src/profile.rs) 和[效果库](../../src/control/library.rs)为准。扩展可以串联 1–8 个 Stage，在方案中保存各段的实际参数。
+独立节点使用一个 `Stage`。例如 `node.update` 的 `patch.stages` 可写为 `[{"Delay":{"time_ms":250,"feedback":0.4,"mix":0.35}}]`；字段、类型及取值以 [`Stage::valid`](../../src/profile.rs) 和[效果库](../../src/control/library.rs)为准。RVC 实时变声使用 `EffectKind::VoiceChanger`（`node.update` 的 `patch.voice_changer`），由 [`audio/rvc.rs`](../../src/audio/rvc.rs) 通过本机回环 TCP 二进制帧流桥接到独立 [`sidecar/rvc/rvc_sidecar.py`](../../sidecar/rvc/rvc_sidecar.py) 进程，支持托管子进程与连接外部常驻服务两种模式；实时参数热更新不重启子进程，且混音线程永不阻塞在推理或 IPC 上，预热或欠载时平滑回退到干声。扩展可以串联 1–8 个 Stage，在方案中保存各段的实际参数。
 
 ## 侧链和声道
 

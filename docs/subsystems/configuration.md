@@ -2,9 +2,9 @@
 
 普通三平台构建的新默认存档为 `~/.config/cuttlefish/Boards.ron`。绝对路径的 `XDG_CONFIG_HOME` 会在 macOS、Windows、Linux 上替换 `~/.config`；空值或相对路径按 XDG 规则忽略。Windows 的 `~` 使用用户主目录。显式 `--config` 始终选择指定文件，不触发默认目录扫描或迁移，其 Extensions、Backups 和旁置设置仍与该存档相邻。
 
-Windows USB 音频预览的桌面和 CLI 默认共用 `%LOCALAPPDATA%\cuttlefish-uac2-preview\Boards.ron`。从旧启动脚本更新时，关闭旧引擎后双击新版 `cuttlefish.exe` 即可续用原方案。显式 `--config` 同样适用。
+Windows USB 音频预览的桌面和 CLI 默认共用 `%LOCALAPPDATA%\cuttlefish-uac2-preview\Boards.ron`，默认扩展目录统一使用 `~/.config/cuttlefish/Extensions`（支持 `XDG_CONFIG_HOME`），避免预览包与普通包分裂扩展位置。从旧启动脚本更新时，关闭旧引擎后双击新版 `cuttlefish.exe` 即可续用原方案。显式 `--config` 同样适用。
 
-默认目录集中保存接线存档、方案／效果预设、Extensions 扩展库、Backups、本机备份策略、录音快捷键和界面偏好。已有的额外插件搜索目录、系统安装的 VST3／CLAP／Audio Unit 和外部媒体路径保持原位置。录音文件继续使用用户选择的路径及 Music 默认目录。
+默认目录集中保存接线存档、方案／效果预设、Extensions 扩展库、Backups、本机备份策略、引擎本机设置（`engine-settings.json`：自定义扩展目录、自定义录音目录、内置功能模块开关）、录音快捷键和界面偏好。Windows 界面展示与协议路径会剥离 `\\?\` 扩展前缀，IPC 锁仍按规范路径保持兼容。已有的额外插件搜索目录、系统安装的 VST3／CLAP／Audio Unit 和外部媒体路径保持原位置。录音文件默认使用用户配置的录音目录或系统 Music 默认目录。
 
 ## 闲置旧目录整目录迁移，在用引擎继续原会话
 
