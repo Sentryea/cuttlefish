@@ -6,7 +6,7 @@ import { Dialog, Menu, StatusLabel } from './controls'
 import { Patchbay, type CanvasFocus } from './Patchbay'
 import { Inspector } from './Inspector'
 import { AddNode } from './AddNode'
-import { wireKey, type Selected } from './graph'
+import { normalizeSelection, wireKey, type Selected } from './graph'
 import type { AudioApplications, IODevices, Profile, Status, Telemetry } from './protocol'
 import { messageOf, request, type Commit } from './engine'
 import { CreateProfile } from './CreateProfile'
@@ -28,6 +28,7 @@ export function Profiles({ state, profile: p, telemetry, commit, disabled, stale
   const [loading, setLoading] = useState(true)
   const [ioError, setIOError] = useState('')
   const [ioAttempt, refreshIO] = useState(0)
+  const [highlightedPath, setHighlightedPath] = useState<string[] | null>(null)
   const catalogId = useId()
   useEffect(() => {
     if (view !== 'canvas') return
@@ -45,7 +46,14 @@ export function Profiles({ state, profile: p, telemetry, commit, disabled, stale
     if (reveal) controls.current?.reveal(id)
   }
   const selected = memory.selected
-  const selection = selected?.kind === 'node' && !p.nodes.some(n => n.id === selected.id) || selected?.kind === 'wire' && !p.wires.some(w => wireKey(w) === selected.id) ? null : selected
+  const selection: Selected = !selected ? null
+    : selected.kind === 'profile' ? selected
+    : selected.kind === 'node' ? (p.nodes.some(n => n.id === selected.id) ? selected : null)
+    : selected.kind === 'wire' ? (p.wires.some(w => wireKey(w) === selected.id) ? selected : null)
+    : normalizeSelection(
+        selected.nodes.filter(id => p.nodes.some(n => n.id === id)),
+        selected.wires.filter(id => p.wires.some(w => wireKey(w) === id)),
+      )
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if (view !== 'canvas' || !(event.metaKey || event.ctrlKey) || event.altKey || document.querySelector('dialog[open]')) return
@@ -64,7 +72,7 @@ export function Profiles({ state, profile: p, telemetry, commit, disabled, stale
       <button className="canvas-back" title={t("返回方案列表")} aria-label={t("返回方案列表")} onClick={openList}><ArrowLeft size={16} /></button>
       <strong title={p.name}>{p.name}</strong><StatusLabel running={p.enabled} stale={stale} /></div>
       <div className="canvas-actions">
-        {p.enabled && <RuntimeMetrics profile={p} telemetry={telemetry} stale={stale} />}
+        {p.enabled && <RuntimeMetrics profile={p} telemetry={telemetry} stale={stale} onHighlightPath={setHighlightedPath} />}
       <div className="canvas-tools" role="group" aria-label={t("画布工具")}>
         <button className={`button transport ${p.enabled ? '' : 'primary'}`} disabled={disabled} title={p.enabled ? t("停止方案") : t("运行方案")} aria-label={p.enabled ? t("停止方案") : t("运行方案")} onClick={() => void commit({ op: p.enabled ? 'profile.stop' : 'profile.start', id: p.id })}>{p.enabled ? <Square size={11} /> : <Play size={13} />}<span>{p.enabled ? t("停止") : t("运行")}</span></button>
         <button className={`icon-button ${selection?.kind === 'profile' ? 'on' : ''}`} title={t("方案设置")} aria-label={t("方案设置")} aria-pressed={selection?.kind === 'profile'} onClick={() => choose(selection?.kind === 'profile' ? null : { kind: 'profile' })}><Settings2 size={16} /></button>
@@ -77,14 +85,15 @@ export function Profiles({ state, profile: p, telemetry, commit, disabled, stale
           <button disabled={disabled || !state.presets} onClick={() => { close(); setName(p.name); setDialog('save') }}>{t("保存为预设…")}</button>
           <button className="danger-text" disabled={disabled || state.profiles.length <= 1} onClick={() => { close(); setDialog('remove') }}>{t("删除方案…")}</button>
         </>}</Menu></div></div></div><Patchbay state={state} io={io} profile={p} telemetry={telemetry} disabled={disabled} selected={selection} select={choose} commit={commit} reduced={reduced}
+      highlightedPath={highlightedPath}
       initialView={memory.viewport} remember={v => { memory.viewport = v }} controls={controls} revision={state.revision} onPreviewFit={onPreviewFit} onPreviewError={onPreviewError} />
-      {selection && selection.kind !== 'node' && <Inspector key={selection.kind === 'profile' ? 'profile' : selection.id} profile={p} state={state} telemetry={telemetry} selection={selection} select={choose} commit={commit} disabled={disabled} />}
+      {selection && selection.kind !== 'node' && selection.kind !== 'multi' && <Inspector key={selection.kind === 'profile' ? 'profile' : selection.id} profile={p} state={state} telemetry={telemetry} selection={selection} select={choose} commit={commit} disabled={disabled} />}
       <button className="catalog-toggle" aria-label={catalogCollapsed ? t("展开节点库") : t("收起节点库")} title={catalogCollapsed ? t("展开节点库") : t("收起节点库")} aria-expanded={!catalogCollapsed} aria-controls={catalogId} onClick={toggleCatalog}>
         {catalogCollapsed ? <PanelRightOpen size={17} /> : <PanelRightClose size={17} />}
       </button></div>
-      <AddNode profile={p} io={io} loading={loading} error={ioError} refresh={() => refreshIO(n => n + 1)} commit={commit} disabled={disabled} collapsed={catalogCollapsed} contentId={catalogId}
+      <AddNode profile={p} modules={state.modules} io={io} loading={loading} error={ioError} refresh={() => refreshIO(n => n + 1)} commit={commit} disabled={disabled} collapsed={catalogCollapsed} contentId={catalogId}
         dropPosition={point => controls.current?.dropPosition(point)} added={added}
-        renderMixer={isWindows && !screenshot ? visible => <ApplicationMixer key={p.id} visible={visible} profile={p} telemetry={telemetry}
+        renderMixer={isWindows && !screenshot && (state.modules?.capture ?? true) ? visible => <ApplicationMixer key={p.id} visible={visible} profile={p} telemetry={telemetry}
           commit={commit} disabled={disabled} onApplications={updateApplications} added={added} /> : undefined} /></div>
   const content = view === 'list' ? <ProfileList state={state} active={p.id} disabled={disabled} stale={stale} commit={commit} open={openCanvas} /> : canvas
   return <section className={`profile-page ${view === 'list' ? 'profile-list-page' : 'profile-canvas-page'}`}>{content}

@@ -65,7 +65,7 @@
 .settings-about-brand strong { font-size:calc(20px * var(--text-scale)); font-weight:600; letter-spacing:-.025em; }
 .settings-about-brand p { color:var(--muted); font-size:calc(12px * var(--text-scale)); margin-top:2px; }
 .settings-about-brand > button { margin-left:auto; }
-.selectable { user-select:text; -webkit-user-select:text; }
+.setting-note.selectable { user-select:text; -webkit-user-select:text; }
 .component-notices { max-height:55vh; overflow:auto; margin-top:16px; }
 .component-notices details { padding:12px 0; border-top:1px solid var(--hair); }
 .component-notices summary { cursor:pointer; }

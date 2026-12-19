@@ -1,7 +1,35 @@
 import { t } from './i18n'
 import type { AsioChannels, CanvasNode, Profile, StreamStats, Wire } from './protocol'
 
-export type Selected = { kind: 'node' | 'wire'; id: string } | { kind: 'profile' } | null
+export type Selected =
+  | { kind: 'node'; id: string }
+  | { kind: 'wire'; id: string }
+  | { kind: 'multi'; nodes: string[]; wires: string[] }
+  | { kind: 'profile' }
+  | null
+
+export function selectedNodeIds(selected: Selected): string[] {
+  if (!selected) return []
+  if (selected.kind === 'node') return [selected.id]
+  if (selected.kind === 'multi') return selected.nodes
+  return []
+}
+
+export function selectedWireIds(selected: Selected): string[] {
+  if (!selected) return []
+  if (selected.kind === 'wire') return [selected.id]
+  if (selected.kind === 'multi') return selected.wires
+  return []
+}
+
+export function normalizeSelection(nodes: string[], wires: string[]): Selected {
+  const uniqueNodes = [...new Set(nodes)]
+  const uniqueWires = [...new Set(wires)]
+  if (uniqueNodes.length === 0 && uniqueWires.length === 0) return null
+  if (uniqueNodes.length === 1 && uniqueWires.length === 0) return { kind: 'node', id: uniqueNodes[0] }
+  if (uniqueNodes.length === 0 && uniqueWires.length === 1) return { kind: 'wire', id: uniqueWires[0] }
+  return { kind: 'multi', nodes: uniqueNodes, wires: uniqueWires }
+}
 export const wireKey = (w: Wire) => JSON.stringify([w.from.node, w.from.channel, w.to.node, w.to.channel])
 export function asioDirection(node: CanvasNode): 'input' | 'output' | null {
   if (!('uid' in node) || !node.uid?.startsWith('asio:')) return null
@@ -65,9 +93,14 @@ export function role(n: CanvasNode) {
     if (n.virtual_device_id !== undefined) return t("虚拟设备输入")
     return { device: t("音频输入"), application: t("应用音频"), passthru: t("虚拟设备输入"), file: t("音频文件"), network: t("网络接收"), system: t("系统音频") }[n.source_kind]
   }
-  return { analyzer: t("信号分析"), clap: t("CLAP 效果"), au: t("Audio Unit 效果"), vst3: t("VST3 效果"), extension: t("效果扩展"), builtin: t("内建效果") }[n.effect_kind]
+  return { analyzer: t("信号分析"), voice_changer: t("RVC 变声"), clap: t("CLAP 效果"), au: t("Audio Unit 效果"), vst3: t("VST3 效果"), extension: t("效果扩展"), builtin: t("内建效果") }[n.effect_kind]
 }
-export const ink = (n: CanvasNode) => `var(--${n.kind === 'plugin' ? { inputs: 'input', outputs: 'monitor', monitors: 'green', network: 'bus', effects: 'effect' }[n.category] : n.kind === 'source' ? 'input' : n.kind === 'bus' ? 'bus' : n.kind})`
+export const ink = (n: CanvasNode) => {
+  if (n.kind === 'plugin') return `var(--${{ inputs: 'input', outputs: 'monitor', monitors: 'green', network: 'bus', effects: 'effect' }[n.category]})`
+  if (n.kind === 'effect' && n.effect_kind === 'analyzer') return 'var(--green)'
+  if (n.kind === 'effect' && n.effect_kind === 'voice_changer') return 'var(--accent)'
+  return `var(--${n.kind === 'source' ? 'input' : n.kind === 'bus' ? 'bus' : n.kind})`
+}
 export const NODE_WIDTH = 252
 export const HEADER = 60
 export const CHANNEL = 20

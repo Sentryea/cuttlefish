@@ -2,7 +2,7 @@ import { pluginName } from './displayNames'
 import { t } from './i18n'
 import { message } from './messages'
 import { useRef, useState, type PointerEvent, type ReactNode } from 'react'
-import { Activity, AppWindow, ArrowLeft, AudioLines, Check, ChevronRight, CircleDot, FileAudio, Headphones, Mic, MonitorSpeaker, Plus, Radio, RefreshCw, Search, SlidersHorizontal, type LucideIcon } from 'lucide-react'
+import { Activity, AppWindow, ArrowLeft, AudioLines, Check, ChevronRight, CircleDot, Compass, FileAudio, Headphones, Mic, MonitorSpeaker, Music2, Plus, Radio, RefreshCw, Search, SlidersHorizontal, Sparkles, type LucideIcon } from 'lucide-react'
 import { Notice } from './controls'
 import { type Commit, type Edit } from './engine'
 import { newNode } from './Inspector'
@@ -10,7 +10,7 @@ import { NetworkAdd } from './NetworkNodes'
 import { MediaAdd } from './MediaAdd'
 import { useLibrary } from './library'
 import { nodeCategories, processingSlotsFull } from './graph'
-import type { IODevices, Position, Profile } from './protocol'
+import type { BuiltinModules, IODevices, Position, Profile } from './protocol'
 
 const groups = [
   { key: 'inputs', label: '输入', en: 'Inputs', icon: Mic }, { key: 'outputs', label: '输出', en: 'Outputs', icon: Headphones },
@@ -21,10 +21,10 @@ type Group = typeof groups[number]['key']
 type Setup = 'file' | 'record' | 'receive' | 'send'
 export type AddEdit = Extract<Edit, { op: 'bus.add' | 'monitor.add' | 'source.add' | 'effect.add' | 'plugin.add' | 'recorder.add' | 'network.add' }>
 type Entry = { group: Group; label: string; detail: string; icon: LucideIcon; edit?: AddEdit; setup?: Setup; exists?: boolean; unavailable?: boolean; reason?: string; search?: string }
-const formats = { builtin: '内建效果', vst3: 'VST3', analyzer: '音频分析', extension: '效果扩展', clap: 'CLAP', au: 'Audio Unit' }
+const formats = { builtin: '内建效果', voice_changer: 'RVC Sidecar 变声', vst3: 'VST3', analyzer: '音频分析', extension: '效果扩展', clap: 'CLAP', au: 'Audio Unit' }
 
-export function AddNode({ profile, io, loading, error, refresh, commit, disabled, collapsed, contentId, dropPosition, added, renderMixer }: {
-  profile: Profile; io: IODevices | null; loading: boolean; error: string; refresh: () => void; commit: Commit; disabled: boolean
+export function AddNode({ profile, modules, io, loading, error, refresh, commit, disabled, collapsed, contentId, dropPosition, added, renderMixer }: {
+  profile: Profile; modules?: BuiltinModules; io: IODevices | null; loading: boolean; error: string; refresh: () => void; commit: Commit; disabled: boolean
   collapsed: boolean; contentId: string
   dropPosition: (point: Position) => Position | undefined; added: (id: string, reveal: boolean) => void
   renderMixer?: (visible: boolean) => ReactNode
@@ -42,18 +42,38 @@ export function AddNode({ profile, io, loading, error, refresh, commit, disabled
   const pluginLimit = profile.nodes.filter(n => n.kind === 'plugin').length >= 64
   const appCaptureError = io?.application_capture_error ? message(io.application_capture_error) : undefined
   const appUnavailable = (loading && !io) || !!appCaptureError
+  const captureOn = modules?.capture ?? true
+  const mediaOn = modules?.media ?? true
+  const networkOn = modules?.network ?? true
   const entries: Entry[] = [
     { group: 'inputs', label: t("音频输入"), detail: t("麦克风、声卡或虚拟设备"), icon: Mic, search: 'microphone mic input virtual Pass-Thru 虚拟设备输入', edit: { op: 'source.add', id, source_kind: 'device' } },
-    { group: 'inputs', label: t("系统音频"), detail: io && !io.system_capture ? t("此平台暂不支持系统捕获") : t("捕获系统播放的声音"), icon: MonitorSpeaker, search: 'system audio', edit: { op: 'source.add', id, source_kind: 'system' }, unavailable: !io?.system_capture, exists: profile.nodes.some(n => n.kind === 'source' && n.source_kind === 'system') },
-    { group: 'inputs', label: t("应用音频"), detail: t("只接收所选应用"), icon: AppWindow, search: 'application', edit: { op: 'source.add', id, source_kind: 'application' }, unavailable: appUnavailable, reason: appCaptureError },
-    { group: 'inputs', label: t("音频文件"), detail: t("从本机文件播放"), icon: FileAudio, search: 'WAV FLAC MP3 file', setup: 'file' },
+    ...(captureOn ? [
+      { group: 'inputs' as const, label: t("系统音频"), detail: io && !io.system_capture ? t("此平台暂不支持系统捕获") : t("捕获系统播放的声音"), icon: MonitorSpeaker, search: 'system audio', edit: { op: 'source.add' as const, id, source_kind: 'system' as const }, unavailable: !io?.system_capture, exists: profile.nodes.some(n => n.kind === 'source' && n.source_kind === 'system') },
+      { group: 'inputs' as const, label: t("应用音频"), detail: t("只接收所选应用"), icon: AppWindow, search: 'application', edit: { op: 'source.add' as const, id, source_kind: 'application' as const }, unavailable: appUnavailable, reason: appCaptureError },
+    ] : []),
+    ...(mediaOn ? [{ group: 'inputs' as const, label: t("音频文件"), detail: t("从本机文件播放"), icon: FileAudio, search: 'WAV FLAC MP3 file', setup: 'file' as const }] : []),
     { group: 'outputs', label: t("音频输出"), detail: t("扬声器、耳机或虚拟设备"), icon: Headphones, search: 'speaker headphones virtual output 虚拟设备输出', edit: { op: 'monitor.add', id } },
-    { group: 'outputs', label: t("录音文件"), detail: t("将接入的通道写入文件"), icon: CircleDot, search: 'recorder', setup: 'record' },
+    ...(mediaOn ? [{ group: 'outputs' as const, label: t("录音文件"), detail: t("将接入的通道写入文件"), icon: CircleDot, search: 'recorder', setup: 'record' as const }] : []),
     { group: 'outputs', label: t("混音总线"), detail: t("汇合通道，可添加多条总线"), icon: AudioLines, search: 'bus master 输出总线', edit: { op: 'bus.add', id }, unavailable: effectLimit && profile.nodes.some(n => n.id === 'bus') },
-    { group: 'network', label: t("网络接收"), detail: t("UDP 输入 · PCM / Opus"), icon: Radio, setup: 'receive' },
-    { group: 'network', label: t("网络发送"), detail: t("UDP 输出 · PCM / Opus"), icon: Radio, setup: 'send' },
+    ...(networkOn ? [
+      { group: 'network' as const, label: t("网络接收"), detail: t("UDP 输入 · PCM / Opus"), icon: Radio, setup: 'receive' as const },
+      { group: 'network' as const, label: t("网络发送"), detail: t("UDP 输出 · PCM / Opus"), icon: Radio, setup: 'send' as const },
+    ] : []),
     ...(plugins.library?.entries.filter(p => p.can_insert).map((p): Entry => {
-      if (p.kind !== 'node') return { group: p.kind === 'analyzer' ? 'monitors' : 'effects', label: pluginName(p), detail: t(formats[p.kind]), search: p.id, icon: p.kind === 'analyzer' ? Activity : SlidersHorizontal, edit: { op: 'effect.add', id, plugin_id: p.id, insert_before_bus: false }, unavailable: effectLimit }
+      if (p.kind !== 'node') {
+        const icon = p.kind === 'analyzer'
+          ? p.id === 'analyzer:tuner' ? Music2 : p.id === 'analyzer:phase' ? Compass : Activity
+          : p.kind === 'voice_changer' ? Sparkles : SlidersHorizontal
+        const detail = p.id === 'analyzer:tuner' ? t("音高识别与乐器校音") : p.id === 'analyzer:phase' ? t("立体声相关度与声场矢量") : t(formats[p.kind])
+        const search = p.kind === 'voice_changer'
+          ? `${p.id} rvc voice changer 变声 sidecar`
+          : p.id === 'analyzer:tuner'
+            ? `${p.id} tuner pitch 音高 校音 调音器 吉他 乐器`
+            : p.id === 'analyzer:phase'
+              ? `${p.id} phase stereo goniometer 相位 声场 立体声`
+              : p.id
+        return { group: p.kind === 'analyzer' ? 'monitors' : 'effects', label: pluginName(p), detail, search, icon, edit: { op: 'effect.add', id, plugin_id: p.id, insert_before_bus: false }, unavailable: effectLimit }
+      }
       const app = p.runtime === 'application_input'
       return {
         group: p.category, label: pluginName(p), icon: groups.find(g => g.key === p.category)!.icon,
