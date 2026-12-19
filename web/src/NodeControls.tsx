@@ -1,7 +1,7 @@
 import { t as tr } from './i18n'
 import { message } from './messages'
 import { useRef, useState, type ReactNode } from 'react'
-import { Trash2, X } from 'lucide-react'
+import { RotateCcw, Trash2, X } from 'lucide-react'
 import { isMac, isWindows } from './platform'
 import { ButtonToggle, Dialog, TextCommit, ValueControl } from './controls'
 import { StageEditor } from './StageEditor'
@@ -73,7 +73,6 @@ export function NodeControls(props: NodeContext & { node: CanvasNode }) {
   const update = (patch: NodePatch) => commit({ op: 'node.update', id: p.id, node: node.id, patch })
   const stream = t?.streams.find(s => s.node === node.id)
   const plugin = node.kind === 'plugin' ? node : null
-  const input = node.kind === 'source' || !!plugin && ['device_input', 'application_input', 'system_input', 'network_receive'].includes(plugin.runtime)
   const pending = 'pending' in node && !!node.pending
   const endpointId = 'virtual_device_id' in node ? node.virtual_device_id : undefined
   const uid = 'uid' in node ? node.uid : undefined
@@ -90,9 +89,9 @@ export function NodeControls(props: NodeContext & { node: CanvasNode }) {
       {node.kind === 'effect' && ['vst3', 'clap', 'au'].includes(node.effect_kind) && <PluginParameters key={`${node.id}-${p.sample_rate}`} id={p.id} node={node} commit={commit} disabled={disabled} />}
       {node.kind === 'effect' && node.effect_kind !== 'analyzer' && state.effect_presets && <section className="node-section"><h3>{tr("效果预设")}</h3><EffectPresets id={p.id} node={node} state={state} disabled={disabled} commit={commit} /></section>}
     </> : <>
-      {(node.kind !== 'plugin' || !node.parameters.length) ? <GainControl label={node.kind === 'source' && node.source_kind === 'system' || plugin?.runtime === 'system_input' ? tr("音量") : tr("增益")} value={node.volume} disabled={disabled} commit={volume => update({ volume })}>
-        <NodeActions node={node} input={input} sending={networkDirection === 'send'} disabled={disabled} update={update} />
-      </GainControl> : <div className="node-actions"><NodeActions node={node} input={input} sending={networkDirection === 'send'} disabled={disabled} update={update} /></div>}
+      {!plugin?.parameters.length && <GainControl
+        label={node.kind === 'source' && node.source_kind === 'system' || plugin?.runtime === 'system_input' ? tr("音量") : tr("增益")}
+        value={node.volume} disabled={disabled} commit={volume => update({ volume })} />}
       <MediaInspector profile={p} node={node} stream={stream} disabled={disabled} commit={commit} />
       {networkDirection && <section className="node-section"><h3>{tr("网络设置")}</h3><NetworkInspector direction={networkDirection} settings={network} channels={node.channels} disabled={disabled} apply={settings => commit({ op: 'network.update', id: p.id, node: node.id, settings })} /></section>}
       {isDeviceNode(node) && endpointId == null && (isMac || isWindows) && !pending && !backend && <section className="node-section"><HardwareVolume key={`${node.id}:${uid}`} id={p.id} node={node.id} disabled={disabled} /></section>}
@@ -111,11 +110,7 @@ export function NodeControls(props: NodeContext & { node: CanvasNode }) {
   </div>
 }
 
-function NodeActions({ node, input, sending, disabled, update }: { node: Exclude<CanvasNode, { kind: 'effect' }>; input: boolean; sending: boolean; disabled: boolean; update: (patch: NodePatch) => Promise<unknown> }) {
-  return <><ButtonToggle label={tr("静音")} checked={node.muted} caution disabled={disabled} onChange={muted => void update({ muted })} />
-    {(node.kind === 'source' || node.kind === 'monitor' && !node.recorder || node.kind === 'plugin') && <ButtonToggle label={input ? tr("启用输入") : sending ? tr("启用发送") : tr("启用输出")} checked={node.enabled} disabled={disabled} onChange={enabled => void update({ enabled })} />}</>
-}
-export function GainControl({ label, value, disabled, commit, children }: { label: string; value: number; disabled: boolean; commit: (volume: number) => Promise<unknown>; children: ReactNode }) {
+export function GainControl({ label, value, disabled, commit, children }: { label: string; value: number; disabled: boolean; commit: (volume: number) => Promise<unknown>; children?: ReactNode }) {
   const [draft, setDraft] = useState<string | null>(null)
   const [invalid, setInvalid] = useState(false)
   const currentDraft = useRef<string | null>(null)
@@ -132,14 +127,22 @@ export function GainControl({ label, value, disabled, commit, children }: { labe
     edit(null)
     if (Math.abs(amplitude - value) > Math.max(amplitude, value) * 1e-7) void commit(amplitude)
   }
-  return <div className="value-control gain-control" onBlur={e => { if (!e.currentTarget.contains(e.relatedTarget as Node | null)) submit() }}><div className="field-row"><label>{label}</label>
-    <span className="value-entry"><input type="text" inputMode="decimal" aria-label={tr("{label}数值", { label })} aria-invalid={invalid || undefined} disabled={disabled} value={draft ?? formatGainDb(db)}
-      onChange={e => edit(e.target.value)} onKeyDown={e => { if (e.key === 'Enter') e.currentTarget.blur(); if (e.key === 'Escape') { edit(null); e.currentTarget.blur() } }} />dB</span></div>
+  return <div className="value-control gain-control" onBlur={event => { if (!event.currentTarget.contains(event.relatedTarget as Node | null)) submit() }}>
+    <div className="field-row">
+      <label>{label}</label>
+      <span className="value-entry">
+        <button type="button" className="icon-button gain-reset" title={tr("恢复 0 dB")} aria-label={tr("{label}恢复 0 dB", { label })}
+          disabled={disabled || value === 1 && draft === null} onMouseDown={event => event.preventDefault()}
+          onClick={() => { edit(null); void commit(1) }}><RotateCcw size={14} aria-hidden="true" /></button>
+        <input type="text" inputMode="decimal" aria-label={tr("{label}数值", { label })} aria-invalid={invalid || undefined} disabled={disabled} value={draft ?? formatGainDb(db)}
+          onChange={event => edit(event.target.value)} onKeyDown={event => { if (event.key === 'Enter') event.currentTarget.blur(); if (event.key === 'Escape') { edit(null); event.currentTarget.blur() } }} />dB
+      </span>
+    </div>
     <input type="range" aria-label={label} aria-valuetext={`${formatGainDb(displayedDb)} dB`} disabled={disabled} min={silentPosition} max={MAX_GAIN_DB} step={GAIN_STEP_DB}
       value={displayedDb === -Infinity ? silentPosition : Math.max(MIN_GAIN_DB, Math.min(MAX_GAIN_DB, displayedDb))}
       onChange={e => { const next = Number(e.target.value); edit(next < MIN_GAIN_DB ? '−∞' : String(next)) }}
       onPointerUp={submit} onKeyUp={submit} />
     {invalid && <span className="gain-error" role="alert">{tr("输入不高于 +24 dB 的数值，或 −∞。")}</span>}
-    <div className="node-actions">{children}<button type="button" className="button gain-reset" title={tr("恢复 0 dB")} aria-label={tr("{label}恢复 0 dB", { label })} disabled={disabled || value === 1 && draft === null} onMouseDown={e => e.preventDefault()} onClick={() => { edit(null); void commit(1) }}>0 dB</button></div>
+    {children && <div className="node-actions">{children}</div>}
   </div>
 }
