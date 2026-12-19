@@ -9,6 +9,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+static SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 const EMPTY: &str = "(version:2,profiles:[(id:1,name:\"Media\",enabled:false,volume:1.0,muted:false,sources:[],monitors:[],out_channels:2,out_names:[\"L\",\"R\"],wires:[])],virtual_devices:[],active_id:1,next_id:2)";
 struct Session {
     dir: PathBuf,
@@ -18,8 +19,9 @@ struct Session {
 impl Session {
     fn new() -> Self {
         let dir = std::env::temp_dir().join(format!(
-            "cuttlefish-media-{}-{}",
+            "cuttlefish-media-{}-{}-{}",
             std::process::id(),
+            SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap()
