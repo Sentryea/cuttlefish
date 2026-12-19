@@ -5,6 +5,7 @@ import { Trash2, X } from 'lucide-react'
 import { isMac, isWindows } from './platform'
 import { ButtonToggle, Dialog, TextCommit, ValueControl } from './controls'
 import { StageEditor } from './StageEditor'
+import { VoiceChangerControls } from './VoiceChangerControls'
 import { EffectPresets } from './EffectPresets'
 import { PluginParameters } from './PluginParameters'
 import { HardwareVolume } from './HardwareVolume'
@@ -85,6 +86,7 @@ export function NodeControls(props: NodeContext & { node: CanvasNode }) {
       <div className="node-actions"><ButtonToggle label={tr("旁通")} checked={node.bypass} disabled={disabled} onChange={bypass => void update({ bypass })} /></div>
       {!!node.stages.length && (node.kind === 'effect' || !node.parameters.length) && <div className="node-stage-list">{node.stages.map((stage, i) => <StageEditor key={i} stage={stage} title={node.kind === 'effect' ? node.effect_kind === 'extension' : node.stages.length > 1} disabled={disabled}
         apply={value => update({ stages: node.stages.map((old, j) => i === j ? value : old) })} />)}</div>}
+      {node.kind === 'effect' && node.effect_kind === 'voice_changer' && node.voice_changer && <VoiceChangerControls config={node.voice_changer} disabled={disabled} apply={voice_changer => update({ voice_changer })} />}
       {node.kind === 'effect' && ['vst3', 'clap', 'au'].includes(node.effect_kind) && <PluginParameters key={`${node.id}-${p.sample_rate}`} id={p.id} node={node} commit={commit} disabled={disabled} />}
       {node.kind === 'effect' && node.effect_kind !== 'analyzer' && state.effect_presets && <section className="node-section"><h3>{tr("效果预设")}</h3><EffectPresets id={p.id} node={node} state={state} disabled={disabled} commit={commit} /></section>}
     </> : <>

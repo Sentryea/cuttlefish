@@ -1,4 +1,4 @@
-import { createContext, useContext, type RefObject } from 'react'
+import { createContext, useContext, useRef, type RefObject } from 'react'
 import { Select } from '@base-ui/react/select'
 import { Check, ChevronDown } from 'lucide-react'
 
@@ -17,7 +17,18 @@ export function ChoiceSelect<V extends Value>({ label, value, options, onChange,
   fieldAnchor?: RefObject<HTMLDivElement | null>
 }) {
   const host = useContext(ChoiceHost)
-  const items = options.flatMap(entry => 'options' in entry ? entry.options : [entry])
+  const flatItems = options.flatMap(entry => 'options' in entry ? entry.options : [entry])
+  const itemsRef = useRef<Choice<V>[]>(flatItems)
+  if (
+    itemsRef.current.length !== flatItems.length ||
+    itemsRef.current.some((prev, index) => {
+      const next = flatItems[index]
+      return prev.value !== next.value || prev.label !== next.label || prev.disabled !== next.disabled
+    })
+  ) {
+    itemsRef.current = flatItems
+  }
+  const items = itemsRef.current
   const item = (option: Choice<V>) => <Select.Item key={option.value} value={option.value} label={option.label} disabled={option.disabled} className="choice-item">
     <Select.ItemText>{option.label}</Select.ItemText><Select.ItemIndicator className="choice-check"><Check size={14} /></Select.ItemIndicator>
   </Select.Item>

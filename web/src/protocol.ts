@@ -21,11 +21,31 @@ interface NodeDefinition {
   category: NodeCategory; runtime: NodeRuntime; input_channels: number; output_channels: number
   stages: Stage[]; parameters: NodeParameter[]
 }
+export interface VoiceChangerConfig {
+  sidecar_mode: 'managed' | 'external'
+  python_path: string
+  sidecar_script: string
+  external_address: string
+  model_path: string
+  index_path: string
+  device: 'auto' | 'cuda' | 'dml' | 'mps' | 'cpu'
+  f0_method: 'rmvpe' | 'fcpe' | 'harvest' | 'pm'
+  pitch_semitones: number
+  formant_shift: number
+  index_rate: number
+  rms_mix_rate: number
+  protect: number
+  block_ms: number
+  crossfade_ms: number
+  extra_context_ms: number
+  vad_threshold_db: number
+  mix: number
+}
 export type CanvasNode =
   | (Tile & Fader & { kind: 'bus'; channel_names: string[] })
   | (Tile & Fader & DeviceSelection & { kind: 'source'; source_kind: 'device' | 'application' | 'passthru' | 'file' | 'system' | 'network'; network?: NetworkSettings; file?: FileSettings; enabled: boolean; format: string })
   | (Tile & Fader & DeviceSelection & { kind: 'monitor'; network?: NetworkSettings; recorder?: RecorderSettings; enabled: boolean; format: string })
-  | (Tile & { kind: 'effect'; effect_kind: 'builtin' | 'extension' | 'vst3' | 'analyzer' | 'clap' | 'au'; plugin_id: string; bypass: boolean; stages: Stage[]; sidechain?: boolean; parameters?: { id: number; normalized: number }[] })
+  | (Tile & { kind: 'effect'; effect_kind: 'builtin' | 'extension' | 'vst3' | 'analyzer' | 'clap' | 'au' | 'voice_changer'; plugin_id: string; bypass: boolean; stages: Stage[]; sidechain?: boolean; parameters?: { id: number; normalized: number }[]; voice_changer?: VoiceChangerConfig })
   | (Tile & Fader & NodeDefinition & Partial<DeviceSelection> & { kind: 'plugin'; plugin_id: string; enabled: boolean; bypass: boolean; format?: string; network?: NetworkSettings })
 
 export interface Profile {
@@ -35,9 +55,35 @@ export interface Profile {
 }
 export interface DeviceFormat { sample_rate: number; buffer_frames: number }
 export interface VirtualDevice { id: number; name: string; enabled: boolean; channels: number; format: DeviceFormat; io_uid?: string }
+export interface BuiltinModules {
+  virtual_devices: boolean
+  vst3_host: boolean
+  clap_host: boolean
+  au_host: boolean
+  local_extensions: boolean
+  builtin_effects: boolean
+  analyzers: boolean
+  media: boolean
+  network: boolean
+  capture: boolean
+  voice_changer: boolean
+}
+export type BuiltinModuleId = keyof BuiltinModules
+export interface EngineSettings {
+  extensions_dir: string
+  default_extensions_dir: string
+  custom_extensions_dir: string | null
+  recordings_dir: string | null
+  default_recordings_dir: string | null
+  custom_recordings_dir: string | null
+  modules: BuiltinModules
+  error: string | null
+}
 export interface Status {
   revision: number; pid: number; active_id: number; profiles: Profile[]; devices: VirtualDevice[]
   publish: boolean; config_path: string; plugin_paths: string[]; extensions_dir: string
+  recordings_dir?: string | null
+  modules?: BuiltinModules
   windows_virtual_backend?: 'portcls' | 'uac2' | null
   presets?: string[]
   effect_presets?: { plugin_id: string; name: string }[]
@@ -73,16 +119,32 @@ interface PluginEntry {
   discovery: 'builtin' | 'manifest' | 'metadata' | 'bundle' | 'factory'
   can_insert: boolean; can_probe: boolean
 }
-export type Plugin = PluginEntry & ({ kind: 'builtin' | 'extension' | 'vst3' | 'analyzer' | 'clap' | 'au' } | (NodeDefinition & { kind: 'node' }))
+export type Plugin = PluginEntry & ({ kind: 'builtin' | 'extension' | 'vst3' | 'analyzer' | 'clap' | 'au' | 'voice_changer' } | (NodeDefinition & { kind: 'node' }))
 /** Scan and probe start a background job. Poll plugins.list while busy. */
 export interface PluginLibrary { busy: boolean; entries: Plugin[]; errors: string[]; default_paths: string[]; extensions_dir: string }
 export interface PluginParameter { id: number; title: string; units: string; step_count: number; flags: number; normalized_value: number; plain_value: number }
 
 export interface Level { peak: number; hold: number; mark: number; clip: number }
 export interface ChannelStats { wave: [number, number][]; peak: number; rms: number; clips: number }
+export interface StreamDiagnostics {
+  component?: number; clock_mode?: ClockReport['mode']
+  opens: number; xruns: number; warnings: number; underruns: number
+  overwritten_frames: number; missing_frames: number; discarded_frames?: number
+  depth_frames: number; target_frames: number; capacity_frames: number; peak_block: number; drift_ppm: number
+  max_gap_us: number; max_callback_us: number; last_event_ms: number | null; last_error: string
+  callback_p999_us?: number | null
+}
+export interface UsbStats {
+  generation: number; subscribed: boolean; usb_active: boolean; primed: boolean
+  usb_frames: number; pcm_frames: number; queued_frames: number; capacity_frames: number
+  min_queued_frames: number | null; max_queued_frames: number | null
+  prefill_frames: number; zero_filled_frames: number; overwritten_frames: number
+  late_exchanges: number; catch_up_exchanges: number
+}
 export interface StreamStats {
   media?: MediaProgress; node: NodeId | null; name: string; direction: 'source' | 'monitor' | 'virtual'
   state: 'idle' | 'starting' | 'running' | 'failed'; error: string; frames: number; dropouts: number; levels: Level[]
+  diagnostics?: StreamDiagnostics; usb?: UsbStats
   asio_channels?: AsioChannels
   /** Negotiated sample rate and latest observed callback size. Null until observed. */
   sample_rate: number | null; buffer_frames: number | null; channels: number | null
@@ -96,6 +158,34 @@ export interface Latency {
   total_ms: number | null; known_ms: number | null
   input_ms: number; nodes_ms: number; output_ms: number; scheduling_ms: number
   path: NodeId[]; unknowns: { node: NodeId; reason: LatencyUnknown }[]; exclusions: LatencyExclusion[]
+  routes?: LatencyRoute[]
+}
+export interface LatencyRouteHop {
+  node: NodeId
+  delay_ms: number | null
+}
+export interface LatencyRoute {
+  status: 'estimated' | 'warming-up' | 'partial'
+  total_ms: number | null
+  known_ms: number
+  input_ms: number
+  nodes_ms: number
+  output_ms: number
+  scheduling_ms: number
+  path: NodeId[]
+  hops: LatencyRouteHop[]
+  unknowns: { node: NodeId; reason: LatencyUnknown }[]
+  exclusions: LatencyExclusion[]
+}
+export interface ClockReport {
+  mode: 'timer' | 'capture' | 'output' | 'coasting' | 'fallback'
+  frames: number; late_ticks: number; max_interval_us: number; max_mix_us: number
+  mix_p999_us?: number | null
+  skipped_frames: number; switches: number; components: number
+}
+export interface RunSummary {
+  clock: ClockReport; xruns: number; reconnects: number; dropouts: number
+  usb_zero_filled_frames: number; usb_overwritten_frames: number; clipped_samples: number
 }
 export interface Telemetry {
   profile_id: number; sample_rate: number; bin_frames: number; max_bins: number; frames: number; output_clock_active?: boolean
@@ -104,14 +194,14 @@ export interface Telemetry {
   analyzers?: { node: NodeId; reading: Reading }[]
   device_statuses: DeviceStatus[]; adjustable_format: boolean
   driver_status?: Omit<DeviceStatus, 'id'> | null
-  runtime?: ProfileRuntime | null; latency?: Latency
+  runtime?: ProfileRuntime | null; latency?: Latency; clock?: ClockReport | null; last_run?: RunSummary | null
 }
 export interface Sync { revision: number; state: Status | null; telemetry: Telemetry }
 
 /** Echo the revision of the state used to construct an edit. On conflict, sync before editing again. */
 type Edit = { expected_revision: number }
 type Target = { id: number }
-export type NodePatch = Partial<Fader> & { name?: string; enabled?: boolean; bypass?: boolean; stages?: Stage[] }
+export type NodePatch = Partial<Fader> & { name?: string; enabled?: boolean; bypass?: boolean; stages?: Stage[]; voice_changer?: VoiceChangerConfig }
 export type DevicePatch = Partial<Omit<VirtualDevice, 'id' | 'io_uid'>>
 
 type Placed<T> = T extends { op: 'bus.add' | 'monitor.add' | 'source.add' | 'effect.add' | 'plugin.add' | 'recorder.add' | 'network.add' } ? T & { position?: Position } : T
@@ -147,6 +237,9 @@ export type EditRequest = Edit & Placed<
   | ({ op: 'node.update'; node: NodeId; patch: NodePatch } & Target)
   | ({ op: 'node.move'; node: NodeId; position: Position } & Target)
   | ({ op: 'node.remove'; node: NodeId } & Target)
+  | ({ op: 'nodes.move'; moves: { node: NodeId; position: Position }[] } & Target)
+  | ({ op: 'nodes.update'; nodes: NodeId[]; patch: NodePatch } & Target)
+  | ({ op: 'selection.remove'; nodes?: NodeId[]; wires?: Wire[] } & Target)
   | ({ op: 'application.route'; node: NodeId; output: NodeId } & Target)
   | ({ op: 'wire.connect' | 'wire.disconnect'; from: Port; to: Port } & Target)
   | { op: 'device.create'; patch?: DevicePatch }
@@ -157,7 +250,9 @@ export type EditRequest = Edit & Placed<
 
 export type EngineRequest =
   | EditRequest
-  | { op: 'status' | 'io.list' | 'plugins.list' | 'plugins.scan' }
+  | { op: 'status' | 'io.list' | 'plugins.list' | 'plugins.scan' | 'settings.status' }
+  | { op: 'settings.configure'; extensions_dir?: string | null; recordings_dir?: string | null }
+  | { op: 'modules.configure'; module: BuiltinModuleId; enabled: boolean }
   | { op: 'plugins.probe'; plugin_id: string }
   | { op: 'device.volume'; id: number; node: NodeId; volume?: number }
   | { op: 'io.asio'; uid: string }
@@ -175,6 +270,7 @@ export type EngineRequest =
 /** Only select/create/duplicate (or deleting the selection) change active_id.
  * Mutations return the committed Status; quit also waits for audio and HAL release. */
 type OpResult<Op extends EngineRequest['op']> = Op extends 'sync' ? Sync
+  : Op extends 'settings.status' | 'settings.configure' | 'modules.configure' ? EngineSettings
   : Op extends 'backup.status' | 'backup.configure' ? BackupStatus
   : Op extends 'backup.create' ? { path: string; status: BackupStatus }
   : Op extends 'backup.inspect' ? BackupPreview

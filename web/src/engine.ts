@@ -92,5 +92,19 @@ export function useEngine() {
       setBusy(false)
     }
   }, [accept])
-  return { state, telemetry, busy, connecting, disconnected, issue, setIssue, reconnect, commit }
+  const refreshState = useCallback(async () => {
+    if (screenshot) return null
+    const ticket = generation.current
+    try {
+      const next = await request({ op: 'status' })
+      if (generation.current !== ticket) return null
+      current.current = next
+      setState(next)
+      return next
+    } catch (error) {
+      if (generation.current === ticket) setIssue(messageOf(error))
+      return null
+    }
+  }, [])
+  return { state, telemetry, busy, connecting, disconnected, issue, setIssue, reconnect, commit, refreshState }
 }

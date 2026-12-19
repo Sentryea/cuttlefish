@@ -3,7 +3,7 @@ import { t, useLanguage } from './i18n'
 import { invoke } from '@tauri-apps/api/core'
 import { useEffect, useReducer, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent } from 'react'
 import { listen } from '@tauri-apps/api/event'
-import { Activity, AudioLines, Box, Boxes, ChevronDown, ChevronRight, ChevronUp, CircuitBoard, Component, PanelLeft, PanelTop, Puzzle, Radio, Settings, Waypoints } from 'lucide-react'
+import { Activity, AudioLines, Box, Boxes, ChevronDown, ChevronRight, ChevronUp, CircuitBoard, Component, PanelLeft, PanelTop, Puzzle, Radio, Settings, SlidersHorizontal, Waypoints } from 'lucide-react'
 import { useAppearance } from './appearance'
 import { initializePreferences } from './preferences'
 import { AppContextMenu } from './AppContextMenu'
@@ -38,7 +38,7 @@ export default function App() {
   useEffect(() => initializePreferences(appearance.prefs, language, e.setIssue), [e.setIssue])
   const { root: shell, side } = useNavigationMotion(appearance.side, appearance.reduced)
   const [page, setPage] = useState<Page>(() => appearance.prefs.launchPage === 'devices' || appearance.prefs.launchPage === 'stats' ? appearance.prefs.launchPage : 'profiles')
-  const [pluginKind, setPluginKind] = useState<PluginKind>('vst3')
+  const [pluginKind, setPluginKind] = useState<PluginKind>('builtin')
   const [pluginsExpanded, setPluginsExpanded] = useState(false)
   const [profileView, setProfileView] = useState<'canvas' | 'list'>(() => appearance.prefs.launchPage === 'profiles' ? 'list' : 'canvas')
   const [settingsKind, setSettingsKind] = useState<SettingsKind>('general')
@@ -113,10 +113,10 @@ export default function App() {
     <main data-layout-motion="content" className="main-content"><EditError.Provider value={e.issue}>
       {e.disconnected && e.state && <div className="connection-warning" role="alert"><span>{localizeMessage(e.disconnected)}</span><button className="button" disabled={e.connecting} onClick={() => void e.reconnect()}>{t("重新连接")}</button></div>}
       {e.issue && <Notice message={e.issue} close={() => e.setIssue('')} />}
-      {page === 'settings' ? <SettingsPage appearance={appearance} shortcuts={shortcuts} kind={settingsKind} query={settingsQuery} state={e.state} disabled={disabled} preview={lifecycle.preview} disconnected={e.disconnected} commit={e.commit} restored={() => { memory.current.clear(); setProfileView('list') }} /> : !e.state || !profile ? <div className="connection-screen"><Radio size={25} /><h1>{e.disconnected ? t("未连接到本机引擎") : t("正在连接引擎…")}</h1>{e.disconnected && <p>{localizeMessage(e.disconnected)}</p>}{desktop && e.disconnected && <button className="button" disabled={e.connecting} onClick={() => void e.reconnect()}>{t("重新连接")}</button>}</div>
+      {page === 'settings' ? <SettingsPage appearance={appearance} shortcuts={shortcuts} kind={settingsKind} query={settingsQuery} state={e.state} disabled={disabled} preview={lifecycle.preview} disconnected={e.disconnected} commit={e.commit} restored={() => { memory.current.clear(); setProfileView('list') }} onSettingsChanged={() => void e.refreshState()} /> : !e.state || !profile ? <div className="connection-screen"><Radio size={25} /><h1>{e.disconnected ? t("未连接到本机引擎") : t("正在连接引擎…")}</h1>{e.disconnected && <p>{localizeMessage(e.disconnected)}</p>}{desktop && e.disconnected && <button className="button" disabled={e.connecting} onClick={() => void e.reconnect()}>{t("重新连接")}</button>}</div>
         : page === 'profiles' ? <Profiles key={`${e.state.pid}:${profile.id}`} state={e.state} profile={profile} telemetry={e.telemetry} commit={e.commit} disabled={disabled} stale={!!e.disconnected} reduced={appearance.reduced} memory={view(profile.id)} choose={s => choose(profile.id,s)} view={profileView} openList={() => setProfileView('list')} openCanvas={() => setProfileView('canvas')} catalogCollapsed={appearance.prefs.catalogCollapsed} toggleCatalog={() => appearance.change({ catalogCollapsed: !appearance.prefs.catalogCollapsed })} onPreviewFit={lifecycle.preview ? lifecycle.canvasReady : undefined} onPreviewError={lifecycle.captureFailed} />
         : page === 'devices' ? <Devices state={e.state} telemetry={e.telemetry} commit={e.commit} disabled={disabled} />
-        : page === 'plugins' ? <Plugins state={e.state} kind={pluginKind} side={side} disabled={disabled} commit={e.commit} report={e.setIssue} inserted={(id,node) => { choose(id,{ kind: 'node', id: node }); view(id).viewport = undefined; setProfileView('canvas'); nav('profiles') }} />
+        : page === 'plugins' ? <Plugins state={e.state} kind={pluginKind} side={side} disabled={disabled} commit={e.commit} report={e.setIssue} onSettingsChanged={() => void e.refreshState()} inserted={(id,node) => { choose(id,{ kind: 'node', id: node }); view(id).viewport = undefined; setProfileView('canvas'); nav('profiles') }} />
         : <Statistics key={profile.id} state={e.state} telemetry={e.telemetry} commit={e.commit} disabled={disabled} />}
     </EditError.Provider></main>
     {lifecycle.quit && <Dialog title={t("停止音频并退出？")} close={lifecycle.cancel} locked={lifecycle.stopping}>
@@ -127,7 +127,7 @@ export default function App() {
     </Dialog>}
   </div></AppContextMenu>
 }
-const pluginIcons = { vst3: Box, clap: Component, au: AudioLines, extension: Puzzle }
+const pluginIcons = { builtin: SlidersHorizontal, vst3: Box, clap: Component, au: AudioLines, extension: Puzzle }
 function PluginSections({ side, kind, selected, select }: { side: boolean; kind: PluginKind; selected: boolean; select: (kind: PluginKind) => void }) {
   const kinds = (Object.keys(pluginFormats) as PluginKind[]).filter(v => v !== 'au' || isMac)
   return <div className={side ? 'plugin-sections' : 'plugin-sections segmented'} role={side ? 'group' : 'tablist'} aria-label={t("插件分类")} onKeyDown={event => {

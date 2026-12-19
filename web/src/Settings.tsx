@@ -36,9 +36,9 @@ export function SettingsSearch({ query, change }: { query: string; change: (next
   return <div className="settings-search"><Search size={14} aria-hidden="true" /><input type="search" aria-label={t("查找设置")} placeholder={t("查找设置")} value={query} onChange={event => change(event.target.value)} onKeyDown={event => { if (event.key === 'Escape') { event.preventDefault(); change('') } }} />{query && <button className="icon-button" aria-label={t("清除设置搜索")} onClick={() => change('')}><X size={13} /></button>}</div>
 }
 
-export function SettingsPage({ appearance, shortcuts, kind, query, state, disabled, preview, disconnected, commit, restored }: {
+export function SettingsPage({ appearance, shortcuts, kind, query, state, disabled, preview, disconnected, commit, restored, onSettingsChanged }: {
   appearance: ReturnType<typeof useAppearance>; shortcuts: ReturnType<typeof useRecordingShortcuts>
-  kind: SettingsKind; query: string; state: Status | null; disabled: boolean; preview: boolean; disconnected: string; commit: Commit; restored: () => void
+  kind: SettingsKind; query: string; state: Status | null; disabled: boolean; preview: boolean; disconnected: string; commit: Commit; restored: () => void; onSettingsChanged?: () => void
 }) {
   const { language, setLanguage } = useLanguage()
   const q = query.trim().toLocaleLowerCase()
@@ -69,9 +69,9 @@ export function SettingsPage({ appearance, shortcuts, kind, query, state, disabl
       {q && <p className="settings-search-summary" role="status">{t("搜索「{value}」{value2}", { value: query.trim(), value2: !Object.values(shown).some(Boolean) ? t("，没有匹配的设置。") : '' })}</p>}
       {shown.general && visibleRows.length > 0 && <SettingGroup title={q ? t("常规") : t("外观与工作区")}>{visibleRows.map(row => [t("增加对比度"),t("减弱动态效果")].includes(row.title) ? <div key={general.indexOf(row)} className="setting-row">{row.content}</div> : <SettingRow key={general.indexOf(row)} title={row.title}>{row.content}</SettingRow>)}</SettingGroup>}
       {shown.general && windowRows.length > 0 && <SettingGroup title={t("窗口与音频")}>{windowRows.map((row, index) => <SettingRow key={index} title={row.title} description={row.description}>{row.content}</SettingRow>)}</SettingGroup>}
-      {shown.shortcuts && <><RecordingShortcuts settings={shortcuts} /><SettingGroup title={t("窗口与画布")}><SettingRow title={t("打开设置")}><kbd>{isMac ? '⌘ ,' : 'Ctrl ,'}</kbd></SettingRow><SettingRow title={t("撤销 / 重做")} description={t("在画布中使用，保留每个方案最近 64 步编辑。")}><span className="key-label"><kbd>{isMac ? '⌘ Z' : 'Ctrl Z'}</kbd><span>/</span><kbd>{isMac ? '⇧ ⌘ Z' : 'Ctrl Shift Z'}</kbd></span></SettingRow><SettingRow title={t("删除所选节点或接线")} description={t("将键盘焦点移到画布后使用。")}><span className="key-label"><kbd>Delete</kbd><span>/</span><kbd>Backspace</kbd></span></SettingRow><SettingRow title={t("取消画布选择 / 关闭弹窗")}><kbd>Esc</kbd></SettingRow><SettingRow title={t("选择节点或接线")} description={t("使用 Tab 移动焦点，再按 Enter 或空格。")}><span className="key-label"><kbd>Tab</kbd><span>→</span><kbd>Enter</kbd></span></SettingRow></SettingGroup></>}
+      {shown.shortcuts && <><RecordingShortcuts settings={shortcuts} /><SettingGroup title={t("窗口与画布")}><SettingRow title={t("打开设置")}><kbd>{isMac ? '⌘ ,' : 'Ctrl ,'}</kbd></SettingRow><SettingRow title={t("撤销 / 重做")} description={t("在画布中使用，保留每个方案最近 64 步编辑。")}><span className="key-label"><kbd>{isMac ? '⌘ Z' : 'Ctrl Z'}</kbd><span>/</span><kbd>{isMac ? '⇧ ⌘ Z' : 'Ctrl Shift Z'}</kbd></span></SettingRow><SettingRow title={t("框选多个节点或接线")} description={t("在画布空白处按住 Shift 拖动，或切换到框选模式直接拖框；按住 Ctrl/⌘ 点击可增减选区。")}><span className="key-label"><kbd>Shift</kbd><span>+</span><kbd>{t("拖动")}</kbd></span></SettingRow><SettingRow title={t("全选画布节点")}><kbd>{isMac ? '⌘ A' : 'Ctrl A'}</kbd></SettingRow><SettingRow title={t("删除所选节点或接线")} description={t("将键盘焦点移到画布后使用，支持多选一次删除。")}><span className="key-label"><kbd>Delete</kbd><span>/</span><kbd>Backspace</kbd></span></SettingRow><SettingRow title={t("取消画布选择 / 关闭弹窗")}><kbd>Esc</kbd></SettingRow><SettingRow title={t("选择节点或接线")} description={t("使用 Tab 移动焦点，再按 Enter 或空格。")}><span className="key-label"><kbd>Tab</kbd><span>→</span><kbd>Enter</kbd></span></SettingRow></SettingGroup></>}
       {shown.backup && <BackupSettings state={state} disabled={disabled} available={desktop && !preview && !disconnected} commit={commit} restored={restored} />}
-      {shown.about && <AboutSettings state={state} available={desktop && !preview} disconnected={disconnected} />}
+      {shown.about && <AboutSettings state={state} available={desktop && !preview} disconnected={disconnected} onSettingsChanged={onSettingsChanged} />}
     </div>
   </section>
 }
